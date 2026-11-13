@@ -1778,6 +1778,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._device_refresh_worker: DeviceRefreshWorker | None = None
         self._pending_acquisition_request: str | None = None
         self._pending_hardware_snapshot = None
+        self._pending_device_list = None
+        self._device_refresh_control_state = None
         self._hardware_session_cache = {}
         self._auto_hardware_presence = None
         self._startup_session_thread: QtCore.QThread | None = None
@@ -1829,7 +1831,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if (self._acquisition_thread is not None or self._recording_thread is not None
                 or self._startup_session_thread is not None or self._close_confirmed
                 or self._pending_acquisition_request is not None
-                or QtWidgets.QApplication.activeModalWidget() is not None):
+                or QtWidgets.QApplication.activeModalWidget() is not None
+                or QtWidgets.QApplication.activePopupWidget() is not None):
             return
         if self.controller.backend.__class__.__name__ not in {"NIDaqBackend", "NetDaqBackend"}:
             self._set_device_connected(False)
@@ -5592,8 +5595,6 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.channel_iepe_checkbox.setEnabled(False)
         self.channel_iepe_current_edit.setEnabled(False)
-        self.channel_coupling_combo.setEnabled(False)
-        self.channel_full_scale_combo.setEnabled(False)
         self.__dict__.setdefault("_netdaq_editor_tooltips", {
             name: getattr(self, name).toolTip() for name in (
                 "channel_offset_edit", "channel_physical_edit", "channel_reference_checkbox")})
@@ -5605,6 +5606,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.channel_reference_checkbox.setToolTip("请在通道设置弹窗中选择传函参考通道。")
         if backend.profile is None or not 0 <= row < len(backend.profile.channels):
             if row == self.channel_list.currentRow():
+                self.channel_coupling_combo.setEnabled(False)
+                self.channel_full_scale_combo.setEnabled(False)
                 self.channel_iepe_checkbox.setToolTip("NetDAQ IEPE 属于设备上报的通道模式，不能通过耦合索引设置")
                 self.channel_iepe_checkbox.setText("IEPE（未确认）")
                 previous = self._channel_editor_loading
@@ -6655,7 +6658,9 @@ class MainWindow(QtWidgets.QMainWindow):
         append_log("device refresh async: schedule")
         self._device_refresh_connection_only = connection_only
         self._device_refresh_automatic = self._automatic_hardware_detection()
+        self._device_refresh_control_state = self._connection_control_state()
         self._pending_hardware_snapshot = None
+        self._pending_device_list = None
         if not connection_only and not self._device_refresh_automatic:
             self._set_device_connected(False)
             self.device_combo.clear()
@@ -6681,6 +6686,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def _handle_devices_ready(self, devices) -> None:
         if getattr(self, "_device_refresh_automatic", False):
             self._pending_hardware_snapshot = devices
+            return
+        if QtWidgets.QApplication.activePopupWidget() is not None:
+            self._pending_device_list = list(devices or [])
             return
         if getattr(self, "_device_refresh_connection_only", False):
             selected = self.device_combo.currentData()
@@ -6708,20 +6716,43 @@ class MainWindow(QtWidgets.QMainWindow):
         if thread is not None and not thread.wait(0):
             QtCore.QTimer.singleShot(10, self._device_refresh_finished)
             return
+        # An in-flight poll may finish after a dropdown opens. Keep its result
+        # pending until the user finishes choosing instead of rebuilding editors.
+        if not self._close_confirmed and QtWidgets.QApplication.activePopupWidget() is not None:
+            QtCore.QTimer.singleShot(100, self._device_refresh_finished)
+            return
         if thread is not None:
             thread.deleteLater()
         self._device_refresh_thread = None
         self._device_refresh_worker = None
+        pending_devices = self._pending_device_list
+        self._pending_device_list = None
+        if pending_devices is not None:
+            self._handle_devices_ready(pending_devices)
         snapshot = self._pending_hardware_snapshot
         self._pending_hardware_snapshot = None
         if snapshot is not None:
             self._apply_hardware_snapshot(snapshot)
         self.refresh_devices_button.setEnabled(True)
-        self._apply_netdaq_limits()
+        unchanged = (getattr(self, "_device_refresh_connection_only", False)
+                     and self._device_refresh_control_state == self._connection_control_state())
+        self._device_refresh_control_state = None
+        if not unchanged:
+            self._apply_netdaq_limits()
         if snapshot is not None and not self.auto_device_action.isChecked() and not self._close_confirmed:
             QtCore.QTimer.singleShot(0, self.refresh_devices_async)
         else:
             self._resume_pending_acquisition()
+
+    def _connection_control_state(self) -> tuple:
+        """Passive status polls need not reload unchanged channel editors."""
+        backend = self.controller.backend
+        return (
+            id(backend), id(getattr(backend, "profile", None)),
+            self.device_combo.currentData(), self.channel_table.rowCount(),
+            self.device_status_light.property("connected"), self._auto_hardware_presence,
+            getattr(backend, "ready", True), getattr(backend, "stop_uncertain", False),
+        )
 
     def _connection_preferences(self) -> dict:
         try:

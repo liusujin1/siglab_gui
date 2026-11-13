@@ -322,6 +322,24 @@ def test_auto_detection_does_not_bypass_uncertain_stop(window):
     refresh.assert_not_called()
 
 
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_passive_poll_only_reconfigures_controls_when_connection_changes(window, disconnect):
+    window.controller.backend = _selectable_usb_backend()
+    window._apply_hardware_snapshot(_discovery_snapshot(usb=True))
+    window._apply_netdaq_limits()
+    window._device_refresh_connection_only = True
+    window._device_refresh_control_state = window._connection_control_state()
+    window._pending_hardware_snapshot = _discovery_snapshot(usb=not disconnect)
+    thread = mock.Mock()
+    thread.wait.return_value = True
+    window._device_refresh_thread = thread
+    with mock.patch.object(window, "_apply_netdaq_limits", wraps=window._apply_netdaq_limits) as apply:
+        window._device_refresh_finished()
+    assert apply.call_count == int(disconnect)
+    assert window.device_status_light.property("connected") == (not disconnect)
+    assert window.start_button.isEnabled() == (not disconnect)
+
+
 def test_auto_detection_missing_profile_uses_readonly_usb_without_erasing_saved_path(window):
     window.controller.backend = build_backend("ni")
     settings = NetDaqSettings(transport="usb", profile_path="does-not-exist.json")
@@ -345,6 +363,118 @@ def test_auto_detection_skips_open_configuration_dialogs(window, monkeypatch):
         window._apply_hardware_snapshot(_discovery_snapshot(usb=True))
     refresh.assert_not_called()
     assert window._hardware_backend_key() == "ni"
+
+
+@pytest.mark.parametrize("control", ["channel_coupling_combo", "channel_full_scale_combo"])
+def test_connection_poll_does_not_interrupt_channel_dropdown(window, app, control):
+    window.controller.backend = _selectable_usb_backend()
+    window._apply_netdaq_limits()
+    window.show()
+    combo = getattr(window, control)
+    combo.showPopup()
+    app.processEvents()
+    try:
+        assert combo.view().isVisible()
+        with mock.patch.object(window, "refresh_devices_async") as refresh:
+            window._poll_device_connection()
+        refresh.assert_not_called()
+        assert combo.view().isVisible()
+    finally:
+        combo.hidePopup()
+
+
+@pytest.mark.parametrize("control", ["channel_coupling_combo", "channel_full_scale_combo"])
+def test_inflight_device_refresh_waits_for_dropdown_selection(window, app, monkeypatch, control):
+    window.controller.backend = _selectable_usb_backend()
+    window._apply_netdaq_limits()
+    window.show()
+    combo = getattr(window, control)
+    combo.showPopup()
+    app.processEvents()
+    thread, worker, snapshot = mock.Mock(), object(), _discovery_snapshot(usb=True)
+    thread.wait.return_value = True
+    window._device_refresh_thread = thread
+    window._device_refresh_worker = worker
+    window._pending_hardware_snapshot = snapshot
+    scheduled = []
+    monkeypatch.setattr(QtCore.QTimer, "singleShot", lambda delay, callback: scheduled.append(callback))
+    try:
+        with mock.patch.object(window, "_apply_hardware_snapshot") as apply:
+            window._device_refresh_finished()
+            assert combo.view().isVisible()
+            assert window._device_refresh_thread is thread
+            assert window._device_refresh_worker is worker
+            assert window._pending_hardware_snapshot is snapshot
+            thread.deleteLater.assert_not_called()
+            apply.assert_not_called()
+            assert len(scheduled) == 1
+            combo.hidePopup()
+            combo.setCurrentIndex(combo.findData("dc" if control == "channel_coupling_combo" else 1.25))
+            scheduled.pop()()
+            apply.assert_called_once_with(snapshot)
+        thread.deleteLater.assert_called_once_with()
+        assert window._device_refresh_thread is None
+        assert window._device_refresh_worker is None
+        assert combo.currentData() == ("dc" if control == "channel_coupling_combo" else 1.25)
+    finally:
+        combo.hidePopup()
+        window._device_refresh_thread = None
+        window._device_refresh_worker = None
+        window._pending_hardware_snapshot = None
+
+
+def test_manual_refresh_results_wait_for_open_channel_dropdown(window, app, monkeypatch):
+    window.controller.backend = _selectable_usb_backend()
+    window._apply_netdaq_limits()
+    window.show()
+    combo = window.channel_coupling_combo
+    combo.showPopup()
+    app.processEvents()
+    thread = mock.Mock()
+    thread.wait.return_value = True
+    window._device_refresh_thread = thread
+    scheduled = []
+    monkeypatch.setattr(QtCore.QTimer, "singleShot", lambda delay, callback: scheduled.append(callback))
+    try:
+        with mock.patch.object(window, "_apply_device_list") as apply:
+            window._handle_devices_ready([])
+            window._device_refresh_finished()
+            apply.assert_not_called()
+            assert window._pending_device_list == []
+            assert combo.view().isVisible()
+            combo.hidePopup()
+            scheduled.pop()()
+            apply.assert_called_once_with([])
+            assert window._pending_device_list is None
+    finally:
+        combo.hidePopup()
+        window._device_refresh_thread = None
+        window._pending_device_list = None
+
+
+@pytest.mark.parametrize("control", ["channel_coupling_combo", "channel_full_scale_combo"])
+def test_usb_capability_sync_does_not_close_open_dropdown(window, app, control):
+    window.controller.backend = _selectable_usb_backend()
+    window._apply_netdaq_limits()
+    window.show()
+    combo = getattr(window, control)
+    combo.showPopup()
+    app.processEvents()
+    try:
+        assert combo.view().isVisible()
+        for _ in range(3):
+            window._apply_netdaq_limits()
+            assert combo.view().isVisible()
+        target = combo.findData("dc" if control == "channel_coupling_combo" else 1.25)
+        rect = combo.view().visualRect(combo.model().index(target, 0))
+        QTest.mouseClick(combo.view().viewport(), QtCore.Qt.LeftButton, pos=rect.center())
+        app.processEvents()
+        assert not combo.view().isVisible()
+        config = window._read_session_from_widgets()
+        assert (config.ai_channels[0].coupling if control == "channel_coupling_combo"
+                else config.ai_channels[0].full_scale) == ("dc" if control == "channel_coupling_combo" else 1.25)
+    finally:
+        combo.hidePopup()
 
 
 def test_auto_detection_cannot_switch_when_previous_backend_close_fails(window):
