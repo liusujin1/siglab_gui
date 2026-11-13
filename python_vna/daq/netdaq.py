@@ -292,6 +292,34 @@ class NetDaqBackend(BaseDaqBackend):
         self._sample_index = 0
         self._frame_index = 0
         self._trigger = None
+        from .dc_removal import DcBaselineMemory
+
+        self._dc_baselines = DcBaselineMemory()
+        self._reset_baselines = threading.Event()
+
+    def reset_dc_baselines(self):
+        """Queue a reset; only the acquisition owner mutates baseline statistics."""
+        self._reset_baselines.set()
+
+    def apply_dc_removal_defaults(self, channels):
+        from python_vna.models import DEFAULT_DC_REMOVAL_CUTOFF_HZ
+
+        if self.settings.transport != "usb" or self.profile is None:
+            return
+        for index, channel in enumerate(channels):
+            if index >= len(self.profile.channels):
+                continue
+            if self.profile.has_usb_coupling_control(index):
+                iepe = (channel.coupling == "bias" if channel.coupling in {"bias", "dc"}
+                        else channel.iepe_enabled)
+            elif self.profile.model == "USB2404V10":
+                iepe = self.profile.channels[index]["input_mode"] == "iepe"
+            else:
+                continue
+            if (channel.dc_removal_configured
+                    or channel.dc_removal_cutoff_hz != DEFAULT_DC_REMOVAL_CUTOFF_HZ):
+                continue
+            channel.dc_removal_enabled = iepe
 
     @property
     def device_name(self) -> str:
@@ -448,7 +476,16 @@ class NetDaqBackend(BaseDaqBackend):
             raise DaqBackendError("NetDAQ requires at least one enabled channel")
         from .dc_removal import DcRemoval
 
-        self._dc_removal = DcRemoval(session.ai_channels, actual)
+        if self._reset_baselines.is_set():
+            self._reset_baselines.clear()
+            self._dc_baselines.clear()
+        identities = {
+            name: (self.device_name, profile.digest, index, option["coupling"],
+                   option["volts_per_count"], option["zero_count"], option["full_scale_v"])
+            for index, name, option in selected
+        } if self.settings.transport == "usb" else {}
+        initial_baselines = self._dc_baselines.begin(identities, actual)
+        self._dc_removal = DcRemoval(session.ai_channels, actual, initial_baselines=initial_baselines)
         # Validate the host trigger before acquiring a handle or writing configuration.
         self._trigger = None
         if acq.trigger.enabled and acq.trigger.source != "immediate":
@@ -470,6 +507,7 @@ class NetDaqBackend(BaseDaqBackend):
                 if firmware.hex() != profile.firmware_hex:
                     raise DaqBackendError("USBDAQ firmware differs from verified profile; no settings were written")
         except Exception:
+            self.reset_dc_baselines()
             self.close()
             raise
         self._session = session
@@ -517,6 +555,15 @@ class NetDaqBackend(BaseDaqBackend):
             mode_changes = [(index, option) for index, name, option in self._selected
                             if profile.has_usb_coupling_control(index)
                             and current_configurations[index] != bytes.fromhex(option["configuration_hex"])]
+            # DASP may have changed a mode between runs. Even if the requested
+            # mode is unchanged, its previous electrical baseline is no longer reliable.
+            if mode_changes:
+                for index, _option in mode_changes:
+                    name = f"ai{index}"
+                    self._dc_baselines.baselines.pop(name, None)
+                    correction = self._dc_removal.filters.get(name)
+                    if correction is not None:
+                        correction.update(baseline=None, initialization="first_sample_steady_state")
             if mode_changes:
                 self._control.stop()
             for index, option in mode_changes:
@@ -554,11 +601,22 @@ class NetDaqBackend(BaseDaqBackend):
             self._control.start()
             self._active = True
         except Exception:
+            if not self.is_set():
+                self.reset_dc_baselines()
             self.stop()
             raise
 
     def read_frame(self):
-        return self._trigger.read_frame() if self._trigger is not None else self._read_free_frame()
+        from .software_trigger import SoftwareTriggerTimeout
+
+        try:
+            return self._trigger.read_frame() if self._trigger is not None else self._read_free_frame()
+        except (NetDaqStopped, SoftwareTriggerTimeout):
+            raise
+        except Exception:
+            if not self.is_set():
+                self.reset_dc_baselines()
+            raise
 
     def update_trigger_level(self, level_v):
         self._check_owner()
@@ -604,6 +662,12 @@ class NetDaqBackend(BaseDaqBackend):
         )
         self._sample_index += frame_size
         self._frame_index += 1
+        if self.settings.transport == "usb":
+            saturated = np.vstack([
+                (values[index] <= -8388608) | (values[index] >= 8388607)
+                for index, _name, _option in self._selected
+            ])
+            self._dc_baselines.observe(frame.channel_names, frame.data, saturated)
         return self._dc_removal.apply_frame(frame)
 
     def acquisition_provenance(self) -> dict:
@@ -708,6 +772,7 @@ class NetDaqBackend(BaseDaqBackend):
             self._pending.clear()
         if error:
             self.stop_uncertain = True
+            self.reset_dc_baselines()
             raise DaqBackendError(f"NetDAQ stop was not acknowledged; check device state: {error}") from error
 
     def close(self):

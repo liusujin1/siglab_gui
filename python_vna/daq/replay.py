@@ -232,8 +232,21 @@ class ReplayBackend(BaseDaqBackend):
         self._rate = session.acquisition.sample_rate = source.rate
         from .dc_removal import DcRemoval
 
+        provenance = source.header.get("daq_provenance")
+        description = provenance.get("dc_removal", {}) if isinstance(provenance, dict) else {}
+        settings = description.get("channels", {}) if isinstance(description, dict) else {}
+        if not isinstance(settings, dict):
+            settings = {}
+        initial_baselines = {}
+        for name, setting in settings.items():
+            if (isinstance(setting, dict)
+                    and setting.get("initialization") == "cached_baseline_steady_state"):
+                value = setting.get("initial_baseline_v")
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+                    initial_baselines[name] = float(value)
         self._dc_removal = DcRemoval(
-            [] if source.header.get("dc_removed") else session.ai_channels, self._rate)
+            [] if source.header.get("dc_removed") else session.ai_channels, self._rate,
+            initial_baselines=initial_baselines)
         session.acquisition.bandwidth_hz = source.rate / 2.56
         self._session = session
         self._cancel.clear()

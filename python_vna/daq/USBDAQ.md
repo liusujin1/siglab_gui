@@ -872,10 +872,10 @@ command. Pin count/bit mapping are not inferred, digital output stays disabled,
 and charge/other channel values remain rejected. Source files reporting
 nominal software ranges are still not independent amplitude calibration.
 
-Hardware DC blocking and the optional 0.7 Hz software filter are separate.
-The application does not automatically enable the software filter for IEPE and
-does not remove each frame's mean or discard startup frames. The software
-dialog explains the additional attenuation/phase change.
+Hardware DC blocking and the 0.7 Hz software filter are separate. As of
+2026-11-13, qualified USB2404 IEPE channels default to software high-pass;
+DC channels default to off. Explicit per-channel choices take precedence.
+No per-frame mean is removed and no startup frame is discarded.
 
 ### CH2 raw IEPE observation
 
@@ -930,3 +930,39 @@ Acquisition provenance keeps the actual profile range in
 `channel_software_ranges` identifies host-controlled values. Electrical
 qualification flags are unchanged. The operator's confirmation of a 10 V
 maximum does not establish programmable gain steps or IEPE current.
+
+## Software high-pass baseline memory (2026-11-13)
+
+The acquisition owner reduces raw voltage into 100 ms block means, retaining
+only the latest two seconds. At least one second of valid complete blocks is
+required; their median estimates the baseline. Non-finite samples and actual
+24-bit ADC saturation invalidate their block. Display/software voltage ranges
+are not hardware rail limits and do not influence this estimate.
+
+Normal Stop/close releases the USB resources but retains per-channel baseline
+voltages in the backend object. A subsequent run initializes the first-order
+high-pass state with `sosfilt_zi(sos) * remembered_baseline`, rather than its
+first vibration sample. State remains continuous within that run. Without a
+valid baseline, first-sample steady-state initialization remains the fallback.
+This adds no pre-acquisition wait and skips no trigger or average frame.
+
+Observed disconnection, transport failure, changed device/profile/electrical
+mode or conversion, and an explicit reset invalidate memory. Mode changes made
+externally in DASP are checked at Start too. Baselines are not persisted across
+application restarts. The DC-removal dialog offers a reset applied on acceptance;
+cancel leaves the previous configuration and memory intact.
+
+`dc_removal_configured` distinguishes explicit user choices from device defaults.
+The optional MATLAB-compatible JSON extension preserves this flag, including
+explicitly disabled high-pass. Old files with recorded DC settings are treated
+as explicit choices. NI defaults and analysis algorithms are unchanged.
+
+Provenance records per-channel initialization and initial baseline volts.
+Record still stores unmodified raw voltage; replay honors cached initialization
+when processing the complete recording from its beginning. Already corrected
+VNA sources are not filtered twice. Replaying a later segment independently
+does not reproduce the preceding segment's filter history.
+
+Baseline memory reduces initialization error; it cannot remove every transient
+after a sensor/offset change. The 0.7 Hz filter's own low-frequency attenuation
+and phase response remain present. Reset after changing sensors.

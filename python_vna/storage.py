@@ -1436,13 +1436,15 @@ def save_legacy_vna(session: SavedSession, path: str | Path) -> Path:
         "EULabel": eu_label,
         "SLm": slm,
     }
-    if any(channel.dc_removal_enabled or channel.dc_removal_cutoff_hz != DEFAULT_DC_REMOVAL_CUTOFF_HZ
+    if any(channel.dc_removal_enabled or channel.dc_removal_configured
+           or channel.dc_removal_cutoff_hz != DEFAULT_DC_REMOVAL_CUTOFF_HZ
            for channel in channels):
         mat_variables["PythonVNADcRemoval_json"] = json.dumps({
             "version": 1,
             "channels": {channel.name: {
                 "enabled": bool(channel.dc_removal_enabled),
                 "cutoff_hz": float(channel.dc_removal_cutoff_hz),
+                "configured": bool(channel.dc_removal_configured),
             } for channel in channels},
         }, ensure_ascii=True)
     if metadata.get("daq_backend") == "netdaq" or (
@@ -1460,6 +1462,7 @@ def save_legacy_vna(session: SavedSession, path: str | Path) -> Path:
                 "sensitivity": float(channel.sensitivity),
                 "dc_removal_enabled": bool(channel.dc_removal_enabled),
                 "dc_removal_cutoff_hz": float(channel.dc_removal_cutoff_hz),
+                "dc_removal_configured": bool(channel.dc_removal_configured),
             } for channel in channels},
         }, ensure_ascii=True, default=_json_default)
     stream = BytesIO()
@@ -1498,7 +1501,11 @@ def load_saved_session_json(path: str | Path) -> SavedSession:
     payload = load_session_json(path)
     config_payload = payload["config"]
     channels = [
-        _construct_dataclass(ChannelConfig, channel) for channel in config_payload["ai_channels"]
+        _construct_dataclass(ChannelConfig, {
+            "dc_removal_configured": (
+                "dc_removal_enabled" in channel or "dc_removal_cutoff_hz" in channel),
+            **channel,
+        }) for channel in config_payload["ai_channels"]
     ]
     acquisition_payload = config_payload["acquisition"]
     trigger = _construct_dataclass(TriggerConfig, acquisition_payload["trigger"])
@@ -1773,7 +1780,7 @@ def load_legacy_vna(path: str | Path) -> SavedSession:
                     sensitivity = native_sensitivity
             except (KeyError, TypeError, ValueError, OverflowError):
                 pass
-            dc_enabled, dc_cutoff = False, DEFAULT_DC_REMOVAL_CUTOFF_HZ
+            dc_enabled, dc_cutoff, dc_configured = False, DEFAULT_DC_REMOVAL_CUTOFF_HZ, False
             try:
                 dc_setting = dc_channels.get(channel_name, {})
                 if not isinstance(dc_setting, dict):
@@ -1783,6 +1790,10 @@ def load_legacy_vna(path: str | Path) -> SavedSession:
                     "dc_removal_cutoff_hz", DEFAULT_DC_REMOVAL_CUTOFF_HZ)))
                 if isinstance(requested, bool) and np.isfinite(cutoff) and 0 < cutoff < sample_rate / 2:
                     dc_enabled, dc_cutoff = requested, cutoff
+                    configured = dc_setting.get("configured", native_channel.get(
+                        "dc_removal_configured",
+                        "enabled" in dc_setting or "dc_removal_enabled" in native_channel))
+                    dc_configured = configured if isinstance(configured, bool) else False
             except (TypeError, ValueError, OverflowError):
                 pass
             channels.append(
@@ -1798,6 +1809,7 @@ def load_legacy_vna(path: str | Path) -> SavedSession:
                     iepe_current_ma=iepe_current_ma,
                     dc_removal_enabled=dc_enabled,
                     dc_removal_cutoff_hz=dc_cutoff,
+                    dc_removal_configured=dc_configured,
                     engineering_unit=eu_text,
                     sensitivity=sensitivity,
                     per_eu_mode=per_eu_mode,

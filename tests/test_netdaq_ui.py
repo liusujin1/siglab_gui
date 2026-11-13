@@ -1355,6 +1355,60 @@ def test_dc_removal_ui_apply_and_sensor_edits_keep_configuration(window):
     assert not window.dc_removal_action.isEnabled()
 
 
+def test_usb_iepe_defaults_follow_mode_but_preserve_explicit_highpass_settings(window):
+    backend = _selectable_usb_backend()
+    window.controller.backend = backend
+    window._apply_backend_sensor_defaults()
+    window._load_session_to_widgets()
+    assert all(ch.dc_removal_enabled and ch.dc_removal_cutoff_hz == .7
+               for ch in window.session.ai_channels)
+    window.channel_table.item(1, 6).setText("dc")
+    assert not window._read_session_from_widgets().ai_channels[1].dc_removal_enabled
+
+    def disable(dialog):
+        dialog.table.item(0, 2).setCheckState(QtCore.Qt.Unchecked)
+        dialog.accept()
+        return QtWidgets.QDialog.Accepted
+
+    with mock.patch.object(DcRemovalDialog, "exec", disable):
+        window._configure_dc_removal()
+    first = window.session.ai_channels[0]
+    assert first.dc_removal_configured and not first.dc_removal_enabled
+    window._load_session_to_widgets()
+    assert not window._read_session_from_widgets().ai_channels[0].dc_removal_enabled
+    assert window.session.ai_channels[2].dc_removal_enabled
+
+
+def test_clear_baseline_button_applies_only_after_dialog_accept(window):
+    backend = _selectable_usb_backend()
+    window.controller.backend = backend
+    window._apply_backend_sensor_defaults()
+    window._load_session_to_widgets()
+    backend._reset_baselines.clear()
+
+    def cancel(dialog):
+        dialog.clear_baselines_button.click()
+        return QtWidgets.QDialog.Rejected
+
+    with mock.patch.object(DcRemovalDialog, "exec", cancel):
+        window._configure_dc_removal()
+    assert not backend._reset_baselines.is_set()
+
+    def accept(dialog):
+        dialog.clear_baselines_button.click()
+        dialog.accept()
+        return QtWidgets.QDialog.Accepted
+
+    with mock.patch.object(DcRemovalDialog, "exec", accept):
+        window._configure_dc_removal()
+    assert backend._reset_baselines.is_set()
+    backend._reset_baselines.clear()
+    window._set_device_connected(True)
+    assert not backend._reset_baselines.is_set()
+    window._set_device_connected(False)
+    assert backend._reset_baselines.is_set()
+
+
 def test_dasp_sensor_can_move_to_ch1_without_hardware_or_second_scaling(app, tmp_path):
     from python_vna.daq.dasp_import import apply_dasp_channels
 

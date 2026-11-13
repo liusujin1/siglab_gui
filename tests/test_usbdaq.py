@@ -332,6 +332,59 @@ def backend(tmp_path):
     return NetDaqBackend(NetDaqSettings(transport="usb", profile_path=str(profile(tmp_path)), timeout=.2))
 
 
+def test_usb_stop_restart_reuses_baseline_and_explicit_reset_clears_it(usb, tmp_path):
+    b = backend(tmp_path)
+    session = config()
+    session.ai_channels[0].dc_removal_enabled = True
+    session.acquisition.frame_size = 1024
+    usb.data = np.tile(np.array([1000, 2000, 3000, 4000], dtype="<i4"), 2048).tobytes()
+    try:
+        b.configure(session)
+        b.start()
+        first = b.read_frame()
+        assert first.frame_index == 0 and first.data.shape == (4, 1024)
+        np.testing.assert_array_equal(first.raw_data[0], np.ones(1024))
+        assert b._dc_baselines.baselines["ai0"] == 1.0
+    finally:
+        b.close()
+    # Use a different first sample to prove that the remembered DC, not x[0], is used.
+    usb.data = np.tile(np.array([1200, 2000, 3000, 4000], dtype="<i4"), 2048).tobytes()
+    try:
+        b.configure(session)
+        info = b.acquisition_provenance()["dc_removal"]["channels"]["ai0"]
+        assert info["initialization"] == "cached_baseline_steady_state"
+        assert info["initial_baseline_v"] == 1.0
+        b.start()
+        frame = b.read_frame()
+        assert frame.frame_index == 0 and frame.data[0, 0] > .19
+        np.testing.assert_array_equal(frame.raw_data[0], np.full(1024, 1.2))
+    finally:
+        b.close()
+    b.reset_dc_baselines()
+    try:
+        b.configure(session)
+        assert b.acquisition_provenance()["dc_removal"]["channels"]["ai0"][
+            "initialization"] == "first_sample_steady_state"
+        b.start()
+        np.testing.assert_allclose(b.read_frame().data[0], 0, atol=1e-12)
+    finally:
+        b.close()
+
+
+def test_usb_actual_adc_saturation_does_not_become_a_remembered_baseline(usb, tmp_path):
+    b = backend(tmp_path)
+    session = config()
+    session.acquisition.frame_size = 2048
+    usb.data = np.tile(np.array([8388607, 2000, -8388608, 4000], dtype="<i4"), 2048).tobytes()
+    try:
+        b.configure(session)
+        b.start()
+        b.read_frame()
+        assert b._dc_baselines.baselines == {"ai1": 2.0, "ai3": 4.0}
+    finally:
+        b.close()
+
+
 @pytest.mark.parametrize("size", [128, 512, 4096, 8192])
 def test_usb_host_record_length_and_timing_match_sent_divisor(usb, tmp_path, size):
     b = backend(tmp_path)
