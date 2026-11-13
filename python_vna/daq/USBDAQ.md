@@ -916,8 +916,13 @@ editor and MC Setup allow smaller Full Scale values and Auto. These are host
 settings for plot extent, percentage-trigger voltage and software overload
 rejection. They never select ADC gain, change counts-to-volts conversion, clip
 stored samples or emit additional USB configuration writes. Auto uses 10 V as
-the trigger/rejection reference. Settings are locked while acquiring/recording.
-Unknown frontend profiles retain their previous read-only behavior.
+the trigger/rejection reference. Hardware mode selection is locked while
+acquiring/recording. The sidebar software-range selector remains available:
+edits immediately affect plot extent, while the running DAQ configuration and
+trigger/rejection thresholds stay at their start values. Pending ranges are
+applied to the next-run settings after the worker stops. Record headers and
+raw voltages are unchanged. Unknown frontend profiles retain their previous
+read-only behavior.
 
 Acquisition provenance keeps the actual profile range in
 `channel_hardware_ranges` (or `channel_nominal_ranges` for DASP declarations);

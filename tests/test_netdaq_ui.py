@@ -948,7 +948,7 @@ def test_usb_mode_selection_is_locked_during_acquisition(window):
     try:
         window._sync_usb_mode_editability()
         assert not window.channel_coupling_combo.isEnabled()
-        assert not window.channel_full_scale_combo.isEnabled()
+        assert window.channel_full_scale_combo.isEnabled()
         assert not window.channel_grid.item(1, 3).flags() & QtCore.Qt.ItemIsEditable
         dialog = MCSetupDialog(window)
         try:
@@ -961,6 +961,85 @@ def test_usb_mode_selection_is_locked_during_acquisition(window):
     assert window.channel_coupling_combo.isEnabled()
     assert window.channel_full_scale_combo.isEnabled()
     assert window.channel_grid.item(1, 3).flags() & QtCore.Qt.ItemIsEditable
+
+
+@pytest.mark.parametrize("record", [False, True])
+@pytest.mark.parametrize("full_scale", [1.25, -1])
+def test_usb_live_range_changes_display_without_mutating_running_configuration(window, record, full_scale):
+    window.controller.backend = _selectable_usb_backend()
+    window._apply_backend_sensor_defaults()
+    window._load_session_to_widgets()
+    window.channel_select_combo.setCurrentIndex(1)
+    window.trigger_source_combo.setCurrentText("Ch2")
+    window.trigger_level_percent_combo.setCurrentText("35%")
+    running = window._read_session_from_widgets()
+    window.top_display_combo.setCurrentText("y(t)")
+    window.top_value_mode_combo.setCurrentText("real")
+    running.ai_channels[1].sensitivity = 1
+    window.channel_table.item(1, 7).setText("1")
+    curves = {"ai1": (np.arange(8, dtype=float), np.linspace(-.1, .1, 8))}
+    window._last_plot_cache["top"] = curves
+    field = "_recording_thread" if record else "_acquisition_thread"
+    setattr(window, field, object())
+    try:
+        window._sync_usb_mode_editability()
+        assert window.channel_full_scale_combo.isEnabled()
+        assert not window.channel_coupling_combo.isEnabled()
+        with mock.patch.object(window.controller.backend, "configure") as configure:
+            window.channel_full_scale_combo.setCurrentIndex(window.channel_full_scale_combo.findData(full_scale))
+        configure.assert_not_called()
+        assert float(window.channel_table.item(1, 9).text()) == full_scale
+        assert window._full_scale_y_extent_for_display("top", curves) == (
+            (-1.5625, 1.5625) if full_scale > 0 else None)
+        assert window.controller.state.session is running
+        assert window._read_session_from_widgets() is running
+        assert running.ai_channels[1].full_scale == 10
+        assert running.acquisition.trigger.level == 3.5
+        assert window.trigger_level_edit.value() == 3.5
+        selected_y_range = window.top_plot.viewRange()[1]
+        if full_scale > 0:
+            assert -2 < selected_y_range[0] < -1.25 < 1.25 < selected_y_range[1] < 2
+        for _ in range(3):
+            window._plot_measurement_view(
+                window.top_plot, mock.Mock(time_data={"t": curves["ai1"][0], "channels": {"ai1": curves["ai1"][1]}},
+                                           metadata={}, sample_rate=1), "time", "real")
+            assert float(window.channel_table.item(1, 9).text()) == full_scale
+            y_range = window.top_plot.viewRange()[1]
+            if full_scale > 0:
+                np.testing.assert_allclose(y_range, selected_y_range)
+            else:
+                assert -.5 < y_range[0] < 0 < y_range[1] < .5
+        window.channel_select_combo.setCurrentIndex(0)
+        window.channel_select_combo.setCurrentIndex(1)
+        assert window.channel_full_scale_combo.currentData() == full_scale
+    finally:
+        setattr(window, field, None)
+    if record:
+        window._recording_thread_finished()
+    else:
+        window._acquisition_thread_finished()
+    assert window._read_session_from_widgets().ai_channels[1].full_scale == full_scale
+    assert window.trigger_level_edit.value() == pytest.approx(.4375 if full_scale > 0 else 3.5)
+    assert not window._pending_display_range_channels
+
+
+def test_first_hit_auto_range_does_not_overwrite_pending_manual_display_range(window):
+    window.controller.backend = _selectable_usb_backend()
+    window._apply_netdaq_limits()
+    window._read_session_from_widgets()
+    window._acquisition_run_id = 1
+    window._acquisition_thread = object()
+    try:
+        window._sync_usb_mode_editability()
+        window.channel_full_scale_combo.setCurrentIndex(window.channel_full_scale_combo.findData(1.25))
+        window._handle_first_hit_settings(1, {
+            "state": "applied", "channel": "ai0", "full_scale_v": .625, "trigger_level_v": .175})
+        assert window.controller.state.session.ai_channels[0].full_scale == .625
+        assert window.channel_table.item(0, 9).text() == "1.25"
+        assert window.channel_full_scale_combo.currentData() == 1.25
+    finally:
+        window._acquisition_thread = None
+        window._commit_pending_display_ranges()
 
 
 def test_usb_software_range_persists_and_updates_trigger_without_changing_hardware_mode(window, tmp_path):
