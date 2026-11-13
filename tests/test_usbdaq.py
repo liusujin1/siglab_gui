@@ -385,6 +385,58 @@ def test_usb_actual_adc_saturation_does_not_become_a_remembered_baseline(usb, tm
         b.close()
 
 
+def test_usb_cached_baseline_waits_for_first_complete_stream_nonzero(usb, tmp_path):
+    b = backend(tmp_path)
+    session = config()
+    session.ai_channels[0].dc_removal_enabled = True
+    session.acquisition.frame_size = 1024
+    usb.data = np.tile(np.array([1000, 2000, 3000, 4000], dtype="<i4"), 2048).tobytes()
+    try:
+        b.configure(session)
+        b.start()
+        b.read_frame()
+    finally:
+        b.close()
+    values = np.tile(np.array([1000, 2000, 3000, 4000], dtype="<i4"), (2048, 1))
+    values[:126] = 0
+    values[160:192] = 0
+    usb.data = values.tobytes()
+    session.acquisition.frame_size = 32
+    try:
+        b.configure(session)
+        b.start()
+        frames = [b.read_frame() for _ in range(6)]
+        for index, frame in enumerate(frames):
+            assert frame.frame_index == index and frame.metadata["sample_start_index"] == index * 32
+            assert frame.timestamps[0] == 0 and frame.data.shape == (4, 32)
+        np.testing.assert_allclose(np.concatenate([f.data[0] for f in frames[:5]]), 0, atol=1e-12)
+        original = np.concatenate([f.raw_data[0] for f in frames])
+        np.testing.assert_array_equal(original, values[:192, 0] * .001)
+        assert frames[0].metadata["startup_zero_prefix"]["samples"] == 32
+        assert frames[3].metadata["startup_zero_prefix"]["samples"] == 126
+        assert frames[3].metadata["startup_zero_prefix"]["complete"]
+        assert frames[5].data[0, 0] < -.9
+    finally:
+        b.close()
+
+
+def test_usb_startup_detection_includes_host_disabled_physical_channels(usb, tmp_path):
+    b = backend(tmp_path)
+    session = config()
+    session.ai_channels[0].dc_removal_enabled = True
+    for channel in session.ai_channels[1:]:
+        channel.enabled = False
+    usb.data = np.tile(np.array([0, 2000, 0, 0], dtype="<i4"), 2048).tobytes()
+    try:
+        b.configure(session)
+        b.start()
+        frame = b.read_frame()
+        assert frame.metadata["startup_zero_prefix"]["samples"] == 0
+        assert frame.metadata["startup_zero_prefix"]["complete"]
+        assert b._dc_removal.filters["ai0"]["state"] is not None
+    finally:
+        b.close()
+
 @pytest.mark.parametrize("size", [128, 512, 4096, 8192])
 def test_usb_host_record_length_and_timing_match_sent_divisor(usb, tmp_path, size):
     b = backend(tmp_path)

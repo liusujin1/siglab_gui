@@ -9,6 +9,31 @@ import numpy as np
 from .base import DaqBackendError
 
 
+USB_STARTUP_ZERO_POLICY = "usb2404_all_adc_zero_v1"
+
+
+class UsbStartupZeroPrefix:
+    """Identify only the leading exact-zero run across the complete ADC stream."""
+
+    def __init__(self, channel_names):
+        self.channel_names = list(channel_names)
+        self.samples = 0
+        self.complete = False
+
+    def observe(self, values):
+        if self.complete:
+            return 0
+        active = np.flatnonzero(np.any(values != 0, axis=0))
+        count = int(active[0]) if active.size else values.shape[1]
+        self.samples += count
+        self.complete = bool(active.size)
+        return count
+
+    def description(self):
+        return {"policy": USB_STARTUP_ZERO_POLICY, "channels": list(self.channel_names),
+                "samples": self.samples, "complete": self.complete}
+
+
 class DcBaselineMemory:
     """Bounded raw-voltage statistics; only completed blocks enter the cache."""
 
@@ -119,18 +144,25 @@ class DcRemoval:
                          for name, entry in self.filters.items()},
         }
 
-    def process(self, names, data):
+    def process(self, names, data, *, initial_zero_samples=0):
         values = np.asarray(data)
         if not self.enabled:
             return values
         if values.ndim != 2 or values.shape[0] != len(names):
             raise DaqBackendError("自动去直流的通道或数据形状无效")
+        if (isinstance(initial_zero_samples, bool) or not isinstance(initial_zero_samples, int)
+                or not 0 <= initial_zero_samples <= values.shape[1]):
+            raise DaqBackendError("启动零段长度无效")
         if not np.all(np.isfinite(values)):
             raise DaqBackendError("自动去直流收到非有限电压数据")
+        if initial_zero_samples and (
+                np.any(values[:, :initial_zero_samples] != 0)
+                or any(entry["state"] is not None for entry in self.filters.values())):
+            raise DaqBackendError("启动零段不能包含非零电压或出现在有效采样之后")
         from scipy.signal import sosfilt
 
         result = values.astype(np.float64, copy=True)
-        if not values.shape[1]:
+        if values.shape[1] == initial_zero_samples:
             return result
         for row, name in enumerate(names):
             entry = self.filters.get(name)
@@ -139,15 +171,17 @@ class DcRemoval:
             state = entry["state"]
             if state is None:
                 if entry["baseline"] is None:
-                    entry["baseline"] = float(result[row, 0])
+                    entry["baseline"] = float(result[row, initial_zero_samples])
                 state = entry["initial"] * entry["baseline"]
-            result[row], entry["state"] = sosfilt(entry["sos"], result[row], zi=state)
+            result[row, initial_zero_samples:], entry["state"] = sosfilt(
+                entry["sos"], result[row, initial_zero_samples:], zi=state)
         return result
 
-    def apply_frame(self, frame):
+    def apply_frame(self, frame, *, initial_zero_samples=0):
         if self.enabled:
             frame.raw_data = frame.data
-            frame.data = self.process(frame.channel_names, frame.data)
+            frame.data = self.process(
+                frame.channel_names, frame.data, initial_zero_samples=initial_zero_samples)
             if "dc_removal" in frame.metadata:
                 frame.metadata["dc_removal"] = self.description()
         return frame

@@ -8,7 +8,7 @@ from scipy.signal import butter, sosfilt, sosfilt_zi
 from python_vna.continuous_recording import ContinuousDatWriter
 from python_vna.controller import VnaController
 from python_vna.daq.base import BackendFrame, DaqBackendError
-from python_vna.daq.dc_removal import DcBaselineMemory, DcRemoval
+from python_vna.daq.dc_removal import DcBaselineMemory, DcRemoval, UsbStartupZeroPrefix
 from python_vna.daq.replay import ReplayBackend, ReplayComplete, ReplaySource
 from python_vna.models import SavedSession
 from python_vna.storage import default_session_config, load_legacy_vna, save_legacy_vna
@@ -113,6 +113,161 @@ def test_overload_and_invalid_blocks_cannot_establish_baseline():
     assert not memory.baselines
     memory.observe(["ai0"], np.full((1, 1), 3.0))
     assert memory.baselines == {"ai0": 3.0}
+
+
+def test_startup_zero_prefix_does_not_advance_filter_and_preserves_later_real_zeros():
+    s = session_for(rate=2560, size=4096)
+    s.ai_channels[0].dc_removal_cutoff_hz = .7
+    baseline = .0035856268368661404
+    tail = baseline + .0002 * np.sin(2 * np.pi * 12 * np.arange(3970) / 2560 + .9)
+    raw = np.vstack((np.r_[np.zeros(126), tail], np.r_[np.zeros(126), np.full(3970, .001)]))
+    detector = UsbStartupZeroPrefix(["ai0", "ai1"])
+    correction = DcRemoval(s.ai_channels, 2560, initial_baselines={"ai0": baseline})
+    outputs = []
+    for begin, end in ((0, 32), (32, 81), (81, 160), (160, 4096)):
+        block = raw[:, begin:end]
+        prefix = detector.observe(block)
+        outputs.append(correction.process(["ai0", "ai1"], block, initial_zero_samples=prefix))
+        if end <= 126:
+            assert correction.filters["ai0"]["state"] is None
+    output = np.concatenate(outputs, axis=1)
+    np.testing.assert_array_equal(output[:, :126], raw[:, :126])
+    expected = DcRemoval(s.ai_channels, 2560, initial_baselines={"ai0": baseline}).process(
+        ["ai0", "ai1"], raw[:, 126:])
+    np.testing.assert_allclose(output[:, 126:], expected, atol=1e-14)
+    np.testing.assert_array_equal(output[1], raw[1])
+    assert detector.description()["samples"] == 126 and detector.complete
+    old = DcRemoval(s.ai_channels, 2560, initial_baselines={"ai0": baseline}).process(["ai0", "ai1"], raw)
+    assert old[0, 0] * (9.80665 / 5) == pytest.approx(-.00702656, abs=1e-8)
+    assert detector.observe(np.zeros((2, 16))) == 0
+    # Actual zeros after valid samples must drive the ordinary high-pass response.
+    later = correction.process(["ai0", "ai1"], np.zeros((2, 16)))
+    assert later[0, 0] < -.002
+    with pytest.raises(DaqBackendError, match="启动零段"):
+        correction.process(["ai0", "ai1"], np.zeros((2, 16)), initial_zero_samples=16)
+
+
+@pytest.mark.parametrize("storage_format", ["binary", "text"])
+def test_startup_zero_prefix_raw_record_replays_subset_and_segment_offsets(tmp_path, storage_format):
+    s = session_for()
+    s.ai_channels[0].dc_removal_cutoff_hz = .7
+    names = ["ai0", "ai1", "ai2", "ai3"]
+    raw = np.full((4, 256), 3.0)
+    raw[:, :40] = 0
+    raw[:2, 40:45] = 0  # Other physical channels are already producing data.
+    raw[:2, 64:69] = 0  # Genuine zeros at the beginning of the next file.
+    detector = UsbStartupZeroPrefix(names)
+    correction = DcRemoval(s.ai_channels, 128, initial_baselines={"ai0": 3.0})
+    folder = tmp_path / "record"
+    clock = [0.0]
+    writer = ContinuousDatWriter(
+        folder, s, device_name=None, channel_names=names[:2], software_version="test",
+        storage_format=storage_format, segment_seconds=.5, compress_closed_segments=False,
+        monotonic_fn=lambda: clock[0],
+        daq_provenance=dict(dc_removed=False, dc_removal=correction.description(),
+                            startup_zero_prefix=detector.description()))
+    expected = []
+    for begin in range(0, 256, 32):
+        clock[0] = begin / 128
+        block = raw[:, begin:begin + 32]
+        prefix = detector.observe(block)
+        expected.append(correction.process(names[:2], block[:2], initial_zero_samples=prefix))
+        writer.write_frame(BackendFrame(
+            128, names[:2], block[:2], np.arange(32) / 128, begin // 32,
+            metadata={"startup_zero_prefix": detector.description()}))
+    writer.close()
+    manifest = json.loads((folder / "manifest.json").read_text())
+    info = manifest["daq_provenance"]["startup_zero_prefix"]
+    assert info["samples"] == 40 and info["complete"]
+    paths = [folder, folder / manifest["segments"][0]["path"]]
+    for path in paths:
+        replay = ReplayBackend(path, realtime=False)
+        replay.configure(s)
+        replay.start()
+        outputs = []
+        try:
+            while True:
+                outputs.append(replay.read_frame().data)
+        except ReplayComplete:
+            pass
+        finally:
+            replay.close()
+        actual = np.concatenate(outputs, axis=1)
+        np.testing.assert_allclose(actual, np.concatenate(expected, axis=1)[:, :actual.shape[1]], atol=1e-12)
+    np.testing.assert_array_equal(np.concatenate(list(ReplaySource(folder).blocks(17)), axis=1), raw[:2])
+    later_path = folder / manifest["segments"][1]["path"]
+    later = ReplayBackend(later_path, realtime=False)
+    later.configure(s)
+    later.start()
+    try:
+        assert later.source.record_start_sample == 64
+        assert later.acquisition_provenance()["startup_zero_prefix"]["samples"] == 0
+        assert later.read_frame().data[0, 0] < -2.9
+    finally:
+        later.close()
+    if storage_format == "text":
+        (folder / "manifest.json").unlink()
+        # An isolated later DAT has an explicit source offset in its header.
+        standalone = ReplayBackend(later_path, realtime=False)
+        standalone.configure(s)
+        standalone.start()
+        try:
+            assert standalone.read_frame().data[0, 0] < -2.9
+        finally:
+            standalone.close()
+        incomplete = ReplayBackend(paths[1], realtime=False)
+        incomplete.configure(s)
+        assert "manifest.json" in incomplete.acquisition_provenance()["warning"]
+        incomplete.close()
+
+
+def test_replay_without_usb_startup_provenance_does_not_guess_zero_samples(tmp_path):
+    s = session_for()
+    folder = tmp_path / "ordinary"
+    raw = np.full((2, 128), 3.0)
+    raw[:, :16] = 0
+    write_raw(folder, s, raw)
+    replay = ReplayBackend(folder, realtime=False)
+    replay.configure(s)
+    replay.start()
+    try:
+        first = replay.read_frame()
+        assert "startup_zero_prefix" not in first.metadata
+        assert replay._dc_removal.filters["ai0"]["state"] is not None
+    finally:
+        replay.close()
+
+
+def test_isolated_full_channel_dat_detects_startup_before_selecting_replay_channels(tmp_path):
+    s = session_for()
+    raw = np.full((2, 128), 3.0)
+    raw[:, :20] = 0
+    raw[0, 20:25] = 0
+    detector = UsbStartupZeroPrefix(["ai0", "ai1"])
+    correction = DcRemoval(s.ai_channels, 128, initial_baselines={"ai0": 3.0})
+    folder = tmp_path / "standalone"
+    writer = ContinuousDatWriter(
+        folder, s, device_name=None, channel_names=["ai0", "ai1"], software_version="test",
+        storage_format="text", compress_closed_segments=False,
+        daq_provenance=dict(dc_removed=False, dc_removal=correction.description(),
+                            startup_zero_prefix=detector.description()))
+    for begin in range(0, 128, 32):
+        writer.write_frame(BackendFrame(128, ["ai0", "ai1"], raw[:, begin:begin + 32],
+                                       np.arange(32) / 128, begin // 32))
+    writer.close()
+    (folder / "manifest.json").unlink()
+    s.ai_channels[1].enabled = False
+    replay = ReplayBackend(folder / "segment_0001.dat", realtime=False)
+    replay.configure(s)
+    replay.start()
+    try:
+        frame = replay.read_frame()
+        assert frame.metadata["startup_zero_prefix"]["samples"] == 20
+        assert frame.metadata["startup_zero_prefix"]["complete"]
+        np.testing.assert_array_equal(frame.data[0, :20], np.zeros(20))
+        assert frame.data[0, 20] < -2.9
+    finally:
+        replay.close()
 
 
 def test_cached_baseline_reduces_first_frame_low_frequency_transient_without_losing_samples():
@@ -234,6 +389,41 @@ def test_cached_initialization_keeps_first_trigger_and_first_average(tmp_path):
     finally:
         controller.close()
 
+
+def test_startup_zero_prefix_cannot_false_trigger_or_lose_first_real_hit(tmp_path):
+    s = session_for()
+    s.acquisition.trigger.enabled = True
+    s.acquisition.trigger.mode = "Every Frame"
+    s.acquisition.trigger.source = "ai0"
+    s.acquisition.trigger.level = .5
+    s.acquisition.trigger.pretrigger_samples = 0
+    raw = np.full((2, 256), 3.0)
+    raw[:, :40] = 0
+    raw[0, 41] = 4.0
+    correction = DcRemoval(s.ai_channels, 128, initial_baselines={"ai0": 3.0})
+    detector = UsbStartupZeroPrefix(["ai0", "ai1"])
+    detector.observe(raw)
+    folder = tmp_path / "trigger"
+    writer = ContinuousDatWriter(
+        folder, s, device_name=None, channel_names=["ai0", "ai1"], software_version="test",
+        storage_format="binary", compress_closed_segments=False,
+        daq_provenance=dict(dc_removed=False, dc_removal=correction.description(),
+                            startup_zero_prefix=detector.description()))
+    for begin in range(0, 256, 32):
+        writer.write_frame(BackendFrame(128, ["ai0", "ai1"], raw[:, begin:begin + 32],
+                                       np.arange(32) / 128, begin // 32))
+    writer.close()
+    controller = VnaController(ReplayBackend(folder, realtime=False), s)
+    controller.set_averaging_enabled(True)
+    controller.configure()
+    controller.start()
+    try:
+        measurement = controller.read_and_process()
+        assert measurement.metadata["average_count"] == 1
+        assert measurement.metadata["daq_provenance"]["trigger_sample_index"] == 41
+        assert measurement.time_data["channels"]["ai0"][0] > .9
+    finally:
+        controller.close()
 
 @pytest.mark.parametrize("cutoff", [0, -1, float("nan"), float("inf"), 64, 65])
 def test_invalid_cutoff_cannot_start(cutoff):

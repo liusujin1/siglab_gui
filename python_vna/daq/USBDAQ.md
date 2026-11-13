@@ -966,3 +966,31 @@ does not reproduce the preceding segment's filter history.
 Baseline memory reduces initialization error; it cannot remove every transient
 after a sensor/offset change. The 0.7 Hz filter's own low-frequency attenuation
 and phase response remain present. Reset after changing sensors.
+
+## Leading zero samples and high-pass initialization (2026-11-13)
+
+The archived CH2 raw capture contains 126 exact-zero samples at its beginning
+(49.21875 ms at 2560 Hz). Initializing high-pass with the remembered 3.586 mV
+offset and then filtering that prefix reproduces approximately -0.00703 m/s^2
+at 5 V/g, followed by an additional offset when normal samples arrive.
+
+For the qualified USB2404 descriptor/firmware, with zero-count conversion 0,
+the backend now identifies the leading exact-zero run across **all physical
+ADC channels**, including host-disabled ones. Detection ends permanently at
+the first sample with any nonzero ADC channel. Subsequent zeros are ordinary
+measurements. Only this initial prefix bypasses high-pass and baseline
+statistics; filter state remains uninitialized until samples after the prefix.
+The original prefix, timestamps, sample count and frame indices are retained.
+No native read is added, no entire frame is discarded and no per-frame mean
+is subtracted. This is an observed startup pattern, not general sensor-fault
+detection or a guarantee that every startup transient is removed.
+
+`startup_zero_prefix` provenance records the policy, physical channel names,
+observed count and whether detection has finished. Record updates the manifest
+as the length becomes known, without rewriting raw samples. Replay uses that
+final count before applying channel selection. Individual segments account for
+their original sample offset; new text headers include `segment_start_sample`.
+An individual DAT also uses a matching adjacent manifest when available. An
+isolated first DAT can infer the prefix only if it contains all detector
+channels; otherwise a replay warning requests the original manifest/directory.
+Ordinary recordings without this USB policy are never scanned heuristically.

@@ -292,6 +292,7 @@ class NetDaqBackend(BaseDaqBackend):
         self._sample_index = 0
         self._frame_index = 0
         self._trigger = None
+        self._startup_zeros = None
         from .dc_removal import DcBaselineMemory
 
         self._dc_baselines = DcBaselineMemory()
@@ -519,6 +520,15 @@ class NetDaqBackend(BaseDaqBackend):
         acq.sample_rate = actual
         self._pending.clear()
         self._sample_index = self._frame_index = 0
+        self._startup_zeros = None
+        if self.settings.transport == "usb":
+            from .usbdaq import COUPLING_DESCRIPTOR, COUPLING_FIRMWARE
+            from .dc_removal import UsbStartupZeroPrefix
+
+            if (profile.descriptor == COUPLING_DESCRIPTOR and profile.firmware_hex == COUPLING_FIRMWARE.hex()
+                    and all(option["zero_count"] == 0 for _, _, option in selected)):
+                self._startup_zeros = UsbStartupZeroPrefix(
+                    [f"ai{index}" for index in range(len(profile.channels))])
 
     def start(self):
         self._check_owner()
@@ -655,6 +665,7 @@ class NetDaqBackend(BaseDaqBackend):
             raise NetDaqProtocolError("USBDAQ stream contains invalid signed 24-bit samples")
         data = np.vstack([(values[index].astype(np.float64) - float(option["zero_count"]))
                           * float(option["volts_per_count"]) for index, name, option in self._selected])
+        prefix = self._startup_zeros.observe(values) if self._startup_zeros is not None else 0
         frame = BackendFrame(
             self._rate, [name for index, name, option in self._selected], data,
             np.arange(frame_size, dtype=float) / self._rate, self._frame_index,
@@ -667,8 +678,8 @@ class NetDaqBackend(BaseDaqBackend):
                 (values[index] <= -8388608) | (values[index] >= 8388607)
                 for index, _name, _option in self._selected
             ])
-            self._dc_baselines.observe(frame.channel_names, frame.data, saturated)
-        return self._dc_removal.apply_frame(frame)
+            self._dc_baselines.observe(frame.channel_names, frame.data[:, prefix:], saturated[:, prefix:])
+        return self._dc_removal.apply_frame(frame, initial_zero_samples=prefix)
 
     def acquisition_provenance(self) -> dict:
         """JSON-safe acquisition facts, also available before Record's first frame."""
@@ -719,6 +730,8 @@ class NetDaqBackend(BaseDaqBackend):
             result["dc_removal"] = self._dc_removal.description()
             result["dc_removed"] = True
             result["raw_voltage_available"] = True
+        if self._startup_zeros is not None:
+            result["startup_zero_prefix"] = self._startup_zeros.description()
         result["electrical_calibration_verified"] = profile.qualification == "physical_verified"
         if profile.qualification == "dasp_parameters":
             result["channel_nominal_ranges"] = result.pop("channel_hardware_ranges")

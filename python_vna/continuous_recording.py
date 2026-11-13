@@ -230,6 +230,17 @@ class ContinuousDatWriter:
             raise ValueError(
                 "Continuous recording channel count does not match the configured channels."
             )
+        startup = frame.metadata.get("startup_zero_prefix")
+        if startup is not None and self.daq_provenance is not None:
+            from python_vna.daq.dc_removal import USB_STARTUP_ZERO_POLICY
+
+            if (isinstance(startup, dict) and startup.get("policy") == USB_STARTUP_ZERO_POLICY
+                    and isinstance(startup.get("samples"), int)
+                    and not isinstance(startup["samples"], bool) and startup["samples"] >= 0
+                    and isinstance(startup.get("complete"), bool)):
+                # The exact length is unknown when the initial header is created.
+                # Keep the manifest current without rewriting raw sample files.
+                self.daq_provenance["startup_zero_prefix"] = json.loads(json.dumps(startup))
         if "read_end_unix_ns" in frame.metadata:
             fallback_end_unix_ns = int(frame.metadata["read_end_unix_ns"])
         else:
@@ -371,6 +382,7 @@ class ContinuousDatWriter:
                 daq_provenance=self.daq_provenance,
             )
             header["segment_index"] = index
+            header["segment_start_sample"] = self._total_samples
             handle = path.open("w", encoding="utf-8", newline="\n")
             _write_text_header(handle, header)
         self._segment = _SegmentState(
