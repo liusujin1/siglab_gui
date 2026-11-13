@@ -322,6 +322,24 @@ def test_auto_detection_does_not_bypass_uncertain_stop(window):
     refresh.assert_not_called()
 
 
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_passive_poll_only_reconfigures_controls_when_connection_changes(window, disconnect):
+    window.controller.backend = _selectable_usb_backend()
+    window._apply_hardware_snapshot(_discovery_snapshot(usb=True))
+    window._apply_netdaq_limits()
+    window._device_refresh_connection_only = True
+    window._device_refresh_control_state = window._connection_control_state()
+    window._pending_hardware_snapshot = _discovery_snapshot(usb=not disconnect)
+    thread = mock.Mock()
+    thread.wait.return_value = True
+    window._device_refresh_thread = thread
+    with mock.patch.object(window, "_apply_netdaq_limits", wraps=window._apply_netdaq_limits) as apply:
+        window._device_refresh_finished()
+    assert apply.call_count == int(disconnect)
+    assert window.device_status_light.property("connected") == (not disconnect)
+    assert window.start_button.isEnabled() == (not disconnect)
+
+
 def test_auto_detection_missing_profile_uses_readonly_usb_without_erasing_saved_path(window):
     window.controller.backend = build_backend("ni")
     settings = NetDaqSettings(transport="usb", profile_path="does-not-exist.json")
@@ -345,6 +363,118 @@ def test_auto_detection_skips_open_configuration_dialogs(window, monkeypatch):
         window._apply_hardware_snapshot(_discovery_snapshot(usb=True))
     refresh.assert_not_called()
     assert window._hardware_backend_key() == "ni"
+
+
+@pytest.mark.parametrize("control", ["channel_coupling_combo", "channel_full_scale_combo"])
+def test_connection_poll_does_not_interrupt_channel_dropdown(window, app, control):
+    window.controller.backend = _selectable_usb_backend()
+    window._apply_netdaq_limits()
+    window.show()
+    combo = getattr(window, control)
+    combo.showPopup()
+    app.processEvents()
+    try:
+        assert combo.view().isVisible()
+        with mock.patch.object(window, "refresh_devices_async") as refresh:
+            window._poll_device_connection()
+        refresh.assert_not_called()
+        assert combo.view().isVisible()
+    finally:
+        combo.hidePopup()
+
+
+@pytest.mark.parametrize("control", ["channel_coupling_combo", "channel_full_scale_combo"])
+def test_inflight_device_refresh_waits_for_dropdown_selection(window, app, monkeypatch, control):
+    window.controller.backend = _selectable_usb_backend()
+    window._apply_netdaq_limits()
+    window.show()
+    combo = getattr(window, control)
+    combo.showPopup()
+    app.processEvents()
+    thread, worker, snapshot = mock.Mock(), object(), _discovery_snapshot(usb=True)
+    thread.wait.return_value = True
+    window._device_refresh_thread = thread
+    window._device_refresh_worker = worker
+    window._pending_hardware_snapshot = snapshot
+    scheduled = []
+    monkeypatch.setattr(QtCore.QTimer, "singleShot", lambda delay, callback: scheduled.append(callback))
+    try:
+        with mock.patch.object(window, "_apply_hardware_snapshot") as apply:
+            window._device_refresh_finished()
+            assert combo.view().isVisible()
+            assert window._device_refresh_thread is thread
+            assert window._device_refresh_worker is worker
+            assert window._pending_hardware_snapshot is snapshot
+            thread.deleteLater.assert_not_called()
+            apply.assert_not_called()
+            assert len(scheduled) == 1
+            combo.hidePopup()
+            combo.setCurrentIndex(combo.findData("dc" if control == "channel_coupling_combo" else 1.25))
+            scheduled.pop()()
+            apply.assert_called_once_with(snapshot)
+        thread.deleteLater.assert_called_once_with()
+        assert window._device_refresh_thread is None
+        assert window._device_refresh_worker is None
+        assert combo.currentData() == ("dc" if control == "channel_coupling_combo" else 1.25)
+    finally:
+        combo.hidePopup()
+        window._device_refresh_thread = None
+        window._device_refresh_worker = None
+        window._pending_hardware_snapshot = None
+
+
+def test_manual_refresh_results_wait_for_open_channel_dropdown(window, app, monkeypatch):
+    window.controller.backend = _selectable_usb_backend()
+    window._apply_netdaq_limits()
+    window.show()
+    combo = window.channel_coupling_combo
+    combo.showPopup()
+    app.processEvents()
+    thread = mock.Mock()
+    thread.wait.return_value = True
+    window._device_refresh_thread = thread
+    scheduled = []
+    monkeypatch.setattr(QtCore.QTimer, "singleShot", lambda delay, callback: scheduled.append(callback))
+    try:
+        with mock.patch.object(window, "_apply_device_list") as apply:
+            window._handle_devices_ready([])
+            window._device_refresh_finished()
+            apply.assert_not_called()
+            assert window._pending_device_list == []
+            assert combo.view().isVisible()
+            combo.hidePopup()
+            scheduled.pop()()
+            apply.assert_called_once_with([])
+            assert window._pending_device_list is None
+    finally:
+        combo.hidePopup()
+        window._device_refresh_thread = None
+        window._pending_device_list = None
+
+
+@pytest.mark.parametrize("control", ["channel_coupling_combo", "channel_full_scale_combo"])
+def test_usb_capability_sync_does_not_close_open_dropdown(window, app, control):
+    window.controller.backend = _selectable_usb_backend()
+    window._apply_netdaq_limits()
+    window.show()
+    combo = getattr(window, control)
+    combo.showPopup()
+    app.processEvents()
+    try:
+        assert combo.view().isVisible()
+        for _ in range(3):
+            window._apply_netdaq_limits()
+            assert combo.view().isVisible()
+        target = combo.findData("dc" if control == "channel_coupling_combo" else 1.25)
+        rect = combo.view().visualRect(combo.model().index(target, 0))
+        QTest.mouseClick(combo.view().viewport(), QtCore.Qt.LeftButton, pos=rect.center())
+        app.processEvents()
+        assert not combo.view().isVisible()
+        config = window._read_session_from_widgets()
+        assert (config.ai_channels[0].coupling if control == "channel_coupling_combo"
+                else config.ai_channels[0].full_scale) == ("dc" if control == "channel_coupling_combo" else 1.25)
+    finally:
+        combo.hidePopup()
 
 
 def test_auto_detection_cannot_switch_when_previous_backend_close_fails(window):
@@ -818,7 +948,7 @@ def test_usb_mode_selection_is_locked_during_acquisition(window):
     try:
         window._sync_usb_mode_editability()
         assert not window.channel_coupling_combo.isEnabled()
-        assert not window.channel_full_scale_combo.isEnabled()
+        assert window.channel_full_scale_combo.isEnabled()
         assert not window.channel_grid.item(1, 3).flags() & QtCore.Qt.ItemIsEditable
         dialog = MCSetupDialog(window)
         try:
@@ -831,6 +961,85 @@ def test_usb_mode_selection_is_locked_during_acquisition(window):
     assert window.channel_coupling_combo.isEnabled()
     assert window.channel_full_scale_combo.isEnabled()
     assert window.channel_grid.item(1, 3).flags() & QtCore.Qt.ItemIsEditable
+
+
+@pytest.mark.parametrize("record", [False, True])
+@pytest.mark.parametrize("full_scale", [1.25, -1])
+def test_usb_live_range_changes_display_without_mutating_running_configuration(window, record, full_scale):
+    window.controller.backend = _selectable_usb_backend()
+    window._apply_backend_sensor_defaults()
+    window._load_session_to_widgets()
+    window.channel_select_combo.setCurrentIndex(1)
+    window.trigger_source_combo.setCurrentText("Ch2")
+    window.trigger_level_percent_combo.setCurrentText("35%")
+    running = window._read_session_from_widgets()
+    window.top_display_combo.setCurrentText("y(t)")
+    window.top_value_mode_combo.setCurrentText("real")
+    running.ai_channels[1].sensitivity = 1
+    window.channel_table.item(1, 7).setText("1")
+    curves = {"ai1": (np.arange(8, dtype=float), np.linspace(-.1, .1, 8))}
+    window._last_plot_cache["top"] = curves
+    field = "_recording_thread" if record else "_acquisition_thread"
+    setattr(window, field, object())
+    try:
+        window._sync_usb_mode_editability()
+        assert window.channel_full_scale_combo.isEnabled()
+        assert not window.channel_coupling_combo.isEnabled()
+        with mock.patch.object(window.controller.backend, "configure") as configure:
+            window.channel_full_scale_combo.setCurrentIndex(window.channel_full_scale_combo.findData(full_scale))
+        configure.assert_not_called()
+        assert float(window.channel_table.item(1, 9).text()) == full_scale
+        assert window._full_scale_y_extent_for_display("top", curves) == (
+            (-1.5625, 1.5625) if full_scale > 0 else None)
+        assert window.controller.state.session is running
+        assert window._read_session_from_widgets() is running
+        assert running.ai_channels[1].full_scale == 10
+        assert running.acquisition.trigger.level == 3.5
+        assert window.trigger_level_edit.value() == 3.5
+        selected_y_range = window.top_plot.viewRange()[1]
+        if full_scale > 0:
+            assert -2 < selected_y_range[0] < -1.25 < 1.25 < selected_y_range[1] < 2
+        for _ in range(3):
+            window._plot_measurement_view(
+                window.top_plot, mock.Mock(time_data={"t": curves["ai1"][0], "channels": {"ai1": curves["ai1"][1]}},
+                                           metadata={}, sample_rate=1), "time", "real")
+            assert float(window.channel_table.item(1, 9).text()) == full_scale
+            y_range = window.top_plot.viewRange()[1]
+            if full_scale > 0:
+                np.testing.assert_allclose(y_range, selected_y_range)
+            else:
+                assert -.5 < y_range[0] < 0 < y_range[1] < .5
+        window.channel_select_combo.setCurrentIndex(0)
+        window.channel_select_combo.setCurrentIndex(1)
+        assert window.channel_full_scale_combo.currentData() == full_scale
+    finally:
+        setattr(window, field, None)
+    if record:
+        window._recording_thread_finished()
+    else:
+        window._acquisition_thread_finished()
+    assert window._read_session_from_widgets().ai_channels[1].full_scale == full_scale
+    assert window.trigger_level_edit.value() == pytest.approx(.4375 if full_scale > 0 else 3.5)
+    assert not window._pending_display_range_channels
+
+
+def test_first_hit_auto_range_does_not_overwrite_pending_manual_display_range(window):
+    window.controller.backend = _selectable_usb_backend()
+    window._apply_netdaq_limits()
+    window._read_session_from_widgets()
+    window._acquisition_run_id = 1
+    window._acquisition_thread = object()
+    try:
+        window._sync_usb_mode_editability()
+        window.channel_full_scale_combo.setCurrentIndex(window.channel_full_scale_combo.findData(1.25))
+        window._handle_first_hit_settings(1, {
+            "state": "applied", "channel": "ai0", "full_scale_v": .625, "trigger_level_v": .175})
+        assert window.controller.state.session.ai_channels[0].full_scale == .625
+        assert window.channel_table.item(0, 9).text() == "1.25"
+        assert window.channel_full_scale_combo.currentData() == 1.25
+    finally:
+        window._acquisition_thread = None
+        window._commit_pending_display_ranges()
 
 
 def test_usb_software_range_persists_and_updates_trigger_without_changing_hardware_mode(window, tmp_path):

@@ -1748,6 +1748,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._auto_y_follow_visible_x: dict[str, bool] = {"top": True, "bottom": True}
         self._channel_full_scale_focus: dict[str, str | None] = {"top": None, "bottom": None}
         self._channel_editor_loading = False
+        self._pending_display_range_channels: set[str] = set()
         self._controls_visible = True
         self._controls_last_sizes = [320, 880]
         self._left_panel_mode = "controls"
@@ -1778,6 +1779,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._device_refresh_worker: DeviceRefreshWorker | None = None
         self._pending_acquisition_request: str | None = None
         self._pending_hardware_snapshot = None
+        self._pending_device_list = None
+        self._device_refresh_control_state = None
         self._hardware_session_cache = {}
         self._auto_hardware_presence = None
         self._startup_session_thread: QtCore.QThread | None = None
@@ -1829,7 +1832,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if (self._acquisition_thread is not None or self._recording_thread is not None
                 or self._startup_session_thread is not None or self._close_confirmed
                 or self._pending_acquisition_request is not None
-                or QtWidgets.QApplication.activeModalWidget() is not None):
+                or QtWidgets.QApplication.activeModalWidget() is not None
+                or QtWidgets.QApplication.activePopupWidget() is not None):
             return
         if self.controller.backend.__class__.__name__ not in {"NIDaqBackend", "NetDaqBackend"}:
             self._set_device_connected(False)
@@ -5281,7 +5285,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _channel_full_scale_writable(self, row: int) -> bool:
         if self._channel_software_full_scale_limit(row) is not None:
-            return self._acquisition_thread is None and self._recording_thread is None
+            return True
         return self._channel_hardware_settings_writable(row)
 
     def _channel_full_scale_options(self, row: int) -> list[str]:
@@ -5299,7 +5303,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._channel_software_full_scale_limit(row) is not None:
             return ("硬件输入固定为 ±10 V；此处设置显示范围、百分比触发阈值及软件过载剔除阈值。\n"
                     "不会改变 ADC 增益、电压换算或原始记录。Auto 使用 ±10 V 作为阈值基准。\n"
-                    "请在停止采集后修改；图窗自动范围不会改动此设置。")
+                    "采集中修改仅调整显示，本轮触发和剔除判据保持不变；停止后用于下次采集。\n"
+                    "图窗自动范围不会改动此设置。")
         return ""
 
     def _channel_usb_mode_control(self, row: int) -> bool:
@@ -5592,8 +5597,6 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.channel_iepe_checkbox.setEnabled(False)
         self.channel_iepe_current_edit.setEnabled(False)
-        self.channel_coupling_combo.setEnabled(False)
-        self.channel_full_scale_combo.setEnabled(False)
         self.__dict__.setdefault("_netdaq_editor_tooltips", {
             name: getattr(self, name).toolTip() for name in (
                 "channel_offset_edit", "channel_physical_edit", "channel_reference_checkbox")})
@@ -5605,6 +5608,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.channel_reference_checkbox.setToolTip("请在通道设置弹窗中选择传函参考通道。")
         if backend.profile is None or not 0 <= row < len(backend.profile.channels):
             if row == self.channel_list.currentRow():
+                self.channel_coupling_combo.setEnabled(False)
+                self.channel_full_scale_combo.setEnabled(False)
                 self.channel_iepe_checkbox.setToolTip("NetDAQ IEPE 属于设备上报的通道模式，不能通过耦合索引设置")
                 self.channel_iepe_checkbox.setText("IEPE（未确认）")
                 previous = self._channel_editor_loading
@@ -5731,6 +5736,20 @@ class MainWindow(QtWidgets.QMainWindow):
             else [row]
         )
         target_rows = list(rows)
+        if (full_scale_only and self._channel_software_full_scale_limit(row) is not None
+                and not self._can_save_session()):
+            aliases: set[str] = set()
+            for target_row in target_rows:
+                if self._channel_software_full_scale_limit(target_row) is None:
+                    continue
+                value = self._normalize_channel_full_scale(target_row, self._full_scale_from_combo())
+                self.channel_table.item(target_row, 9).setText(f"{value:.12g}")
+                self._pending_display_range_channels.add(self.channel_table.item(target_row, 1).text())
+                aliases.update(self._channel_aliases_for_table_row(target_row))
+            self._load_channel_editor_from_row(row)
+            self._sync_channel_grid()
+            self._refresh_full_scale_axis_ranges_for_channels(list(aliases), force_auto_y=True)
+            return
         old_full_scales = {
             target_row: self._channel_table_full_scale(target_row)
             for target_row in target_rows
@@ -6472,6 +6491,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.channel_table.setItem(row, 14, QtWidgets.QTableWidgetItem(""))
 
     def _read_session_from_widgets(self) -> SessionConfig:
+        if (self.controller.backend.__class__.__name__ == "NetDaqBackend"
+                and not self._can_save_session()):
+            # Running DAQ/processing keeps its start configuration. Display-only
+            # range changes remain in the GUI until both workers have stopped.
+            return self.controller.state.session
         if self.controller.backend.__class__.__name__ == "NetDaqBackend":
             for row in range(self.channel_table.rowCount()):
                 self._sync_netdaq_channel_mode(row)
@@ -6655,7 +6679,9 @@ class MainWindow(QtWidgets.QMainWindow):
         append_log("device refresh async: schedule")
         self._device_refresh_connection_only = connection_only
         self._device_refresh_automatic = self._automatic_hardware_detection()
+        self._device_refresh_control_state = self._connection_control_state()
         self._pending_hardware_snapshot = None
+        self._pending_device_list = None
         if not connection_only and not self._device_refresh_automatic:
             self._set_device_connected(False)
             self.device_combo.clear()
@@ -6681,6 +6707,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def _handle_devices_ready(self, devices) -> None:
         if getattr(self, "_device_refresh_automatic", False):
             self._pending_hardware_snapshot = devices
+            return
+        if QtWidgets.QApplication.activePopupWidget() is not None:
+            self._pending_device_list = list(devices or [])
             return
         if getattr(self, "_device_refresh_connection_only", False):
             selected = self.device_combo.currentData()
@@ -6708,20 +6737,43 @@ class MainWindow(QtWidgets.QMainWindow):
         if thread is not None and not thread.wait(0):
             QtCore.QTimer.singleShot(10, self._device_refresh_finished)
             return
+        # An in-flight poll may finish after a dropdown opens. Keep its result
+        # pending until the user finishes choosing instead of rebuilding editors.
+        if not self._close_confirmed and QtWidgets.QApplication.activePopupWidget() is not None:
+            QtCore.QTimer.singleShot(100, self._device_refresh_finished)
+            return
         if thread is not None:
             thread.deleteLater()
         self._device_refresh_thread = None
         self._device_refresh_worker = None
+        pending_devices = self._pending_device_list
+        self._pending_device_list = None
+        if pending_devices is not None:
+            self._handle_devices_ready(pending_devices)
         snapshot = self._pending_hardware_snapshot
         self._pending_hardware_snapshot = None
         if snapshot is not None:
             self._apply_hardware_snapshot(snapshot)
         self.refresh_devices_button.setEnabled(True)
-        self._apply_netdaq_limits()
+        unchanged = (getattr(self, "_device_refresh_connection_only", False)
+                     and self._device_refresh_control_state == self._connection_control_state())
+        self._device_refresh_control_state = None
+        if not unchanged:
+            self._apply_netdaq_limits()
         if snapshot is not None and not self.auto_device_action.isChecked() and not self._close_confirmed:
             QtCore.QTimer.singleShot(0, self.refresh_devices_async)
         else:
             self._resume_pending_acquisition()
+
+    def _connection_control_state(self) -> tuple:
+        """Passive status polls need not reload unchanged channel editors."""
+        backend = self.controller.backend
+        return (
+            id(backend), id(getattr(backend, "profile", None)),
+            self.device_combo.currentData(), self.channel_table.rowCount(),
+            self.device_status_light.property("connected"), self._auto_hardware_presence,
+            getattr(backend, "ready", True), getattr(backend, "stop_uncertain", False),
+        )
 
     def _connection_preferences(self) -> dict:
         try:
@@ -7652,8 +7704,9 @@ class MainWindow(QtWidgets.QMainWindow):
         session.acquisition.trigger.level_percent = settings["trigger_level_v"] / settings["full_scale_v"] * 100
         for row in range(self.channel_table.rowCount()):
             if self.channel_table.item(row, 1).text() == channel_name:
-                with QtCore.QSignalBlocker(self.channel_table):
-                    self.channel_table.item(row, 9).setText(f"{settings['full_scale_v']:.12g}")
+                if channel_name not in self._pending_display_range_channels:
+                    with QtCore.QSignalBlocker(self.channel_table):
+                        self.channel_table.item(row, 9).setText(f"{settings['full_scale_v']:.12g}")
                 self._sync_channel_grid()
                 if self.channel_list.currentRow() == row:
                     self._load_channel_editor_from_row(row)
@@ -7937,12 +7990,24 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.run_info_label.text() != "State: error":
             self.run_info_label.setText("State: finalizing")
 
+    def _commit_pending_display_ranges(self) -> None:
+        if not self._pending_display_range_channels or not self._can_save_session():
+            return
+        changed = self._pending_display_range_channels
+        self._pending_display_range_channels = set()
+        row = self._trigger_channel_index()
+        if (0 <= row < self.channel_table.rowCount()
+                and self.channel_table.item(row, 1).text() in changed):
+            self._trigger_level_percent_changed(self.trigger_level_percent_combo.currentText())
+        self._read_session_from_widgets()
+
     @QtCore.Slot()
     def _acquisition_thread_finished(self) -> None:
         append_log("acquisition thread: finished")
         self._acquisition_worker = None
         self._acquisition_thread = None
         self._acquisition_stop_event = None
+        self._commit_pending_display_ranges()
         self.start_button.setEnabled(True)
         self.avg_button.setEnabled(True)
         self.record_button.setEnabled(True)
@@ -7977,6 +8042,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._recording_worker = None
         self._recording_thread = None
         self._recording_stop_event = None
+        self._commit_pending_display_ranges()
         self.start_button.setEnabled(True)
         self.avg_button.setEnabled(True)
         self.record_button.setEnabled(True)
