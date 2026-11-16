@@ -994,3 +994,43 @@ An individual DAT also uses a matching adjacent manifest when available. An
 isolated first DAT can infer the prefix only if it contains all detector
 channels; otherwise a replay warning requests the original manifest/directory.
 Ordinary recordings without this USB policy are never scanned heuristically.
+
+## InitAD settling before Start (2026-11-16)
+
+Twenty short hardware diagnostics associated the startup zero run with InitAD:
+at 2560 samples/s immediately starting returned 126 zero samples on all four
+channels. Waiting 10/25/40/50 ms after InitAD reduced that count to 99/61/23/0.
+At 1280 samples/s, 50 ms still returned 62 zeros, whereas 100 ms returned none.
+Immediate captures at 6400 and 12800 samples/s returned 124 and 120 zeros.
+Synchronous and asynchronous USB reads, native buffer sizes of 512/4096/8192
+bytes, and a nonzero initial native-buffer pattern did not change the 2560 Hz
+result. Stop/Start without repeating InitAD returned no zero prefix; this was
+diagnostic only and does not qualify skipping configuration or reusing FIFOs.
+The evidence supports approximately 128 output sample periods of initialization,
+but does not identify an individual ADC filter, FPGA buffer or firmware stage.
+
+The operator authorized a preparation interval, superseding the previous
+immediate-Start requirement for this qualified device. For the exact USB2404
+descriptor and firmware 2.0, the backend now requires
+`128 / actual_sample_rate + 0.005` seconds between successful InitAD acknowledgement
+and Start. Stream preparation counts toward that interval. The owner thread
+waits on its cancellation event in intervals no longer than 10 ms, checking both
+internal and external Stop requests. Cancellation before Start releases resources
+without sending Start; it also works at low rates with multi-second preparation.
+The minimum interval is not an exact UI latency guarantee: OS scheduling and
+USB command execution can take additional time.
+
+No pre-acquisition reads or sample/frame discard were added. The first recorded
+sample still has index zero, the first trigger/average is retained, and Record
+stores raw volts. Existing leading-zero handling remains as a fallback and for
+replay of older recordings. `startup_settle` provenance describes the policy,
+actual rate, minimum interval, completion and elapsed time, and is included in
+measurement/Record metadata. This does not qualify electrical calibration.
+NI, TCP and profiles for other firmware do not inherit the settling policy.
+
+The actual backend, with the existing operator DASP compatibility profile and
+unchanged IEPE modes, passed captures at 1280/2560/6400/12800 samples/s and repeated
+2560 Hz starts: each first frame had zero leading all-channel-zero samples and
+retained all requested samples. Cancelling a 25.6 Hz preparation then restarting,
+three-average collection, and binary Record with complete manifest and settling
+metadata also passed. All tested hardware handles were released.

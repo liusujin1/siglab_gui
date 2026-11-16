@@ -332,6 +332,137 @@ def backend(tmp_path):
     return NetDaqBackend(NetDaqSettings(transport="usb", profile_path=str(profile(tmp_path)), timeout=.2))
 
 
+@pytest.mark.parametrize("requested_rate", [1280, 2560, 3000, 12800])
+def test_usb_settles_after_init_using_actual_rate_before_start(
+        usb, tmp_path, monkeypatch, requested_rate):
+    path = profile(tmp_path)
+    data = json.loads(path.read_text())
+    data["max_sample_rate"] = 128000
+    path.write_text(json.dumps(data))
+    b = NetDaqBackend(NetDaqSettings(transport="usb", profile_path=str(path)))
+    session = config()
+    session.acquisition.sample_rate = requested_rate
+    b.configure(session)
+    now, command_times, waits = [10.0], {}, []
+    original_write = usb.usb_bulk_write
+
+    def write(handle, endpoint, buffer, size, timeout):
+        command_times[ct.string_at(buffer, size)[1]] = now[0]
+        return original_write(handle, endpoint, buffer, size, timeout)
+
+    def wait(seconds):
+        assert 0 < seconds <= .01
+        assert 0x49 in command_times and 0x53 not in command_times
+        waits.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(usb, "usb_bulk_write", write)
+    monkeypatch.setattr("python_vna.daq.netdaq.time.monotonic", lambda: now[0])
+    monkeypatch.setattr(b._cancel, "wait", wait)
+    try:
+        b.start()
+        expected = 128 / session.acquisition.sample_rate + .005
+        assert waits
+        assert command_times[0x53] - command_times[0x49] == pytest.approx(expected)
+        first = b.read_frame()
+        assert first.frame_index == 0 and first.metadata["sample_start_index"] == 0
+        assert first.timestamps[0] == 0
+        np.testing.assert_array_equal(first.raw_data if first.raw_data is not None else first.data,
+                                      np.arange(32).reshape(8, 4).T * .001)
+        settle = first.metadata["startup_settle"]
+        assert settle["minimum_seconds"] == pytest.approx(expected)
+        assert settle["elapsed_seconds"] >= expected - 1e-12
+        assert settle["completed"]
+        assert settle["sample_rate"] == session.acquisition.sample_rate
+        assert [cmd for cmd, _ in usb.commands].count(0x49) == 1
+        assert [cmd for cmd, _ in usb.commands].count(0x53) == 1
+    finally:
+        b.close()
+
+
+def test_usb_settling_counts_stream_preparation_time(usb, tmp_path, monkeypatch):
+    b = backend(tmp_path)
+    b.configure(config())
+    now = [10.0]
+    prepare = b._control.prepare_stream
+
+    def slow_prepare(*args):
+        prepare(*args)
+        now[0] += .5
+
+    def forbidden_wait(_seconds):
+        pytest.fail("Preparation already covered the minimum settling interval")
+
+    monkeypatch.setattr("python_vna.daq.netdaq.time.monotonic", lambda: now[0])
+    monkeypatch.setattr(b._control, "prepare_stream", slow_prepare)
+    monkeypatch.setattr(b._cancel, "wait", forbidden_wait)
+    try:
+        b.start()
+        assert b.acquisition_provenance()["startup_settle"]["elapsed_seconds"] == .5
+    finally:
+        b.close()
+
+
+@pytest.mark.parametrize("stop_source", ["internal", "external"])
+def test_usb_stop_cancels_long_settling_without_start_and_can_restart(
+        usb, tmp_path, monkeypatch, stop_source):
+    b = backend(tmp_path)
+    session = config()
+    session.acquisition.sample_rate = 1
+    external = threading.Event()
+    b.set_stop_event(external)
+    b.configure(session)
+    now = [10.0]
+    monkeypatch.setattr("python_vna.daq.netdaq.time.monotonic", lambda: now[0])
+
+    def cancel(seconds):
+        assert seconds <= .01
+        now[0] += seconds
+        if stop_source == "internal":
+            b.request_stop()
+        else:
+            external.set()
+
+    monkeypatch.setattr(b._cancel, "wait", cancel)
+    try:
+        with pytest.raises(NetDaqStopped):
+            b.start()
+        assert now[0] < 10.02
+        assert b._startup_settle["minimum_seconds"] > 128
+        assert not b._startup_settle["completed"]
+        assert 0x53 not in [cmd for cmd, _ in usb.commands]
+        assert usb.close_count == 1 and not b.stop_uncertain
+        assert b._control is None and b._stream is None
+        external.clear()
+        session.acquisition.sample_rate = 1000
+        b.configure(session)
+        monkeypatch.setattr(b._cancel, "wait", lambda seconds: now.__setitem__(0, now[0] + seconds))
+        b.start()
+        assert b.read_frame().frame_index == 0
+    finally:
+        b.close()
+
+
+def test_usb_other_firmware_does_not_inherit_unqualified_settling(usb, tmp_path, monkeypatch):
+    path = profile(tmp_path)
+    data = json.loads(path.read_text())
+    usb.firmware = reply(0x56, b"\x03\x00")
+    data["firmware_hex"] = usb.firmware.hex()
+    path.write_text(json.dumps(data))
+    b = NetDaqBackend(NetDaqSettings(transport="usb", profile_path=str(path)))
+    b.configure(config())
+
+    def forbidden_wait(_seconds):
+        pytest.fail("The settling policy is only qualified for USB2404 firmware 2.0")
+
+    monkeypatch.setattr(b._cancel, "wait", forbidden_wait)
+    try:
+        b.start()
+        assert "startup_settle" not in b.acquisition_provenance()
+    finally:
+        b.close()
+
+
 def test_usb_stop_restart_reuses_baseline_and_explicit_reset_clears_it(usb, tmp_path):
     b = backend(tmp_path)
     session = config()

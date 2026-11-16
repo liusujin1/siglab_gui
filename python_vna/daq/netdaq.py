@@ -293,6 +293,7 @@ class NetDaqBackend(BaseDaqBackend):
         self._frame_index = 0
         self._trigger = None
         self._startup_zeros = None
+        self._startup_settle = None
         from .dc_removal import DcBaselineMemory
 
         self._dc_baselines = DcBaselineMemory()
@@ -521,14 +522,26 @@ class NetDaqBackend(BaseDaqBackend):
         self._pending.clear()
         self._sample_index = self._frame_index = 0
         self._startup_zeros = None
+        self._startup_settle = None
         if self.settings.transport == "usb":
-            from .usbdaq import COUPLING_DESCRIPTOR, COUPLING_FIRMWARE
+            from .usbdaq import (
+                COUPLING_DESCRIPTOR, COUPLING_FIRMWARE,
+                STARTUP_SETTLE_SAMPLES, STARTUP_SETTLE_MARGIN_SECONDS,
+            )
             from .dc_removal import UsbStartupZeroPrefix
 
-            if (profile.descriptor == COUPLING_DESCRIPTOR and profile.firmware_hex == COUPLING_FIRMWARE.hex()
-                    and all(option["zero_count"] == 0 for _, _, option in selected)):
-                self._startup_zeros = UsbStartupZeroPrefix(
-                    [f"ai{index}" for index in range(len(profile.channels))])
+            if (profile.descriptor == COUPLING_DESCRIPTOR
+                    and profile.firmware_hex == COUPLING_FIRMWARE.hex()):
+                self._startup_settle = {
+                    "method": "init_ad_before_start", "sample_rate": actual,
+                    "sample_periods": STARTUP_SETTLE_SAMPLES,
+                    "margin_seconds": STARTUP_SETTLE_MARGIN_SECONDS,
+                    "minimum_seconds": STARTUP_SETTLE_SAMPLES / actual + STARTUP_SETTLE_MARGIN_SECONDS,
+                    "completed": False,
+                }
+                if all(option["zero_count"] == 0 for _, _, option in selected):
+                    self._startup_zeros = UsbStartupZeroPrefix(
+                        [f"ai{index}" for index in range(len(profile.channels))])
 
     def start(self):
         self._check_owner()
@@ -597,6 +610,7 @@ class NetDaqBackend(BaseDaqBackend):
             struct.pack_into(">I" if self.settings.transport == "usb" else "<I",
                              template, profile.divisor_offset, self._divisor)
             self._control.initialize_ad(bytes(template))
+            initialized = time.monotonic()
             if self.settings.transport == "usb":
                 from .usbdaq import UsbStream
 
@@ -605,6 +619,18 @@ class NetDaqBackend(BaseDaqBackend):
             else:
                 self._stream = WireConnection(self.settings.host, self.settings.stream_port,
                                               self.settings.timeout, self).connect()
+            if self._startup_settle is not None:
+                # USB2404 emits startup zeros until its InitAD settling completes.
+                # Wait before Start; do not acquire and discard the first samples.
+                deadline = initialized + self._startup_settle["minimum_seconds"]
+                while True:
+                    self._check_stop()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._cancel.wait(min(.01, remaining))
+                self._startup_settle.update(
+                    completed=True, elapsed_seconds=time.monotonic() - initialized)
             self._check_stop()
             # A start request may take effect even if its acknowledgement is lost.
             self._may_be_running = True
@@ -732,6 +758,8 @@ class NetDaqBackend(BaseDaqBackend):
             result["raw_voltage_available"] = True
         if self._startup_zeros is not None:
             result["startup_zero_prefix"] = self._startup_zeros.description()
+        if self._startup_settle is not None:
+            result["startup_settle"] = dict(self._startup_settle)
         result["electrical_calibration_verified"] = profile.qualification == "physical_verified"
         if profile.qualification == "dasp_parameters":
             result["channel_nominal_ranges"] = result.pop("channel_hardware_ranges")
