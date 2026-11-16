@@ -76,10 +76,14 @@ function Get-IsolatedPyInstallerPath {
             }
             try {
                 $candidate = [System.IO.Path]::GetFullPath($_).TrimEnd('\') + '\'
-                return -not $candidate.StartsWith(
+                if ($candidate.StartsWith(
                     $codexRuntimePrefix,
                     [System.StringComparison]::OrdinalIgnoreCase
-                )
+                )) {
+                    return $false
+                }
+                # Desktop runtime tools can provide different ICU/UCRT DLLs.
+                return $candidate -notmatch '(?i)\\WindowsApps\\OpenAI\.CodexPrimaryRuntime\.[^\\]+\\'
             }
             catch {
                 return $true

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import unittest
 
 
@@ -165,6 +167,52 @@ class RepositoryConfigTests(unittest.TestCase):
             r"\$env:PATH\s*=\s*Get-IsolatedPyInstallerPath[\s\S]+?&\s+\$pyinstaller",
         )
         self.assertIn("$env:PATH = $originalPath", text)
+
+    @unittest.skipUnless(os.name == "nt", "Windows build environment")
+    def test_build_path_excludes_both_codex_runtime_layouts_and_keeps_other_tools(self):
+        command = r"""
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $env:PYTHONVNA_TEST_ROOT 'scripts/build_vna_suite.ps1'),
+    [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw $errors }
+$function = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Get-IsolatedPyInstallerPath'
+}, $true)
+Invoke-Expression $function.Extent.Text
+$keep = @(
+    'C:\Windows\System32',
+    'D:\Tools\Scientific\bin',
+    'C:\Program Files\WindowsApps\Contoso.Runtime_1.0\bin'
+)
+$drop = @(
+    (Join-Path $env:USERPROFILE '.cache\codex-runtimes\old\native\poppler'),
+    'C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-test_x64\dependencies\native\poppler\Library\bin',
+    'C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v27-test_x64\dependencies\native\powershell'
+)
+$env:PATH = (@($keep) + @($drop)) -join ';'
+@((Get-IsolatedPyInstallerPath) -split ';') | ConvertTo-Json -Compress
+"""
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+            env={**os.environ, "PYTHONVNA_TEST_ROOT": str(ROOT)},
+            capture_output=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            [
+                r"C:\Windows\System32",
+                r"D:\Tools\Scientific\bin",
+                r"C:\Program Files\WindowsApps\Contoso.Runtime_1.0\bin",
+            ],
+        )
 
 
 if __name__ == "__main__":
