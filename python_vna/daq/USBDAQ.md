@@ -872,10 +872,10 @@ command. Pin count/bit mapping are not inferred, digital output stays disabled,
 and charge/other channel values remain rejected. Source files reporting
 nominal software ranges are still not independent amplitude calibration.
 
-Hardware DC blocking and the optional 0.7 Hz software filter are separate.
-The application does not automatically enable the software filter for IEPE and
-does not remove each frame's mean or discard startup frames. The software
-dialog explains the additional attenuation/phase change.
+Hardware DC blocking and the 0.7 Hz software filter are separate. As of
+2026-11-13, qualified USB2404 IEPE channels default to software high-pass;
+DC channels default to off. Explicit per-channel choices take precedence.
+No per-frame mean is removed and no startup frame is discarded.
 
 ### CH2 raw IEPE observation
 
@@ -930,3 +930,107 @@ Acquisition provenance keeps the actual profile range in
 `channel_software_ranges` identifies host-controlled values. Electrical
 qualification flags are unchanged. The operator's confirmation of a 10 V
 maximum does not establish programmable gain steps or IEPE current.
+
+## Software high-pass baseline memory (2026-11-13)
+
+The acquisition owner reduces raw voltage into 100 ms block means, retaining
+only the latest two seconds. At least one second of valid complete blocks is
+required; their median estimates the baseline. Non-finite samples and actual
+24-bit ADC saturation invalidate their block. Display/software voltage ranges
+are not hardware rail limits and do not influence this estimate.
+
+Normal Stop/close releases the USB resources but retains per-channel baseline
+voltages in the backend object. A subsequent run initializes the first-order
+high-pass state with `sosfilt_zi(sos) * remembered_baseline`, rather than its
+first vibration sample. State remains continuous within that run. Without a
+valid baseline, first-sample steady-state initialization remains the fallback.
+This adds no pre-acquisition wait and skips no trigger or average frame.
+
+Observed disconnection, transport failure, changed device/profile/electrical
+mode or conversion, and an explicit reset invalidate memory. Mode changes made
+externally in DASP are checked at Start too. Baselines are not persisted across
+application restarts. The DC-removal dialog offers a reset applied on acceptance;
+cancel leaves the previous configuration and memory intact.
+
+`dc_removal_configured` distinguishes explicit user choices from device defaults.
+The optional MATLAB-compatible JSON extension preserves this flag, including
+explicitly disabled high-pass. Old files with recorded DC settings are treated
+as explicit choices. NI defaults and analysis algorithms are unchanged.
+
+Provenance records per-channel initialization and initial baseline volts.
+Record still stores unmodified raw voltage; replay honors cached initialization
+when processing the complete recording from its beginning. Already corrected
+VNA sources are not filtered twice. Replaying a later segment independently
+does not reproduce the preceding segment's filter history.
+
+Baseline memory reduces initialization error; it cannot remove every transient
+after a sensor/offset change. The 0.7 Hz filter's own low-frequency attenuation
+and phase response remain present. Reset after changing sensors.
+
+## Leading zero samples and high-pass initialization (2026-11-13)
+
+The archived CH2 raw capture contains 126 exact-zero samples at its beginning
+(49.21875 ms at 2560 Hz). Initializing high-pass with the remembered 3.586 mV
+offset and then filtering that prefix reproduces approximately -0.00703 m/s^2
+at 5 V/g, followed by an additional offset when normal samples arrive.
+
+For the qualified USB2404 descriptor/firmware, with zero-count conversion 0,
+the backend now identifies the leading exact-zero run across **all physical
+ADC channels**, including host-disabled ones. Detection ends permanently at
+the first sample with any nonzero ADC channel. Subsequent zeros are ordinary
+measurements. Only this initial prefix bypasses high-pass and baseline
+statistics; filter state remains uninitialized until samples after the prefix.
+The original prefix, timestamps, sample count and frame indices are retained.
+No native read is added, no entire frame is discarded and no per-frame mean
+is subtracted. This is an observed startup pattern, not general sensor-fault
+detection or a guarantee that every startup transient is removed.
+
+`startup_zero_prefix` provenance records the policy, physical channel names,
+observed count and whether detection has finished. Record updates the manifest
+as the length becomes known, without rewriting raw samples. Replay uses that
+final count before applying channel selection. Individual segments account for
+their original sample offset; new text headers include `segment_start_sample`.
+An individual DAT also uses a matching adjacent manifest when available. An
+isolated first DAT can infer the prefix only if it contains all detector
+channels; otherwise a replay warning requests the original manifest/directory.
+Ordinary recordings without this USB policy are never scanned heuristically.
+
+## InitAD settling before Start (2026-11-16)
+
+Twenty short hardware diagnostics associated the startup zero run with InitAD:
+at 2560 samples/s immediately starting returned 126 zero samples on all four
+channels. Waiting 10/25/40/50 ms after InitAD reduced that count to 99/61/23/0.
+At 1280 samples/s, 50 ms still returned 62 zeros, whereas 100 ms returned none.
+Immediate captures at 6400 and 12800 samples/s returned 124 and 120 zeros.
+Synchronous and asynchronous USB reads, native buffer sizes of 512/4096/8192
+bytes, and a nonzero initial native-buffer pattern did not change the 2560 Hz
+result. Stop/Start without repeating InitAD returned no zero prefix; this was
+diagnostic only and does not qualify skipping configuration or reusing FIFOs.
+The evidence supports approximately 128 output sample periods of initialization,
+but does not identify an individual ADC filter, FPGA buffer or firmware stage.
+
+The operator authorized a preparation interval, superseding the previous
+immediate-Start requirement for this qualified device. For the exact USB2404
+descriptor and firmware 2.0, the backend now requires
+`128 / actual_sample_rate + 0.005` seconds between successful InitAD acknowledgement
+and Start. Stream preparation counts toward that interval. The owner thread
+waits on its cancellation event in intervals no longer than 10 ms, checking both
+internal and external Stop requests. Cancellation before Start releases resources
+without sending Start; it also works at low rates with multi-second preparation.
+The minimum interval is not an exact UI latency guarantee: OS scheduling and
+USB command execution can take additional time.
+
+No pre-acquisition reads or sample/frame discard were added. The first recorded
+sample still has index zero, the first trigger/average is retained, and Record
+stores raw volts. Existing leading-zero handling remains as a fallback and for
+replay of older recordings. `startup_settle` provenance describes the policy,
+actual rate, minimum interval, completion and elapsed time, and is included in
+measurement/Record metadata. This does not qualify electrical calibration.
+NI, TCP and profiles for other firmware do not inherit the settling policy.
+
+The actual backend, with the existing operator DASP compatibility profile and
+unchanged IEPE modes, passed captures at 1280/2560/6400/12800 samples/s and repeated
+2560 Hz starts: each first frame had zero leading all-channel-zero samples and
+retained all requested samples. Cancelling a 25.6 Hz preparation then restarting,
+three-average collection, and binary Record with complete manifest and settling
+metadata also passed. All tested hardware handles were released.

@@ -252,6 +252,7 @@ def test_multi_channel_volts_actual_rate_and_enabled_subset(tmp_path, fmt):
                 np.testing.assert_allclose(frame.data[index], expected)
             np.testing.assert_allclose(frame.timestamps, np.arange(8) / frame.sample_rate)
             assert frame.metadata["units"] == "V"
+            assert "startup_settle" not in frame.metadata
             assert frame.metadata["requested_sample_rate"] == 3000
             assert backend.read_frame().metadata["sample_start_index"] == 8
         finally:

@@ -29,6 +29,7 @@ class ReplaySource:
         self.channels = []
         self.kind = ""
         self._vna_data = None
+        self.record_start_sample = 0
         if self.path.is_dir():
             manifest = self.path / "manifest.json"
             if manifest.is_file():
@@ -50,8 +51,13 @@ class ReplaySource:
                 self.header = read_dat_header(self.path)
                 self.rate = float(self.header["sample_rate"])
                 self.names = list(self.header["channel_names"])
+                self.record_start_sample = self.header.get("segment_start_sample", 0)
+                if (isinstance(self.record_start_sample, bool)
+                        or not isinstance(self.record_start_sample, int) or self.record_start_sample < 0):
+                    raise DaqBackendError("记录分段起始样本索引无效")
                 self.parts = [self.path]
                 self.kind = "text_record"
+                self._startup_sidecar()
         else:
             raise DaqBackendError("回放支持 VNA/MAT、DASP CH n.par/sts、连续记录目录或 manifest/DAT/BIN")
         provenance = self.header.get("daq_provenance", {})
@@ -68,6 +74,33 @@ class ReplaySource:
                 for name in self.names
             ]
 
+    def _startup_sidecar(self):
+        """Resolve first-segment startup information finalized after its header."""
+        provenance = self.header.get("daq_provenance")
+        if not isinstance(provenance, dict) or "startup_zero_prefix" not in provenance:
+            return
+        try:
+            manifest = json.loads((self.path.parent / "manifest.json").read_text(encoding="utf-8-sig"))
+            if (manifest.get("format") != "python_vna_continuous_manifest"
+                    or manifest.get("channel_names") != self.names
+                    or manifest.get("sample_rate") != self.rate):
+                return
+            offset = 0
+            for entry in manifest.get("segments", []):
+                count = entry.get("samples")
+                if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                    return
+                if (entry.get("path") == self.path.name
+                        and entry.get("start_unix_ns") == self.header.get("start_unix_ns")):
+                    final = manifest.get("daq_provenance", {}).get("startup_zero_prefix")
+                    if isinstance(final, dict):
+                        provenance["startup_zero_prefix"] = deepcopy(final)
+                        self.record_start_sample = offset
+                    return
+                offset += count
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+
     def _manifest(self, path, only=None):
         self.header = json.loads(path.read_text(encoding="utf-8-sig"))
         if self.header.get("format") != "python_vna_continuous_manifest":
@@ -75,18 +108,22 @@ class ReplaySource:
         self.rate = float(self.header["sample_rate"])
         self.names = list(self.header["channel_names"])
         self.kind = "binary_record" if self.header.get("storage_format") == "binary" else "text_record"
+        offset = 0
         for entry in self.header.get("segments", []):
+            expected = entry.get("samples")
+            if isinstance(expected, bool) or not isinstance(expected, int) or expected < 0:
+                raise DaqBackendError(f"分段样本数无效：{entry.get('path')}")
             part = (path.parent / entry["path"]).resolve()
             if not part.is_relative_to(path.parent.resolve()):
                 raise DaqBackendError("记录分段路径越出记录目录")
             if only is None or part.name == only:
+                if only is not None:
+                    self.record_start_sample = offset
                 if not part.is_file():
                     raise DaqBackendError(f"缺少记录分段：{part.name}")
-                expected = entry.get("samples")
-                if isinstance(expected, bool) or not isinstance(expected, int) or expected < 0:
-                    raise DaqBackendError(f"分段样本数无效：{part.name}")
                 self._part_samples[part] = expected
                 self.parts.append(part)
+            offset += expected
         if not self.parts:
             raise DaqBackendError("没有已关闭的记录分段；请先停止记录")
         if not self.header.get("completed"):
@@ -230,15 +267,43 @@ class ReplayBackend(BaseDaqBackend):
         if self._size * len(source.names) * 8 > 64 * 1024 * 1024:
             raise DaqBackendError("回放单块超过 64 MiB，请缩短帧长")
         self._rate = session.acquisition.sample_rate = source.rate
-        from .dc_removal import DcRemoval
+        from .dc_removal import DcRemoval, UsbStartupZeroPrefix, USB_STARTUP_ZERO_POLICY
 
+        provenance = source.header.get("daq_provenance")
+        description = provenance.get("dc_removal", {}) if isinstance(provenance, dict) else {}
+        settings = description.get("channels", {}) if isinstance(description, dict) else {}
+        if not isinstance(settings, dict):
+            settings = {}
+        self._startup_zeros = self._startup_info = self._startup_fixed = None
+        self._startup_warning = None
+        info = provenance.get("startup_zero_prefix") if isinstance(provenance, dict) else None
+        if (not source.header.get("dc_removed") and isinstance(info, dict)
+                and info.get("policy") == USB_STARTUP_ZERO_POLICY):
+            count = info.get("samples")
+            if (info.get("complete") is True and isinstance(count, int)
+                    and not isinstance(count, bool) and count >= 0):
+                self._startup_fixed = max(0, count - source.record_start_sample)
+                self._startup_info = {**deepcopy(info), "samples": self._startup_fixed}
+            elif (source.record_start_sample == 0 and isinstance(info.get("channels"), list)
+                  and set(info["channels"]) == set(source.names)):
+                self._startup_zeros = UsbStartupZeroPrefix(source.names)
+            else:
+                self._startup_warning = "启动零段信息不完整；请连同 manifest.json 打开原始记录目录"
+        initial_baselines = {}
+        for name, setting in settings.items():
+            if (isinstance(setting, dict)
+                    and setting.get("initialization") == "cached_baseline_steady_state"):
+                value = setting.get("initial_baseline_v")
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+                    initial_baselines[name] = float(value)
         self._dc_removal = DcRemoval(
-            [] if source.header.get("dc_removed") else session.ai_channels, self._rate)
+            [] if source.header.get("dc_removed") else session.ai_channels, self._rate,
+            initial_baselines=initial_baselines)
         session.acquisition.bandwidth_hz = source.rate / 2.56
         self._session = session
         self._cancel.clear()
         self._position = self._frame_index = 0
-        self._pending = np.empty((len(self._names), 0))
+        self._pending = np.empty((len(source.names), 0))
         self._trigger = (SoftwareTrigger(session.acquisition, self._names, self._read_raw, self._check_stop)
                          if session.acquisition.trigger.enabled and session.acquisition.trigger.source != "immediate"
                          else None)
@@ -267,7 +332,7 @@ class ReplayBackend(BaseDaqBackend):
             raise DaqBackendError("回放尚未启动")
         while self._pending.shape[1] < self._raw_size:
             try:
-                block = next(self._iterator)[self._rows]
+                block = next(self._iterator)
             except StopIteration:
                 if not self._pending.shape[1]:
                     raise ReplayComplete("回放结束")
@@ -285,11 +350,16 @@ class ReplayBackend(BaseDaqBackend):
                 self._cancel.wait(min(.025, max(0, deadline - time.monotonic())))
         data = self._pending[:, :count].copy()
         self._pending = self._pending[:, count:].copy()
+        if self._startup_fixed is not None:
+            prefix = min(count, max(0, self._startup_fixed - self._position))
+        else:
+            prefix = self._startup_zeros.observe(data) if self._startup_zeros is not None else 0
+        data = data[self._rows]
         result = BackendFrame(self._rate, self._names, data, np.arange(count) / self._rate, self._frame_index,
                               {**self.acquisition_provenance(), "sample_start_index": self._position})
         self._position += count
         self._frame_index += 1
-        return self._dc_removal.apply_frame(result)
+        return self._dc_removal.apply_frame(result, initial_zero_samples=prefix)
 
     def acquisition_provenance(self):
         rate_basis = self.source.header.get("sample_rate_basis", "recorded")
@@ -299,7 +369,11 @@ class ReplayBackend(BaseDaqBackend):
                     voltage_conversion=deepcopy(self.source.header.get("dasp_conversion")),
                     channel_full_scales={c.name: abs(float(c.full_scale))
                                          for c in self._session.ai_channels if c.enabled},
-                    warning=self.source.header.get("replay_warning"))
+                    warning=self._startup_warning or self.source.header.get("replay_warning"))
+        if self._startup_info is not None:
+            result["startup_zero_prefix"] = deepcopy(self._startup_info)
+        elif self._startup_zeros is not None:
+            result["startup_zero_prefix"] = self._startup_zeros.description()
         if self._dc_removal.enabled:
             result.update(dc_removal=self._dc_removal.description(), dc_removed=True,
                           raw_voltage_available=True)

@@ -140,6 +140,7 @@ class DcRemovalDialog(QtWidgets.QDialog):
         self.resize(590, 330)
         self.channels = [replace(channel) for channel in session.ai_channels]
         self.rate = session.acquisition.sample_rate
+        self.clear_baselines_requested = False
         self.table = QtWidgets.QTableWidget(len(self.channels), 4)
         self.table.setHorizontalHeaderLabels(["通道", "标签", "启用", "截止频率 (Hz)"])
         self.table.setStyleSheet(
@@ -165,12 +166,14 @@ class DcRemovalDialog(QtWidgets.QDialog):
         self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setStretchLastSection(True)
         note = QtWidgets.QLabel(
-            "一阶高通，状态跨帧保留；首次用首个采样值初始化，不丢帧、不逐帧减均值。\n"
+            "一阶高通，状态跨帧保留；有记忆基线时用于下次启动，没有则用首个采样值初始化。\n"
+            "正常采集满 1 秒后可建立基线；不增加等待、不丢帧、不逐帧减均值。\n"
             f"默认 {DEFAULT_DC_REMOVAL_CUTOFF_HZ:g} Hz；截止频率附近会衰减和移相，低频振动请按关注频段选择。\n"
             f"此默认值对偏置阶跃约需 {math.log(100) / (2 * math.pi * DEFAULT_DC_REMOVAL_CUTOFF_HZ):.2f} "
             "秒衰减至 1%；启动时可能偏离零轴，不保证每帧均值为零。\n"
             "采集质量报告中可比较原始均值与 processed_voltage（处理后电压）均值。\n"
-            "USB2404 的已确认 IEPE 档含硬件隔直，其截止频率未知；此处软件高通为额外处理，不自动开启。\n"
+            "USB2404 IEPE 通道默认开启此软件高通，DC 通道默认关闭；可按通道修改。\n"
+            "基线仅在本次软件运行中记忆，更换传感器后可清除；首次或偏置变化仍可能有启动暂态。\n"
             "触发、显示、分析用校正信号；连续记录保存原始电压，回放按保存参数处理。\n"
             "VNA 保存当前处理后的时域；普通 Analysis 直接打开连续记录仍显示原始数据。")
         note.setWordWrap(True)
@@ -180,10 +183,22 @@ class DcRemovalDialog(QtWidgets.QDialog):
         buttons.button(QtWidgets.QDialogButtonBox.Cancel).setText("取消")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
+        self.clear_baselines_button = buttons.addButton("清除记忆基线", QtWidgets.QDialogButtonBox.ActionRole)
+        self.clear_baselines_button.clicked.connect(self._clear_baselines)
+        backend = getattr(getattr(parent, "controller", None), "backend", None)
+        self.clear_baselines_button.setEnabled(
+            callable(getattr(backend, "reset_dc_baselines", None))
+            and getattr(getattr(backend, "settings", None), "transport", None) == "usb")
+        self.clear_baselines_button.setToolTip("清除 USB2404 的本次运行基线；回放文件的初始化参数不受影响")
         layout = QtWidgets.QVBoxLayout(self)
         layout.addWidget(self.table, 1)
         layout.addWidget(note)
         layout.addWidget(buttons)
+
+    def _clear_baselines(self):
+        self.clear_baselines_requested = True
+        self.clear_baselines_button.setText("待清除（应用后生效）")
+        self.clear_baselines_button.setEnabled(False)
 
     def _toggle_cutoff(self, item):
         if item.column() == 2:
@@ -194,10 +209,13 @@ class DcRemovalDialog(QtWidgets.QDialog):
         from python_vna.daq.base import DaqBackendError
 
         for row, channel in enumerate(self.channels):
+            original = (channel.dc_removal_enabled, channel.dc_removal_cutoff_hz)
             channel.dc_removal_enabled = self.table.item(row, 2).checkState() == QtCore.Qt.Checked
             cutoff = self.table.cellWidget(row, 3)
             cutoff.interpretText()
             channel.dc_removal_cutoff_hz = cutoff.value()
+            if original != (channel.dc_removal_enabled, channel.dc_removal_cutoff_hz):
+                channel.dc_removal_configured = True
         try:
             DcRemoval(self.channels, self.rate)
         except (DaqBackendError, ValueError) as exc:

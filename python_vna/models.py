@@ -28,6 +28,7 @@ class ChannelConfig:
     is_reference: bool = False
     dc_removal_enabled: bool = False
     dc_removal_cutoff_hz: float = DEFAULT_DC_REMOVAL_CUTOFF_HZ
+    dc_removal_configured: bool = False
 
 
 @dataclass(slots=True)

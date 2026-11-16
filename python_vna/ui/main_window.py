@@ -1310,6 +1310,14 @@ class ContinuousRecordingWorker(QtCore.QObject):
                 for channel in self._controller.state.session.ai_channels
                 if channel.enabled
             ]
+            # Start validates the electrical modes and may invalidate a remembered
+            # baseline. Capture the final initialization before writing any header.
+            self._controller.start()
+            self._backend_started.set()
+            if self._stop_requested.is_set():
+                self._request_controller_stop()
+                completed = True
+                return
             provenance = getattr(self._controller.backend, "acquisition_provenance", None)
             recording_provenance = provenance() if callable(provenance) else None
             if recording_provenance and recording_provenance.get("dc_removed"):
@@ -1330,8 +1338,6 @@ class ContinuousRecordingWorker(QtCore.QObject):
                 daq_provenance=recording_provenance,
             )
             self._writer.start()
-            self._controller.start()
-            self._backend_started.set()
             if self._stop_requested.is_set():
                 self._request_controller_stop()
                 completed = True
@@ -1815,6 +1821,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         hardware = self.controller.backend.__class__.__name__ in {"NIDaqBackend", "NetDaqBackend"}
         connected = bool(connected and hardware)
+        if not connected:
+            reset = getattr(self.controller.backend, "reset_dc_baselines", None)
+            if callable(reset):
+                reset()
         self.device_status_light.setProperty("connected", connected)
         color = "#16803c" if connected else "#d32f2f"
         self.device_status_light.setStyleSheet(
@@ -6307,6 +6317,8 @@ class MainWindow(QtWidgets.QMainWindow):
         return widget
 
     def _load_session_to_widgets(self) -> None:
+        if self.controller.backend.__class__.__name__ == "NetDaqBackend":
+            self.controller.backend.apply_dc_removal_defaults(self.session.ai_channels)
         self.session_title_edit.setText(self.session.title)
         self.session_notes_edit.setPlainText(self.session.notes)
         self.channel_table.setRowCount(len(self.session.ai_channels))
@@ -6524,10 +6536,13 @@ class MainWindow(QtWidgets.QMainWindow):
                     dc_removal_enabled=previous.dc_removal_enabled if previous else False,
                     dc_removal_cutoff_hz=(
                         previous.dc_removal_cutoff_hz if previous else DEFAULT_DC_REMOVAL_CUTOFF_HZ),
+                    dc_removal_configured=previous.dc_removal_configured if previous else False,
                 )
             )
 
         session = self.controller.state.session
+        if self.controller.backend.__class__.__name__ == "NetDaqBackend":
+            self.controller.backend.apply_dc_removal_defaults(channels)
         session.title = self.session_title_edit.text().strip() or "Untitled Session"
         session.notes = self.session_notes_edit.toPlainText()
         session.ai_channels = channels
@@ -6976,6 +6991,10 @@ class MainWindow(QtWidgets.QMainWindow):
         dialog = DcRemovalDialog(session, self)
         if dialog.exec() == QtWidgets.QDialog.Accepted:
             session.ai_channels = dialog.channels
+            if dialog.clear_baselines_requested:
+                reset = getattr(self.controller.backend, "reset_dc_baselines", None)
+                if callable(reset):
+                    reset()
             self._load_session_to_widgets()
             enabled = [f"{c.name} ({c.dc_removal_cutoff_hz:g} Hz)"
                        for c in session.ai_channels if c.enabled and c.dc_removal_enabled]
@@ -7298,6 +7317,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     channel.coupling = backend.profile.channels[index]["options"][0]["coupling"]
                     channel.iepe_enabled = channel.coupling == "bias"
                     channel.iepe_current_ma = 0
+            backend.apply_dc_removal_defaults(self.session.ai_channels)
 
     def _map_channels_to_selected_device(self) -> None:
         device_name = self.device_combo.currentData()
