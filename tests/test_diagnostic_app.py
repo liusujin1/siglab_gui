@@ -47,6 +47,11 @@ def _write_ide_trans_sdm_fixture(
     sample_frequency_hz: int | None = None,
     update_rate: int | None = None,
     include_raw_time: bool = True,
+    input_name: str = "Excit.sig.()",
+    response_name: str = "X trans, stage 6",
+    include_cross_spectrum: bool = False,
+    transfer_gain: complex | np.ndarray = 2.0 + 2.0j,
+    pad_inactive_records: bool = False,
 ) -> None:
     header = bytearray(260)
     si_offset = 82
@@ -75,10 +80,19 @@ def _write_ide_trans_sdm_fixture(
     def record(name: str, values: np.ndarray) -> bytes:
         encoded = name.encode("ascii")
         payload = np.asarray(values, dtype="<f8").tobytes()
-        return bytes([len(encoded)]) + encoded + struct.pack("<5I", 0, 0, 0, 0, 0) + payload
+        return bytes([len(encoded)]) + encoded + struct.pack("<5I", 1, 0, 0, 0, 0) + payload
 
     def block(records: list[tuple[str, np.ndarray]]) -> bytes:
-        return b"CB_1.0" + struct.pack("<2I", len(records), 0) + b"".join(record(name, values) for name, values in records)
+        payload = b"".join(record(name, values) for name, values in records)
+        count = len(records)
+        if pad_inactive_records:
+            target_count = 12 if count == 2 else 6
+            name = b"Z rot, raw input"
+            unused = bytes([len(name)]) + name + struct.pack("<5I", 0, 0, 0, 0, 0)
+            unused += np.zeros(n_samples, dtype="<f8").tobytes()
+            payload += unused * (target_count - count)
+            count = target_count
+        return b"CB_1.0" + struct.pack("<2I", count, 0) + payload
 
     time_s = np.arange(n_samples, dtype=float) / (df_hz * n_samples)
     excitation = np.sin(2.0 * np.pi * 8.0 * time_s) + 0.05 * np.random.default_rng(7).standard_normal(n_samples)
@@ -100,10 +114,13 @@ def _write_ide_trans_sdm_fixture(
     autospectrum_input[0::2] = np.linspace(1.0, 4.0, n_frequency)
     autospectrum_response[0::2] = np.linspace(4.0, 16.0, n_frequency)
     transfer = np.empty(n_samples, dtype=float)
-    transfer[0::2] = 2.0
-    transfer[1::2] = 2.0
+    transfer[0::2] = transfer_gain.real
+    transfer[1::2] = transfer_gain.imag
     coherence = np.zeros(n_samples, dtype=float)
     coherence[0::2] = 0.8
+    cross_spectrum = np.empty(n_samples, dtype=float)
+    cross_spectrum[0::2] = autospectrum_input[0::2] * transfer_gain.real
+    cross_spectrum[1::2] = autospectrum_input[0::2] * transfer_gain.imag
 
     def sample_block(records: list[np.ndarray]) -> bytes:
         if not include_raw_time:
@@ -119,10 +136,11 @@ def _write_ide_trans_sdm_fixture(
     path.write_bytes(
         bytes(header[:255])
         + sample_block([excitation, response])
-        + block([("Excit.sig.()", excitation_spectrum), ("X trans, stage 6", response_spectrum)])
-        + block([("Excit.sig.()", autospectrum_input), ("X trans, stage 6", autospectrum_response)])
-        + block([("X trans, stage 6", transfer)])
-        + block([("X trans, stage 6", coherence)])
+        + block([(input_name, excitation_spectrum), (response_name, response_spectrum)])
+        + (block([(input_name, cross_spectrum)]) if include_cross_spectrum else b"")
+        + block([(input_name, autospectrum_input), (response_name, autospectrum_response)])
+        + block([(response_name, transfer)])
+        + block([(response_name, coherence)])
     )
 
 
@@ -746,6 +764,73 @@ class DiagnosticAppTests(unittest.TestCase):
             self.assertEqual(len(page._plot_curves[page.ide_trans_coherence_plot]), 1)
             magnitude = next(iter(page._plot_curves[page.ide_trans_magnitude_plot].values()))[1]
             np.testing.assert_allclose(magnitude, 20.0 * np.log10(np.sqrt(8.0)))
+
+    def test_ide_mobility_sdm_uses_stored_transfer_for_raw_and_out_channel_names(self):
+        for input_name, response_name in (
+            ("Excit.sig.()", "X trans, raw input"),
+            ("OutX2", "InpX2FB"),
+        ):
+            with self.subTest(input_name=input_name), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "mechanical_mobility.sdm"
+                gain = 0.3 - 1.2j
+                _write_ide_trans_sdm_fixture(
+                    path,
+                    input_name=input_name,
+                    response_name=response_name,
+                    include_cross_spectrum=True,
+                    pad_inactive_records=True,
+                    transfer_gain=gain,
+                    sample_frequency_hz=7000,
+                    update_rate=7,
+                )
+                parsed = load_trace_analysis_file(path)
+                metadata = parsed.table.metadata
+                self.assertEqual(parsed.table.headers, [input_name, response_name])
+                self.assertEqual(metadata["ide_trans_time_source"], "sdm_raw")
+                np.testing.assert_allclose(metadata["ide_trans_transfer"], gain)
+                np.testing.assert_allclose(metadata["ide_trans_magnitude_db"], 20 * np.log10(abs(gain)))
+                np.testing.assert_allclose(metadata["ide_trans_phase_deg"], np.degrees(np.angle(gain)))
+                np.testing.assert_allclose(metadata["ide_trans_coherence"], 0.8)
+                np.testing.assert_allclose(metadata["ide_trans_autospectrum_input"], np.linspace(1, 4, 1024))
+                np.testing.assert_allclose(metadata["ide_trans_autospectrum_response"], np.linspace(4, 16, 1024))
+                page = TraceAnalysisPage()
+                try:
+                    page.load_paths([path])
+                    page.plot_current()
+                    self.assertIs(page.tabs.currentWidget(), page.ide_trans_tab)
+                    label = f"{response_name} / {input_name}"
+                    frequency, magnitude = page._plot_curves[page.ide_trans_magnitude_plot][label]
+                    np.testing.assert_allclose(frequency, np.arange(1, 1024) * 1000.0 / 2048)
+                    np.testing.assert_allclose(magnitude, 20 * np.log10(abs(gain)))
+                    _, phase = page._plot_curves[page.ide_trans_phase_plot][label]
+                    np.testing.assert_allclose(phase, np.degrees(np.angle(gain)))
+                    self.assertEqual(len(page._plot_curves[page.ide_trans_power_plot]), 2)
+                finally:
+                    page.close()
+
+    def test_ide_sdm_keeps_real_and_zero_transfer_separate_from_coherence(self):
+        for gain in (0.5 + 0j, 0j, -2.0 + 0j):
+            with self.subTest(gain=gain), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "real_transfer.sdm"
+                _write_ide_trans_sdm_fixture(
+                    path, n_samples=64, transfer_gain=gain, include_cross_spectrum=True,
+                    input_name="OutZ1", response_name="InpZ1FB", pad_inactive_records=True,
+                )
+                parsed = load_trace_analysis_file(path)
+                np.testing.assert_allclose(parsed.table.metadata["ide_trans_transfer"], gain)
+                np.testing.assert_allclose(parsed.table.metadata["ide_trans_coherence"], 0.8)
+
+    def test_ide_sdm_preserves_sparse_complex_transfer_bins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sparse_transfer.sdm"
+            gain = np.zeros(32, dtype=complex)
+            gain[5] = 0.3 - 1.2j
+            _write_ide_trans_sdm_fixture(
+                path, n_samples=64, transfer_gain=gain, include_cross_spectrum=True,
+                input_name="OutZ1", response_name="InpZ1FB", pad_inactive_records=True,
+            )
+            parsed = load_trace_analysis_file(path)
+            np.testing.assert_array_equal(parsed.table.metadata["ide_trans_transfer"], gain)
 
     def test_trace_page_falls_back_to_spectrum_time_when_sdm_has_no_sample_block(self):
         with tempfile.TemporaryDirectory() as tmp:

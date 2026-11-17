@@ -474,14 +474,18 @@ def _load_ide_trans_sdm_file(path: Path) -> TraceAnalysisFile:
         _sdm_extract_cb_records(data, match.start(), n_samples)
         for match in re.finditer(rb"CB_1\.0", data)
     ]
+    active_blocks = [_sdm_active_records(block["records"]) for block in blocks]
+    signal_pair = next((records for records in active_blocks if len(records) == 2), None)
+    if signal_pair is None:
+        raise ValueError("SDM file does not contain an identifiable input/response channel pair.")
 
     time_input = None
     time_response = None
     time_spectrum_input = None
     time_spectrum_response = None
     time_source = ""
-    input_name = "Excitation"
-    response_name = "Response"
+    input_name = str(signal_pair[0]["name"])
+    response_name = str(signal_pair[1]["name"])
     autospectrum_input = None
     autospectrum_response = None
     transfer = None
@@ -500,46 +504,39 @@ def _load_ide_trans_sdm_file(path: Path) -> TraceAnalysisFile:
         time_source = "sdm_raw"
         break
 
-    for block in blocks:
-        records = block["records"]
-        excitation = next((record for record in records if _sdm_is_excitation_record(record)), None)
-        response = _sdm_primary_response(records)
+    paired_records = []
+    response_records = []
+    for records in active_blocks:
+        excitation = next((record for record in records if record["name"] == input_name), None)
+        response = next((record for record in records if record["name"] == response_name), None)
         if excitation is not None and response is not None:
-            excitation_values = excitation["data"]
-            response_values = response["data"]
-            input_name = str(excitation["name"] or input_name)
-            response_name = str(response["name"] or response_name)
-            if _sdm_has_interleaved_imaginary(excitation_values) and _sdm_has_interleaved_imaginary(response_values):
-                if time_spectrum_input is None:
-                    time_spectrum_input = np.asarray(excitation_values[0::2], dtype=float) + 1j * np.asarray(
-                        excitation_values[1::2], dtype=float
-                    )
-                    time_spectrum_response = np.asarray(response_values[0::2], dtype=float) + 1j * np.asarray(
-                        response_values[1::2], dtype=float
-                    )
-                if time_input is None:
-                    time_input = _sdm_one_sided_spectrum_to_time(time_spectrum_input, n_samples)
-                    time_response = _sdm_one_sided_spectrum_to_time(time_spectrum_response, n_samples)
-                    time_source = "spectrum_ifft"
-            elif _sdm_is_real_interleaved_spectrum(excitation_values) and _sdm_is_real_interleaved_spectrum(response_values):
-                if autospectrum_input is None:
-                    autospectrum_input = np.asarray(excitation_values[0::2], dtype=float).copy()
-                    autospectrum_response = np.asarray(response_values[0::2], dtype=float).copy()
-            continue
+            paired_records.append((excitation, response))
+        elif excitation is None and response is not None:
+            response_records.append(response)
 
-        if response is None:
-            continue
-        values = np.asarray(response["data"], dtype=float)
-        if _sdm_has_interleaved_imaginary(values):
-            if transfer is None:
-                transfer = values[0::2] + 1j * values[1::2]
-                response_name = str(response["name"] or response_name)
-        elif _sdm_is_real_interleaved_spectrum(values):
-            candidate = values[0::2]
-            finite = candidate[np.isfinite(candidate)]
-            if finite.size and float(np.nanmin(finite)) >= -1e-9 and float(np.nanmax(finite)) <= 1.000001:
-                if coherence is None:
-                    coherence = np.asarray(candidate, dtype=float).copy()
+    # CB serialization order: channel FFTs, input cross spectrum, channel power,
+    # response transfer, response coherence. Names and imaginary values vary.
+    excitation_values = paired_records[0][0]["data"]
+    response_values = paired_records[0][1]["data"]
+    time_spectrum_input = excitation_values[0::2] + 1j * excitation_values[1::2]
+    time_spectrum_response = response_values[0::2] + 1j * response_values[1::2]
+    if time_input is None:
+        time_input = _sdm_one_sided_spectrum_to_time(time_spectrum_input, n_samples)
+        time_response = _sdm_one_sided_spectrum_to_time(time_spectrum_response, n_samples)
+        time_source = "spectrum_ifft"
+    if len(paired_records) > 1:
+        autospectrum_input = np.asarray(paired_records[1][0]["data"][0::2], dtype=float).copy()
+        autospectrum_response = np.asarray(paired_records[1][1]["data"][0::2], dtype=float).copy()
+    if response_records:
+        values = response_records[0]["data"]
+        transfer = values[0::2] + 1j * values[1::2]
+    if len(response_records) > 1:
+        values = response_records[1]["data"]
+        candidate = values[0::2]
+        finite = candidate[np.isfinite(candidate)]
+        if (not np.any(values[1::2]) and finite.size
+                and float(np.min(finite)) >= -1e-9 and float(np.max(finite)) <= 1.000001):
+            coherence = np.asarray(candidate, dtype=float).copy()
 
     available = any(
         value is not None
@@ -835,31 +832,14 @@ def _sdm_extract_sb_records(data: bytes, block_offset: int) -> dict[str, object]
     }
 
 
-def _sdm_is_excitation_record(record: dict[str, object]) -> bool:
-    return str(record.get("name", "")).lower().startswith("excit") and np.count_nonzero(record["data"]) > 10
-
-
-def _sdm_primary_response(records: list[dict[str, object]]) -> dict[str, object] | None:
-    candidates = [
+def _sdm_active_records(records: list[dict[str, object]]) -> list[dict[str, object]]:
+    # Enabled zero-valued channels are valid; unused slots have a zero header
+    # and payload. Older files may omit enable flags but still contain data.
+    return [
         record
         for record in records
-        if np.count_nonzero(record["data"]) > 10
-        and not str(record.get("name", "")).lower().startswith("excit")
-        and "raw input" not in str(record.get("name", "")).lower()
+        if record["header"][0] or np.any(np.isfinite(record["data"]) & (record["data"] != 0.0))
     ]
-    return candidates[0] if candidates else None
-
-
-def _sdm_has_interleaved_imaginary(values: np.ndarray) -> bool:
-    odd = np.asarray(values, dtype=float)[1::2]
-    return np.count_nonzero(odd) > max(10, odd.size // 20)
-
-
-def _sdm_is_real_interleaved_spectrum(values: np.ndarray) -> bool:
-    array = np.asarray(values, dtype=float)
-    even = array[0::2]
-    odd = array[1::2]
-    return np.count_nonzero(even) > max(10, even.size // 20) and np.count_nonzero(odd) <= max(10, odd.size // 100)
 
 
 def _sdm_one_sided_spectrum_to_time(spectrum: np.ndarray, n_samples: int) -> np.ndarray:
