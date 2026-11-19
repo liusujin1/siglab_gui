@@ -1,0 +1,18 @@
+[package]
+name = "vna-ui-egui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+vna-core.workspace = true
+vna-formats.workspace = true
+vna-ui.workspace = true
+eframe = { version = "=0.27.2", default-features = false, features = ["glow", "default_fonts"] }
+egui = "=0.27.2"
+egui_plot = "=0.27.2"
+num-complex.workspace = true
+serde_json.workspace = true
+csv.workspace = true
+windows-sys.workspace = true

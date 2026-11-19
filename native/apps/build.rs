@@ -16,6 +16,8 @@ fn main() {
     for (binary, icon) in [
         ("PythonVNATest", "python_vna_icon.ico"),
         ("VIanalysis", "vianalysis_icon.ico"),
+        ("PythonVNATest-egui", "python_vna_icon.ico"),
+        ("VIanalysis-egui", "vianalysis_icon.ico"),
     ] {
         println!("cargo:rustc-link-arg-bin={binary}=/SUBSYSTEM:WINDOWS,6.01");
         let icon = repository.join("assets").join(icon);
