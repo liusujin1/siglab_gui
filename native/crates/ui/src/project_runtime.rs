@@ -1,0 +1,128 @@
+use super::*;
+use vna_formats::project::{self, Display, Document, LogSelection, ProjectImport};
+
+pub(super) fn save(path:&Path,snapshot:&Snapshot,display:Display,
+    workspace: &Arc<Mutex<vna_core::workspace::Workspace>>, modal_draft: Option<Arc<project::ModalDraft>>, state:&Arc<Mutex<Snapshot>>,
+    cancel:Arc<AtomicBool>)->Result<()>{
+    let modal_results = modal_draft.as_deref().map_or_else(project::ModalResults::default, |draft| snapshot.modal_results_for(draft));
+    let document=Document{
+        format:"pythonvna-native-project".into(),version:1,title:snapshot.session.title.clone(),
+        session:snapshot.session.clone(),notes:snapshot.notes.clone(),
+        readme: if snapshot.active_dataset.is_none() { snapshot.readme.clone() } else { None },
+        datasets:snapshot.datasets.iter().map(|entry|project::DatasetEntry{
+            id:entry.id,source:entry.source.clone(),dataset:entry.dataset.clone(),options:entry.analysis.options.clone(),
+            session:entry.session.clone(),notes:entry.notes.clone(),readme:entry.readme.clone(),
+            imported:entry.imported.clone().map(ProjectImport),
+            attached_lower:entry.attached_lower.iter().copied()
+                .filter(|id|snapshot.workspace.curves.iter().any(|curve|curve.id==*id)).collect(),
+            vna_curves:entry.vna_curves.iter().copied()
+                .filter(|id|snapshot.workspace.curves.iter().any(|curve|curve.id==*id)).collect(),
+            archived_spectra: entry.archived_spectra.iter().copied()
+                .filter(|id|snapshot.workspace.curves.iter().any(|curve|curve.id==*id)).collect(),
+            recorded_vna:entry.recorded_vna.clone(),
+        }).collect(),
+        active_dataset:snapshot.active_dataset,
+        imported:if snapshot.active_dataset.is_none(){snapshot.imported.clone().map(ProjectImport)}else{None},
+        workspace:snapshot.workspace.clone(),workspace_upper:snapshot.workspace_upper.clone(),
+        workspace_history: workspace.lock().unwrap_or_else(|error| error.into_inner()).history(),
+        modal_draft,
+        modal_results,
+        workspace_lower:snapshot.workspace_lower.clone(),
+        log_upper:snapshot.log_upper.as_ref().map(|p|LogSelection{source:p.source.clone(),options:p.options.clone()}),
+        log_lower:snapshot.log_lower.as_ref().map(|p|LogSelection{source:p.source.clone(),options:p.options.clone()}),
+        mimo_model:snapshot.mimo_model.clone(), mimo_result:snapshot.mimo_result.clone(), display,
+    };
+    project::save(path,&document,cancel.clone())?;
+    if !cancel.load(Ordering::Relaxed){update(state,|view|view.status="分析工程已保存".into());}
+    Ok(())
+}
+
+impl Snapshot {
+    pub(crate) fn modal_results_for(&self, draft: &project::ModalDraft) -> project::ModalResults {
+        let (identification, candidates) = draft.fingerprints(
+            self.modal_result.is_some() || self.modal_local.is_some(),
+            self.modal_candidates.as_ref().is_some_and(|value| !value.stale));
+        let matching = |result: &vna_core::modal::Input| identification.as_ref() == Some(&result.fingerprint);
+        project::ModalResults {
+            identified: self.modal_input.as_deref().zip(self.modal_result.as_deref())
+                .filter(|(input, _)| matching(input))
+                .map(|(input, result)| vna_formats::modal::Identified { input: input.clone(), result: result.clone() }),
+            local: self.modal_local_input.as_deref().zip(self.modal_local.as_deref())
+                .filter(|(input, result)| matching(input) && draft.local_frequency_hz.map_or(true, |frequency|
+                    result.target_frequency_hz.is_some_and(|target| (frequency - target).abs() <= 1e-10 * frequency.max(1.))))
+                .map(|(input, result)| vna_formats::modal::Local { input: input.clone(), result: result.clone() }),
+            candidates: self.modal_candidates.as_deref()
+                .filter(|result| result.stale || candidates.as_ref() == Some(&result.fingerprint)).cloned(),
+        }
+    }
+}
+
+fn restore_log(selection:Option<LogSelection>,workspace:&vna_core::workspace::Document,
+    cancel:&AtomicBool)->Result<Option<Arc<LogPlot>>>{
+    let Some(selection)=selection else{return Ok(None)};
+    let source=workspace.log_sources.get(&selection.source).ok_or_else(||Error::Invalid("工程日志源不存在".into()))?;
+    let curves=workspace.curves.iter().filter(|curve|curve.provenance.metadata.get("log_source")
+        .and_then(serde_json::Value::as_str)==Some(selection.source.as_str())).cloned().collect::<Vec<_>>();
+    let curves=vna_core::logs::select(source,&curves,&selection.options,cancel)?;
+    Ok(Some(Arc::new(LogPlot{source:selection.source,options:selection.options,curves})))
+}
+
+pub(super) fn load(path:&Path,state:&Arc<Mutex<Snapshot>>,
+    workspace:&Arc<Mutex<vna_core::workspace::Workspace>>,cancel:Arc<AtomicBool>)->Result<()>{
+    let document=project::load(path,cancel.clone())?;
+    let candidate_workspace=vna_core::workspace::Workspace::from_history(document.workspace.as_ref().clone(), document.workspace_history)?;
+    let mut candidate=Snapshot::default();
+    candidate.session=document.session;
+    candidate.session.title=document.title;
+    candidate.notes=document.notes;
+    candidate.readme=document.readme;
+    candidate.imported=document.imported.map(|v|v.reconnect(None));
+    candidate.workspace=Arc::new(candidate_workspace.document.clone());
+    candidate.workspace_can_undo=candidate_workspace.can_undo();
+    candidate.workspace_can_redo=candidate_workspace.can_redo();
+    candidate.project_modal_draft=document.modal_draft;
+    if let Some(value) = document.modal_results.identified {
+        candidate.modal_input = Some(Arc::new(value.input));
+        candidate.modal_result = Some(Arc::new(value.result));
+    }
+    if let Some(value) = document.modal_results.local {
+        candidate.modal_local_input = Some(Arc::new(value.input));
+        candidate.modal_local = Some(Arc::new(value.result));
+    }
+    candidate.modal_candidates = document.modal_results.candidates.map(Arc::new);
+    candidate.mimo_model=document.mimo_model;
+    candidate.mimo_result=document.mimo_result;
+    for (index,entry) in document.datasets.into_iter().enumerate(){
+        if cancel.load(Ordering::Relaxed){return Ok(());}
+        update(state,|view|view.status=format!("恢复数据集 {}…",index+1));
+        let (analysis,frame,measurement,session)=prepare_dataset(&entry.dataset,&entry.options,Some(entry.session),state,&cancel)?;
+        let imported=entry.imported.map(|v|v.reconnect(Some(entry.dataset.clone())));
+        candidate.next_dataset_id=candidate.next_dataset_id.max(entry.id+1);
+        let archived_spectra = if entry.archived_spectra.is_empty() { entry.vna_curves.clone() } else { entry.archived_spectra };
+        candidate.datasets.push(DatasetEntry{id:entry.id,source:entry.source,dataset:entry.dataset,
+            analysis:Arc::new(analysis),frame:Arc::new(frame),measurement:Arc::new(measurement),
+            session,notes:entry.notes,readme:entry.readme,imported,
+            attached_lower:entry.attached_lower,vna_curves:entry.vna_curves,archived_spectra,recorded_vna:entry.recorded_vna});
+    }
+    if let Some(id)=document.active_dataset {
+        let entry=candidate.datasets.iter().find(|v|v.id==id).cloned()
+            .ok_or_else(||Error::Invalid("工程活动数据集不存在".into()))?;
+        activate_dataset(&mut candidate,&entry);
+    }
+    candidate.workspace_upper=document.workspace_upper;
+    candidate.workspace_lower=document.workspace_lower;
+    candidate.log_upper=restore_log(document.log_upper,&candidate.workspace,&cancel)?;
+    candidate.log_lower=restore_log(document.log_lower,&candidate.workspace,&cancel)?;
+    candidate.project_display=Some(Arc::new(document.display));
+    candidate.status="分析工程已恢复".into();
+    if cancel.load(Ordering::Relaxed){return Ok(());}
+    *workspace.lock().unwrap_or_else(|e|e.into_inner())=candidate_workspace;
+    update(state,|view|{
+        candidate.devices=std::mem::take(&mut view.devices);
+        candidate.backend=std::mem::take(&mut view.backend);
+        candidate.revision=view.revision;
+        candidate.busy=true;
+        *view=candidate;
+    });
+    Ok(())
+}
