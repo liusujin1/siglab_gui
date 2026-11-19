@@ -607,6 +607,9 @@ class ModalIdentificationMixin:
     @staticmethod
     def _modal_impact_window_warning(dataset, force_key):
         metadata = dataset.metadata
+        native_warning = metadata.get("native_modal_amplitude_warning", "")
+        if isinstance(native_warning, str) and native_warning:
+            return native_warning
         config = metadata.get("legacy_config_state", {})
         index = config.get("window_index", metadata.get("legacy_winsel"))
         if index != 2 and str(metadata.get("processing_window", "")).lower() not in {"hann", "hanning"}:
