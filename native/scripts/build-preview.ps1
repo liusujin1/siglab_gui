@@ -41,7 +41,7 @@ try {
     }
     & $cargo +1.77.2 build --locked --release --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Rust release build failed.' }
-    $metadataJson = & $cargo +1.77.2 metadata --locked --format-version 1
+    $metadataJson = & $cargo +1.77.2 metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read Cargo build directory and license metadata.' }
     $metadata = ($metadataJson | Out-String) | ConvertFrom-Json
     $cargoTarget = [IO.Path]::GetFullPath([string]$metadata.target_directory)
@@ -64,9 +64,18 @@ try {
         $licenses = @(Get-ChildItem -LiteralPath (Split-Path -Parent $package.manifest_path) -File |
             Where-Object Name -Match '^(LICENSE|COPYING|COPYRIGHT)')
         if ($licenses.Count -eq 0) {
-            $supplement = Join-Path $nativeRoot "third-party\notices\$($package.name)-$($package.version).txt"
-            if (-not (Test-Path -LiteralPath $supplement)) { throw "Missing license for $($package.name)" }
-            $licenses = @(Get-Item -LiteralPath $supplement)
+            $supplement = switch -Regex ($package.name) {
+                '^(ecolor|eframe|egui|egui-winit|egui_glow|egui_plot|emath|epaint)$' {
+                    "egui-$($package.version)-*.txt"; break
+                }
+                '^(gl_generator|khronos_api)$' { 'gl-rs-Apache-2.0.txt'; break }
+                default { "$($package.name)-$($package.version).txt" }
+            }
+            $licenses = @(Get-ChildItem -Path (Join-Path $nativeRoot "third-party\notices\$supplement") -File)
+            if ($licenses.Count -eq 0) { throw "Missing license for $($package.name)" }
+        }
+        if ($package.name -eq 'epaint') {
+            $licenses += @(Get-ChildItem -LiteralPath (Join-Path (Split-Path -Parent $package.manifest_path) 'fonts') -Filter '*.txt' -File)
         }
         foreach ($license in $licenses) { [void]$notices.AppendLine([IO.File]::ReadAllText($license.FullName)) }
     }
@@ -100,6 +109,7 @@ try {
         })
     $manifest = [ordered]@{
         channel='native-extended-preview'; version=$version; python_baseline='3.2.41'
+        frontend='egui'
         git_head=(& git -C $repository rev-parse HEAD); git_branch=(& git -C $repository branch --show-current)
         includes_uncommitted_sources=$dirtySources; rust_toolchain='1.77.2'
         target='x86_64-pc-windows-msvc'; format_bridge_abi=4

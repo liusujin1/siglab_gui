@@ -98,6 +98,7 @@ fn smoke_closes_window_and_exits_process_after_simulated_average() {
             .arg(&report).arg("--no-dialog").spawn().unwrap());
         wait_for_exit(&mut process);
         let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+        assert_eq!(report["frontend"], "egui");
         assert!(report["error"].is_null(), "{report}");
         assert!(report["frames_painted"].as_u64().unwrap() > 0);
         if name == "test" {
@@ -137,7 +138,8 @@ fn acquisition_window_restores_user_defaults_without_opening_a_device() {
         backend: "simulated".into(), device: String::new(), session, display,
     }).unwrap();
     let report = directory.path().join("startup.json");
-    let mut process = Process(Command::new(env!("CARGO_BIN_EXE_PythonVNATest"))
+    // Native control IDs belong to the Win32 comparison window.
+    let mut process = Process(Command::new(env!("CARGO_BIN_EXE_vna-native-check"))
         .env("LOCALAPPDATA", directory.path())
         .arg("--report").arg(&report).arg("--no-dialog").spawn().unwrap());
     let wait_report = |predicate: &dyn Fn(&serde_json::Value) -> bool| {

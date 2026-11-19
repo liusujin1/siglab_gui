@@ -5,8 +5,8 @@ fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|v| v == name).and_then(|i| args.get(i+1)).cloned()
         .or_else(|| args.iter().find_map(|v| v.strip_prefix(&format!("{name}=")).map(String::from)))
 }
-pub fn main(product: vna_ui::Product) {
-    if let Err(error) = execute(product) {
+pub fn main(product: vna_ui::Product, launch: fn(vna_ui::Options) -> Result<()>) {
+    if let Err(error) = execute(product, launch) {
         eprintln!("{error}");
         if !std::env::args().any(|a| a == "--daq-host" || a == "--no-dialog") {
             unsafe {
@@ -19,7 +19,7 @@ pub fn main(product: vna_ui::Product) {
         std::process::exit(1);
     }
 }
-fn execute(product: vna_ui::Product) -> Result<()> {
+fn execute(product: vna_ui::Product, launch: fn(vna_ui::Options) -> Result<()>) -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--daq-host") { return vna_daq::host::run(); }
     let output = arg(&args, "--output").map(PathBuf::from);
@@ -344,9 +344,13 @@ fn execute(product: vna_ui::Product) -> Result<()> {
         Ok(vna_ui::StartupAcquisition{session:vna_formats::session::read_session(PathBuf::from(path).as_path())?,
             replay:arg(&args,"--replay-file").map(PathBuf::from)})
     }).transpose()?;
-    vna_ui::run(vna_ui::Options { product, smoke_ms: arg(&args,"--smoke-ms").and_then(|v|v.parse().ok()),
+    let startup_path = arg(&args, "--open").map(PathBuf::from).or_else(|| match args.as_slice() {
+        [path] if !path.starts_with('-') => Some(PathBuf::from(path)),
+        _ => None,
+    });
+    launch(vna_ui::Options { product, smoke_ms: arg(&args,"--smoke-ms").and_then(|v|v.parse().ok()),
         window_size,startup_acquisition,
-        startup_path: arg(&args,"--open").map(PathBuf::from),workspace_path:arg(&args,"--workspace").map(PathBuf::from),
+        startup_path,workspace_path:arg(&args,"--workspace").map(PathBuf::from),
         report: arg(&args,"--report").map(PathBuf::from) })
 }
 fn reexport_vna(source: PathBuf, target: PathBuf) -> Result<()> {

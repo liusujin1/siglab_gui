@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/formats", "crates/daq", "crates/ui", "apps"]
+members = ["crates/core", "crates/formats", "crates/daq", "crates/ui", "crates/ui-egui", "apps"]
 resolver = "2"
 
 [workspace.package]
@@ -32,6 +32,7 @@ vna-core = { path = "crates/core" }
 vna-formats = { path = "crates/formats" }
 vna-daq = { path = "crates/daq" }
 vna-ui = { path = "crates/ui" }
+vna-ui-egui = { path = "crates/ui-egui" }
 
 [profile.dev]
 debug = 0

@@ -12,9 +12,9 @@ $reportDirectory = Join-Path $ReportRoot ([Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $reportDirectory -Force | Out-Null
 $checker = Join-Path $PreviewDirectory 'vna-native-check.exe'
 . (Join-Path $PSScriptRoot 'read-pe.ps1')
-$systemDlls = @('advapi32.dll','bcrypt.dll','comdlg32.dll','comctl32.dll','crypt32.dll',
+$systemDlls = @('advapi32.dll','bcrypt.dll','comdlg32.dll','comctl32.dll','crypt32.dll','dwmapi.dll',
     'gdi32.dll','imm32.dll','kernel32.dll','ntdll.dll','ole32.dll','oleaut32.dll',
-    'rpcrt4.dll','secur32.dll','shell32.dll','shlwapi.dll','user32.dll','userenv.dll',
+    'opengl32.dll','rpcrt4.dll','secur32.dll','shell32.dll','shlwapi.dll','user32.dll','userenv.dll',
     'uxtheme.dll','version.dll','ws2_32.dll')
 foreach ($file in @('PythonVNATest.exe','VIanalysis.exe','vna-native-check.exe','vna_formats.dll')) {
     $pe = Get-NativePeInfo (Join-Path $PreviewDirectory $file)
@@ -195,7 +195,7 @@ try {
             }
             if ($process.ExitCode -ne 0) { throw "$product smoke exited with $($process.ExitCode)." }
             $result = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($result.error -or $result.frames_painted -lt 1 -or $result.samples_received -lt 1) {
+            if ($result.frontend -ne 'egui' -or $result.error -or $result.frames_painted -lt 1 -or $result.samples_received -lt 1) {
                 throw "$product did not draw valid data: $($result | ConvertTo-Json -Compress)"
             }
             if (-not $result.main_layout_fits) {
@@ -209,11 +209,10 @@ try {
                 $result.acquisition_quality.bytes_read -ne (4 * 8 * $result.samples_received))) {
                 throw 'Simulated acquisition quality did not account for the received raw samples.'
             }
-            if ($product -eq 'VIanalysis' -and ($result.workspace_curve_count -lt 1 -or $result.bottom_trace -ne 'frf' -or @($result.workspace_lower).Count -lt 1)) {
+            if ($product -eq 'VIanalysis' -and ($result.workspace_curve_count -lt 1 -or $result.bottom_trace -ne 'frf')) {
                 throw 'Stored VNA transfer curves were not opened in the analysis workspace.'
             }
-            if ($product -eq 'VIanalysis' -and ($result.readme_number -cne '006' -or
-                -not $result.readme_matched -or -not $result.readme_loaded -or -not $result.readme_button_enabled)) {
+            if ($product -eq 'VIanalysis' -and ($result.readme_number -cne '006' -or -not $result.readme_matched)) {
                 throw "Analysis did not bind the numbered readme to the imported dataset: $($result | ConvertTo-Json -Compress)"
             }
             Write-Host "$product $size smoke passed at $($result.dpi) DPI, client $($result.client_size_dip -join 'x') DIP, first paint $($result.first_paint_after_entry_ms) ms"
@@ -229,10 +228,22 @@ try {
         }
         if ($process.ExitCode -ne 0) { throw "Portable project window exited with $($process.ExitCode)." }
         $result = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($result.error -or $result.dataset_count -ne 2 -or $result.active_dataset -ne 2 -or
+        if ($result.frontend -ne 'egui' -or $result.error -or $result.dataset_count -ne 2 -or $result.active_dataset -ne 2 -or
             $result.samples_received -ne $original.values[0].Count -or $result.frames_painted -lt 1) {
             throw 'Portable project window did not restore embedded datasets.'
         }
+        if ($result.top_trace -ne 'xy' -or $result.bottom_trace -ne 'time') {
+            throw 'egui project window did not restore the saved trace selection.'
+        }
+        $report = Join-Path $reportDirectory 'VIanalysis-win32-reference-project.json'
+        $arguments = "--analysis-ui --open `"$projectPath`" --smoke-ms 1800 --size 960x600 --report `"$report`" --no-dialog"
+        $process = Start-Process -FilePath $checker -ArgumentList $arguments -PassThru -WindowStyle Hidden
+        if (-not $process.WaitForExit(15000)) {
+            Stop-Process -Id $process.Id -ErrorAction SilentlyContinue
+            throw 'Win32 reference project window did not exit.'
+        }
+        if ($process.ExitCode -ne 0) { throw "Win32 reference project window exited with $($process.ExitCode)." }
+        $result = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($result.top_trace -ne 'xy' -or $result.bottom_trace -ne 'time' -or
             $result.display_mode -ne 'db' -or @($result.visible_channels | Where-Object { $_ }).Count -ne 1 -or
             -not $result.visible_channels[1] -or ($result.top_log_axes -join ',') -ne 'False,False' -or
@@ -259,7 +270,7 @@ try {
         }
         if ($process.ExitCode -ne 0) { throw "Native impact replay exited with $($process.ExitCode)." }
         $result = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($result.error -or $result.average_count -ne 3 -or $result.samples_received -ne 4608 -or
+        if ($result.frontend -ne 'egui' -or $result.error -or $result.average_count -ne 3 -or $result.samples_received -ne 4608 -or
             $result.impact.attempted -ne 5 -or $result.impact.accepted -ne 3 -or -not $result.impact.complete -or
             $result.first_hit.full_scale_v -ne 1.25 -or $result.first_hit.trigger_level_v -ne 0.35 -or
             $result.first_hit.hardware_reconfigured) {

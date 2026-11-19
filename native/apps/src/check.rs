@@ -1,2 +1,9 @@
 mod common;
-fn main() { common::main(vna_ui::Product::Test); }
+fn main() {
+    let product = if std::env::args().any(|arg| arg == "--analysis-ui") {
+        vna_ui::Product::Analysis
+    } else {
+        vna_ui::Product::Test
+    };
+    common::main(product, vna_ui::run);
+}
