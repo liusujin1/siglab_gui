@@ -1,0 +1,575 @@
+use crate::{external_import::Imported, format_error, session};
+use serde::{Deserialize, Serialize, ser::SerializeStruct};
+use std::{collections::HashSet, fs::File, io::{BufReader, Read, Write}, path::{Path, PathBuf},
+    sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use vna_core::{analysis::AnalysisOptions, coupling::{Evaluation, Model}, logs, traces::{TraceKind, ValueMode},
+    workspace, Dataset, Error, Result, SessionConfig};
+
+const MAX_EXPANDED: u64 = 1024 * 1024 * 1024;
+const ENTRY: &str = "project.json";
+
+/// Embed an imported table and its provenance without serializing its shared raw
+/// dataset a second time. Loading reconnects that Arc to the dataset entry.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct ProjectImport(pub Arc<Imported>);
+impl Serialize for ProjectImport {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut out = serializer.serialize_struct("ProjectImport", 5)?;
+        out.serialize_field("kind", &self.0.kind)?;
+        out.serialize_field("source", &self.0.source)?;
+        out.serialize_field("table", &self.0.table)?;
+        out.serialize_field("curves", &self.0.curves)?;
+        out.serialize_field("warnings", &self.0.warnings)?;
+        out.end()
+    }
+}
+impl ProjectImport {
+    pub fn reconnect(self, dataset: Option<Arc<Dataset>>) -> Arc<Imported> {
+        let mut imported = Arc::try_unwrap(self.0).unwrap_or_else(|v| v.as_ref().clone());
+        imported.dataset = dataset;
+        Arc::new(imported)
+    }
+    fn validate(&self) -> Result<()> {
+        let source = &self.0;
+        let table = &source.table;
+        if table.headers.is_empty() || table.headers.len() > 4096
+            || table.rows.len().checked_mul(table.headers.len()).map_or(true, |n| n > 8_000_000)
+            || table.rows.iter().any(|row| row.len() != table.headers.len())
+            || source.curves.len() > 1024 {
+            return Err(Error::Invalid("Invalid project source table".into()));
+        }
+        for row in &table.rows {
+            for cell in row {
+                if matches!(cell, crate::tables::Cell::Number(v) | crate::tables::Cell::DateTime(v) if !v.is_finite()) {
+                    return Err(Error::Invalid("Nonfinite project table value".into()));
+                }
+            }
+        }
+        for curve in &source.curves { curve.data.validate()?; }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DatasetEntry {
+    pub id: u64,
+    pub source: PathBuf,
+    pub dataset: Arc<Dataset>,
+    pub options: AnalysisOptions,
+    pub session: SessionConfig,
+    pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readme: Option<Arc<crate::text::ConditionReadme>>,
+    pub imported: Option<ProjectImport>,
+    pub attached_lower: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vna_curves: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archived_spectra: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_vna: Option<Arc<crate::recorded_vna::RecordedSpectra>>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Annotation { pub name: String, pub x: f64, pub y: f64 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrokePattern { #[default] Solid, Dash, Dot }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurveStyle {
+    pub palette_index: u8,
+    pub width: u8,
+    pub pattern: StrokePattern,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CurvePresentation {
+    pub label: Option<String>,
+    pub hidden: bool,
+}
+
+pub fn valid_curve_label(label: &str) -> bool {
+    !label.is_empty() && label.trim() == label && label.len() <= 2048
+        && !label.chars().any(char::is_control)
+}
+
+pub type AxisRanges = [Option<[f64; 2]>; 2];
+pub const VIEW_HISTORY_LIMIT: usize = 32;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewHistory {
+    /// Each stack ends with the adjacent view.
+    pub previous: Vec<AxisRanges>,
+    pub next: Vec<AxisRanges>,
+}
+
+impl ViewHistory {
+    pub fn is_empty(&self) -> bool { self.previous.is_empty() && self.next.is_empty() }
+
+    pub fn map(&self, convert: impl Fn(AxisRanges) -> Option<AxisRanges>) -> Self {
+        Self {
+            previous: self.previous.iter().copied().filter_map(&convert).collect(),
+            next: self.next.iter().copied().filter_map(&convert).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlotView {
+    pub x: Option<[f64; 2]>,
+    pub y: Option<[f64; 2]>,
+    pub cursor: Option<f64>,
+    pub annotations: Vec<Annotation>,
+    pub markers: [Option<Annotation>; 2],
+    pub tracking: bool,
+    pub log_axes: [bool; 2],
+    pub x_unit: vna_core::traces::XAxisUnit,
+    pub xy_channel: Option<String>,
+    pub xy_x_mode: ValueMode,
+    pub fft_channel_plane: bool,
+    #[serde(skip_serializing_if = "ViewHistory::is_empty")]
+    pub history: ViewHistory,
+    pub curve_styles: std::collections::BTreeMap<String, CurveStyle>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub curve_presentation: std::collections::BTreeMap<String, CurvePresentation>,
+    pub value_mode: Option<ValueMode>,
+    pub channel_selection: Option<Vec<String>>,
+    pub integration_index: Option<usize>,
+    pub show_vna_spectra: bool,
+    pub vna_reference: Option<String>,
+    pub legacy_window_correction: Option<bool>,
+    pub legacy_display_units: bool,
+}
+impl Default for PlotView {
+    fn default() -> Self {
+        Self { x: None, y: None, cursor: None, annotations: vec![], markers: [None, None], tracking: true,
+            log_axes: [false; 2], x_unit: Default::default(), history: ViewHistory::default(),
+            xy_channel: None, xy_x_mode: ValueMode::Real, fft_channel_plane: false,
+            curve_styles: Default::default(), curve_presentation: Default::default(), value_mode: None,
+            channel_selection: None, integration_index: None, show_vna_spectra: false, vna_reference: None,
+            legacy_window_correction: None, legacy_display_units: false }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Display {
+    pub top: TraceKind,
+    pub bottom: TraceKind,
+    pub value_mode: Option<ValueMode>,
+    pub visible_channels: Vec<String>,
+    pub dark: bool,
+    pub views: [PlotView; 2],
+    pub overlays: vna_core::overlays::Store,
+    pub vc_levels: Vec<vna_core::vc::Level>,
+    pub integration_index: usize,
+    pub single_plot: bool,
+}
+impl Default for Display {
+    fn default() -> Self {
+        Self { top: TraceKind::Time, bottom: TraceKind::Psd, value_mode: None,
+            visible_channels: vec![], dark: false, views: Default::default(),
+            overlays: Default::default(), vc_levels: vec![], integration_index: 1, single_plot: false }
+    }
+}
+impl Display {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=5).contains(&self.integration_index) {
+            return Err(Error::Invalid("工程绘图的积分档位无效".into()));
+        }
+        self.overlays.validate()?;
+        if self.vc_levels.len() > 6
+            || self.vc_levels.iter().enumerate().any(|(i, v)| self.vc_levels[..i].contains(v)) {
+            return Err(Error::Invalid("Invalid project VC reference selection".into()));
+        }
+        if self.visible_channels.len() > 256 { return Err(Error::Invalid("Too many displayed channels".into())); }
+        for view in &self.views {
+            if view.xy_channel.as_ref().is_some_and(|name| !valid_curve_label(name))
+                || !matches!(view.xy_x_mode, ValueMode::Real | ValueMode::Mag | ValueMode::Imag) {
+                return Err(Error::Invalid("工程图形的 XY 横轴设置无效".into()));
+            }
+            if view.channel_selection.as_ref().is_some_and(|channels| channels.len() > 256)
+                || view.integration_index.is_some_and(|index| !(1..=5).contains(&index)) {
+                return Err(Error::Invalid("工程图形的通道选择或积分档位无效".into()));
+            }
+            if view.history.previous.len().saturating_add(view.history.next.len()) > VIEW_HISTORY_LIMIT {
+                return Err(Error::Invalid("工程图形的缩放历史超出上限".into()));
+            }
+            for range in [view.x, view.y].iter()
+                .chain(view.history.previous.iter().chain(&view.history.next).flatten()).flatten() {
+                if range.iter().any(|v| !v.is_finite()) || range[1] <= range[0] || !(range[1] - range[0]).is_finite() {
+                    return Err(Error::Invalid("Invalid project plot range".into()));
+                }
+            }
+            if view.cursor.map_or(false, |v| !v.is_finite()) || view.annotations.len() > 1024
+                || view.annotations.iter().chain(view.markers.iter().flatten())
+                    .any(|v| !v.x.is_finite() || !v.y.is_finite() || v.name.len() > 1024) {
+                return Err(Error::Invalid("Invalid project cursor/annotation".into()));
+            }
+            if view.curve_styles.len() > 1024 || view.curve_styles.iter().any(|(name, style)| {
+                name.trim().is_empty() || name.len() > 2048 || style.palette_index >= 8 || !(1..=4).contains(&style.width)
+            }) {
+                return Err(Error::Invalid("工程中含有无效的曲线样式".into()));
+            }
+            let mut labels = std::collections::BTreeSet::new();
+            if view.curve_presentation.len() > 1024 || view.curve_presentation.iter().any(|(name, curve)| {
+                name.trim().is_empty() || name.len() > 2048
+                    || curve.label.as_ref().is_some_and(|label| !valid_curve_label(label) || !labels.insert(label))
+            }) {
+                return Err(Error::Invalid("工程中含有无效或重复的曲线图例".into()));
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LogSelection { pub source: String, pub options: logs::Options }
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Document {
+    pub format: String,
+    pub version: u32,
+    pub title: String,
+    pub session: SessionConfig,
+    pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readme: Option<Arc<crate::text::ConditionReadme>>,
+    pub datasets: Vec<DatasetEntry>,
+    pub active_dataset: Option<u64>,
+    pub imported: Option<ProjectImport>,
+    pub workspace: Arc<workspace::Document>,
+    #[serde(default)]
+    pub workspace_history: workspace::History,
+    #[serde(default)]
+    pub modal_draft: Option<Arc<ModalDraft>>,
+    #[serde(default, skip_serializing_if = "ModalResults::is_empty")]
+    pub modal_results: ModalResults,
+    pub workspace_upper: Vec<u64>,
+    pub workspace_lower: Vec<u64>,
+    pub log_upper: Option<LogSelection>,
+    pub log_lower: Option<LogSelection>,
+    pub mimo_model: Option<Arc<Model>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mimo_result: Option<Arc<Evaluation>>,
+    pub display: Display,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModalDraft {
+    pub measurements: Vec<vna_core::modal::Measurement>,
+    pub included: Vec<bool>,
+    pub driving: usize,
+    pub settings: vna_core::modal::Settings,
+    pub candidate_settings: vna_core::modal::candidates::Settings,
+    pub lines: String,
+    pub camera: Option<vna_core::modal::shape::Camera>,
+    #[serde(default, skip_serializing_if = "crate::modal::PreviewViews::is_default")]
+    pub preview_views: crate::modal::PreviewViews,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_frequency_hz: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub geometry_points: Vec<crate::point_map::Row>,
+}
+
+impl ModalDraft {
+    pub fn validate(&self) -> Result<()> {
+        self.settings.validate()?;
+        self.candidate_settings.validate()?;
+        self.preview_views.validate()?;
+        if self.local_frequency_hz.is_some_and(|value| !crate::modal::valid_local_frequency(value)) {
+            return Err(Error::Invalid("工程模态预览频率无效".into()));
+        }
+        if self.lines.len() > 1024 * 1024 {
+            return Err(Error::Invalid("工程模态骨架草稿超过 1 MiB".into()));
+        }
+        crate::point_map::validate_geometry(&self.geometry_points)?;
+        if self.measurements.is_empty() && self.included.is_empty() && self.driving == 0 {
+            if let Some(camera) = &self.camera { camera.project(&[[0.; 3]], 640., 480.)?; }
+            return Ok(());
+        }
+        crate::modal::validate_draft(&self.measurements, &self.included, self.driving, self.camera.as_ref())
+    }
+
+    pub fn fingerprints(&self, identification: bool, candidates: bool) -> (Option<String>, Option<String>) {
+        use vna_core::modal;
+        let measurements: Vec<_> = self.measurements.iter().zip(&self.included)
+            .filter_map(|(measurement, &included)| included.then_some(measurement)).collect();
+        let driving = self.included.get(self.driving).filter(|&&included| included)
+            .map(|_| self.included[..self.driving].iter().filter(|&&included| included).count());
+        let identification = if identification {
+            driving.and_then(|index| modal::prepare(&measurements.iter().map(|value| (*value).clone()).collect::<Vec<_>>(),
+                index, &self.settings).ok()).map(|input| input.fingerprint)
+        } else { None };
+        let candidates = if candidates {
+            let mut settings = self.candidate_settings.clone();
+            settings.minimum_hz = self.settings.minimum_hz;
+            settings.maximum_hz = self.settings.maximum_hz;
+            let curves: Vec<_> = measurements.into_iter().map(|measurement| modal::candidates::Curve {
+                label: measurement.label.clone(),
+                frequency_hz: measurement.frequency_hz.clone(),
+                values: measurement.values.iter().map(|value| value.map(|value|
+                    value * measurement.response_factor / measurement.force_factor)).collect(),
+            }).collect();
+            modal::candidates::prepare(&curves, &settings).ok().map(|data| data.fingerprint)
+        } else { None };
+        (identification, candidates)
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModalResults {
+    pub identified: Option<crate::modal::Identified>,
+    pub candidates: Option<vna_core::modal::candidates::SearchResult>,
+    pub local: Option<crate::modal::Local>,
+}
+impl ModalResults {
+    fn is_empty(&self) -> bool {
+        self.identified.is_none() && self.candidates.is_none() && self.local.is_none()
+    }
+
+    fn validate(&self, draft: Option<&ModalDraft>) -> Result<()> {
+        if self.is_empty() { return Ok(()); }
+        let draft = draft.ok_or_else(|| Error::Invalid("工程模态结果缺少对应草稿".into()))?;
+        let (identification, candidates) = draft.fingerprints(
+            self.identified.is_some() || self.local.is_some(),
+            self.candidates.as_ref().is_some_and(|value| !value.stale));
+        if self.identified.as_ref().map_or(false, |value| identification.as_ref() != Some(&value.input.fingerprint))
+            || self.local.as_ref().map_or(false, |value| identification.as_ref() != Some(&value.input.fingerprint))
+            || self.candidates.as_ref().is_some_and(|value| !value.stale && candidates.as_ref() != Some(&value.fingerprint)) {
+            return Err(Error::Invalid("工程模态结果与保存的测点或参数不一致".into()));
+        }
+        crate::modal::validate_results(self.identified.as_ref(), self.candidates.as_ref(), self.local.as_ref())
+    }
+}
+impl Document {
+    pub fn validate(&self) -> Result<()> {
+        if self.format != "pythonvna-native-project" || self.version != 1 || self.datasets.len() > 64
+            || self.title.len() > 4096 || self.notes.len() > 1024 * 1024 {
+            return Err(Error::Invalid("Unsupported or oversized native project".into()));
+        }
+        self.session.validate()?;
+        if let Some(readme) = &self.readme { readme.validate()?; }
+        self.workspace.validate()?;
+        self.workspace_history.validate()?;
+        if let Some(draft) = &self.modal_draft { draft.validate()?; }
+        self.modal_results.validate(self.modal_draft.as_deref())?;
+        self.display.validate()?;
+        let curve_ids: HashSet<_> = self.workspace.curves.iter().map(|c| c.id).collect();
+        let check_curves = |ids: &[u64]| -> Result<()> {
+            let distinct: HashSet<_> = ids.iter().collect();
+            if ids.len() > 1024 || distinct.len() != ids.len() || ids.iter().any(|id| !curve_ids.contains(id)) {
+                return Err(Error::Invalid("Project references a missing/duplicate curve".into()));
+            }
+            Ok(())
+        };
+        check_curves(&self.workspace_upper)?;
+        check_curves(&self.workspace_lower)?;
+        let mut ids = HashSet::new();
+        let mut total = 0usize;
+        let mut total_recorded = 0usize;
+        for entry in &self.datasets {
+            if entry.id == 0 || entry.id == u64::MAX || !ids.insert(entry.id) || entry.notes.len() > 1024 * 1024 {
+                return Err(Error::Invalid("Invalid/duplicate project dataset identity".into()));
+            }
+            if let Some(readme) = &entry.readme { readme.validate()?; }
+            let data = &entry.dataset;
+            let count = data.values.first().map_or(0, Vec::len);
+            if count < 2 || count > 1_048_576 || data.values.len() != data.channel_names.len()
+                || data.channel_names.is_empty() || data.channel_names.len() > 256
+                || count.saturating_mul(data.channel_names.len()) > 8_000_000
+                || !data.sample_rate.is_finite() || data.sample_rate <= 0.
+                || data.values.iter().any(|row| row.len() != count || row.iter().any(|v| !v.is_finite()))
+                || data.channel_names.iter().collect::<HashSet<_>>().len() != data.channel_names.len()
+                || (!data.units.is_empty() && data.units.len() != data.channel_names.len()) {
+                return Err(Error::Invalid("Invalid embedded project dataset".into()));
+            }
+            total = total.checked_add(count * data.values.len()).ok_or_else(|| Error::Invalid("Project size overflow".into()))?;
+            if total > 16_000_000 { return Err(Error::Invalid("Project exceeds 16 million channel samples".into())); }
+            entry.session.validate()?;
+            if let Some(archive) = &entry.recorded_vna {
+                archive.validate(&data.channel_names, data.sample_rate)?;
+                total_recorded = total_recorded.saturating_add(archive.bin_values());
+                if total_recorded > 16_000_000 {
+                    return Err(Error::Invalid("工程原始 VNA 频谱超出大小限制".into()));
+                }
+            }
+            if entry.session.ai_channels.iter().filter(|c| c.enabled).map(|c| &c.name).collect::<Vec<_>>()
+                != data.channel_names.iter().collect::<Vec<_>>() || entry.session.acquisition.sample_rate != data.sample_rate {
+                return Err(Error::Invalid("Project session disagrees with embedded channel order/rate".into()));
+            }
+            if let Some(source) = &entry.imported {
+                // A freshly saved project may still hold the shared dataset Arc.
+                if source.0.dataset.as_ref().map_or(false, |d| !Arc::ptr_eq(d, data)) {
+                    return Err(Error::Invalid("Project import has a different raw dataset".into()));
+                }
+                source.validate()?;
+            }
+            check_curves(&entry.attached_lower)?;
+            check_curves(&entry.vna_curves)?;
+            check_curves(&entry.archived_spectra)?;
+        }
+        if self.active_dataset.map_or(false, |id| !ids.contains(&id)) {
+            return Err(Error::Invalid("Project active dataset does not exist".into()));
+        }
+        if let Some(source) = &self.imported {
+            if source.0.dataset.is_some() { return Err(Error::Invalid("Project current table must not duplicate a dataset".into())); }
+            source.validate()?;
+        }
+        if let Some(model) = &self.mimo_model { model.validate()?; }
+        if let Some(result) = &self.mimo_result {
+            result.validate(self.mimo_model.as_deref()
+                .ok_or_else(|| Error::Invalid("工程中缺少与校核结果对应的耦合模型".into()))?)?;
+        }
+        for log in [&self.log_upper, &self.log_lower].into_iter().flatten() {
+            let source = self.workspace.log_sources.get(&log.source).ok_or_else(|| Error::Invalid("Project log source is missing".into()))?;
+            if log.options.start == 0 || log.options.end.map_or(false, |end| end < log.options.start || end > source.rows)
+                || log.options.start > source.rows || log.options.group >= source.groups.len()
+                || log.options.channels.is_empty() || log.options.channels.len() > source.headers.len()
+                || log.options.channels.iter().any(|i| !source.groups[log.options.group].indices.contains(i)) {
+                return Err(Error::Invalid("Invalid project log selection".into()));
+            }
+            let distinct:HashSet<_> = log.options.channels.iter().collect();
+            if distinct.len()!=log.options.channels.len() || log.options.channels.iter().any(|channel|
+                !self.workspace.curves.iter().any(|curve|
+                    curve.provenance.metadata.get("log_source").and_then(serde_json::Value::as_str)==Some(log.source.as_str())
+                    && curve.provenance.metadata.get("log_channel").and_then(serde_json::Value::as_u64)==Some(*channel as u64)
+                    && curve.data.axis().len()==source.rows)) {
+                return Err(Error::Invalid("Project log selection references deleted raw channels".into()));
+            }
+        }
+        Ok(())
+    }
+}
+struct Cancellable<T> { inner: T, cancel: Arc<AtomicBool>, bytes: u64 }
+impl<T> Cancellable<T> {
+    fn check(&self) -> std::io::Result<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "Project operation cancelled"))
+        } else { Ok(()) }
+    }
+}
+impl<T: Write> Write for Cancellable<T> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.check()?;
+        if self.bytes.saturating_add(data.len() as u64) > MAX_EXPANDED {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Expanded project exceeds 1 GiB"));
+        }
+        let count = self.inner.write(data)?;
+        self.bytes += count as u64;
+        Ok(count)
+    }
+    fn flush(&mut self) -> std::io::Result<()> { self.check()?; self.inner.flush() }
+}
+impl<T: Read> Read for Cancellable<T> {
+    fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+        self.check()?;
+        let count = self.inner.read(data)?;
+        self.bytes = self.bytes.saturating_add(count as u64);
+        if self.bytes > MAX_EXPANDED {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Expanded project exceeds 1 GiB"));
+        }
+        Ok(count)
+    }
+}
+pub fn save(path: &Path, document: &Document, cancel: Arc<AtomicBool>) -> Result<()> {
+    document.validate()?;
+    session::atomic_write(path, |file| {
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file(ENTRY, zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated))
+            .map_err(format_error)?;
+        let mut output = std::io::BufWriter::new(Cancellable { inner: &mut zip, cancel: cancel.clone(), bytes: 0 });
+        serde_json::to_writer(&mut output, document)?;
+        output.flush()?;
+        drop(output);
+        zip.finish().map_err(format_error)?;
+        if cancel.load(Ordering::Relaxed) { return Err(Error::Invalid("Project save cancelled".into())); }
+        Ok(())
+    })
+}
+pub fn load(path: &Path, cancel: Arc<AtomicBool>) -> Result<Document> {
+    let mut zip = zip::ZipArchive::new(File::open(path)?).map_err(format_error)?;
+    if zip.len() != 1 { return Err(Error::Invalid("Project must contain one project.json entry".into())); }
+    let entry = zip.by_index(0).map_err(format_error)?;
+    if entry.name() != ENTRY || entry.size() > MAX_EXPANDED {
+        return Err(Error::Invalid("Unsupported/oversized project archive".into()));
+    }
+    let input = Cancellable { inner: entry, cancel: cancel.clone(), bytes: 0 };
+    let document: Document = serde_json::from_reader(BufReader::new(input))?;
+    if cancel.load(Ordering::Relaxed) { return Err(Error::Invalid("Project load cancelled".into())); }
+    document.validate()?;
+    Ok(document)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn document() -> Document {
+        Document { format: "pythonvna-native-project".into(), version: 1, title: "分析工程".into(),
+            session: SessionConfig::default(), notes: "中文工况".into(), readme: None, datasets: vec![], active_dataset: None,
+            imported: None, workspace: Arc::new(workspace::Document::default()), workspace_upper: vec![],
+            workspace_lower: vec![], log_upper: None, log_lower: None, mimo_model: None, mimo_result: None, display: Display::default(),
+            workspace_history: Default::default(), modal_draft: None, modal_results: Default::default() }
+    }
+    #[test]
+    fn project_is_compressed_portable_and_cancellation_preserves_the_previous_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("中文工程.vnaproject");
+        let mut original = document();
+        let source = folder.path().join("readme.txt");
+        std::fs::write(&source, "004：原始工况\n").unwrap();
+        original.readme = Some(Arc::new(crate::text::read_condition_notes(&folder.path().join("测量004.csv"), false)));
+        save(&path, &original, Arc::new(AtomicBool::new(false))).unwrap();
+        std::fs::remove_file(&source).unwrap();
+        let restored = load(&path, Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(restored.notes, original.notes);
+        assert_eq!(restored.readme, original.readme);
+        assert_eq!(restored.title, original.title);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(save(&path, &original, Arc::new(AtomicBool::new(true))).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(load(&path, Arc::new(AtomicBool::new(true))).is_err());
+        let mut invalid = original.clone();
+        invalid.active_dataset = Some(3);
+        assert!(save(&path, &invalid, Arc::new(AtomicBool::new(false))).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+    }
+    #[test]
+    fn invalid_plot_ranges_and_dangling_curve_ids_are_rejected() {
+        let mut doc = document();
+        doc.display.views[0].x = Some([2., 1.]);
+        assert!(doc.validate().is_err());
+        doc.display.views[0].x = Some([1., 2.]);
+        doc.workspace_lower.push(1);
+        assert!(doc.validate().is_err());
+        doc.workspace_lower.clear();
+        doc.version = 2;
+        assert!(doc.validate().is_err());
+    }
+    #[test]
+    fn project_keeps_overlay_gaps_and_vc_selection_while_reading_older_display_defaults() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("overlays.vnaproject");
+        let mut original = document();
+        original.display.overlays.capture(1, TraceKind::Psd, ValueMode::Db,
+            "参考传感器 [V]".into(), 1, &vna_core::ground::RealCurve {
+                x: vec![1., 2., 3.], y: vec![-20., f64::NAN, 40.] }).unwrap();
+        original.display.vc_levels = vec![vna_core::vc::Level::B, vna_core::vc::Level::C];
+        save(&path, &original, Arc::new(AtomicBool::new(false))).unwrap();
+        let restored = load(&path, Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(restored.display.vc_levels, original.display.vc_levels);
+        let capture = &restored.display.overlays.slots[1][0];
+        assert_eq!(capture.y, vec![Some(-20.), None, Some(40.)]);
+        assert!(restored.display.overlays.enabled);
+        let old: Display = serde_json::from_value(serde_json::json!({
+            "top": "time", "bottom": "psd", "dark": false
+        })).unwrap();
+        assert!(old.overlays.slots.iter().all(Vec::is_empty));
+        assert!(old.vc_levels.is_empty());
+        original.display.vc_levels.push(vna_core::vc::Level::B);
+        assert!(original.validate().is_err());
+    }
+}

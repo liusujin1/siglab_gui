@@ -1,0 +1,228 @@
+use crate::{format_error,session};
+use calamine::{open_workbook_auto,Data,Reader};
+use serde::{Deserialize,Serialize};
+use std::{collections::BTreeMap,fs::File,io::Read,path::Path};
+use vna_core::{Error,Result};
+const META_SHEET:&str="PythonVNAMeta";
+
+#[derive(Debug,Clone,Serialize,Deserialize)]
+#[serde(tag="kind",content="value",rename_all="snake_case")]
+pub enum Cell{Number(f64),Text(String),Bool(bool),DateTime(f64),Empty}
+impl Cell{
+    pub fn text(&self)->String{match self{
+        Self::Number(v)|Self::DateTime(v)=>v.to_string(),Self::Text(v)=>v.clone(),Self::Bool(v)=>v.to_string(),Self::Empty=>String::new(),
+    }}
+    pub fn number(&self)->Option<f64>{match self{
+        Self::Number(v)=>v.is_finite().then_some(*v),
+        Self::DateTime(v)=>v.is_finite().then_some(*v),
+        Self::Text(v)=>v.trim().parse::<f64>().ok().filter(|v|v.is_finite()),_=>None,
+    }}
+}
+#[derive(Debug,Clone,Serialize,Deserialize)]
+pub struct Table{
+    pub name:String,pub headers:Vec<String>,pub rows:Vec<Vec<Cell>>,
+    #[serde(default)]pub metadata:BTreeMap<String,String>,
+}
+pub(crate) fn normalize(headers:&[String])->Vec<String>{
+    let mut result=vec![];
+    for (i,header) in headers.iter().enumerate(){
+        let name=if header.trim().is_empty(){format!("Col {}",i+1)}else{header.trim().to_string()};
+        let mut unique=name.clone();let mut index=2;
+        while result.contains(&unique){unique=format!("{name} ({index})");index+=1;}
+        result.push(unique);
+    }result
+}
+pub fn read_text(path:&Path)->Result<String>{
+    let file=File::open(path)?;if file.metadata()?.len()>256*1024*1024{return Err(Error::Invalid("文本文件超过 256 MiB".into()));}
+    let mut bytes=vec![];file.take(256*1024*1024+1).read_to_end(&mut bytes)?;
+    decode_text(&bytes)
+}
+pub(crate) fn decode_text(bytes: &[u8]) -> Result<String> {
+    if let Ok(text)=std::str::from_utf8(bytes){return Ok(text.trim_start_matches('\u{feff}').into());}
+    if bytes.starts_with(&[0xff,0xfe])||bytes.starts_with(&[0xfe,0xff]){
+        let encoding=if bytes[0]==0xff{encoding_rs::UTF_16LE}else{encoding_rs::UTF_16BE};
+        let (text,_,errors)=encoding.decode(bytes);
+        if errors{return Err(Error::Invalid("UTF-16 文本包含无效编码".into()));}return Ok(text.into_owned());
+    }
+    let (text,_,errors)=encoding_rs::GB18030.decode(bytes);
+    if !errors{return Ok(text.into_owned());}
+    let (text,_,errors)=encoding_rs::WINDOWS_1252.decode(bytes);
+    if errors{return Err(Error::Invalid("无法识别文本编码".into()));}Ok(text.into_owned())
+}
+pub fn parse_text(name:&str,text:&str)->Result<Table>{
+    let mut metadata=BTreeMap::new();let mut data=String::new();
+    for line in text.lines(){
+        let line=line.trim();if line.is_empty(){continue;}
+        if let Some(comment)=line.strip_prefix('#'){
+            if let Some((key,value))=comment.split_once('='){metadata.insert(key.trim().to_lowercase(),value.trim().into());}
+        }else{data.push_str(line);data.push('\n');}
+    }
+    let first=data.lines().next().ok_or_else(||Error::Invalid("表格为空".into()))?;
+    let delimiter=if first.contains(','){Some(b',')}else if first.contains('\t'){Some(b'\t')}
+        else if first.contains(';'){Some(b';')}else{None};
+    let mut rows=vec![];
+    if let Some(delimiter)=delimiter{
+        let mut reader=csv::ReaderBuilder::new().has_headers(false).flexible(true).delimiter(delimiter).trim(csv::Trim::All).from_reader(data.as_bytes());
+        for row in reader.records(){rows.push(row.map_err(format_error)?.iter().map(String::from).collect::<Vec<_>>());}
+    }else{rows=data.lines().map(|line|line.split_whitespace().map(String::from).collect()).collect();}
+    if rows.is_empty(){return Err(Error::Invalid("没有表格行".into()));}
+    let header=rows[0].iter().any(|v|v.parse::<f64>().is_err());
+    let width=rows[0].len();
+    if width==0||width>4096||rows.len().checked_mul(width).map_or(true,|v|v>8_000_000){return Err(Error::Invalid("表格列数或数据量过大".into()));}
+    let headers=if header{normalize(&rows.remove(0))}else{(1..=width).map(|i|format!("CH{i}")).collect()};
+    let rows=rows.into_iter().map(|row|{
+        if row.len()>width{return Err(Error::Invalid("表格数据列数超过表头，请检查分隔符".into()));}
+        let mut cells=row.into_iter().map(|v|if v.trim().is_empty(){Cell::Empty}
+            else if let Ok(n)=v.parse::<f64>(){if n.is_finite(){Cell::Number(n)}else{Cell::Empty}}
+            else{Cell::Text(v)}).collect::<Vec<_>>();
+        cells.resize(width,Cell::Empty);Ok(cells)
+    }).collect::<Result<_>>()?;
+    Ok(Table{name:name.into(),headers,rows,metadata})
+}
+pub fn workbook_sheets(path:&Path)->Result<Vec<String>>{
+    let workbook=open_workbook_auto(path).map_err(format_error)?;Ok(workbook.sheet_names().into_iter().filter(|v|v!=META_SHEET).collect())
+}
+pub fn read_workbook(path:&Path,sheet:Option<&str>)->Result<Table>{
+    read_workbook_with_preference(path, sheet, None)
+}
+pub(crate) fn read_workbook_with_preference(path:&Path,sheet:Option<&str>,preferred:Option<&str>)->Result<Table>{
+    let file=File::open(path)?;if file.metadata()?.len()>256*1024*1024{return Err(Error::Invalid("工作簿超过 256 MiB".into()));}
+    // Bound expanded OOXML before the workbook engine allocates worksheet data.
+    if path.extension().and_then(|v|v.to_str()).map_or(false,|v|v.eq_ignore_ascii_case("xlsx")){
+        let mut archive=zip::ZipArchive::new(file).map_err(format_error)?;let mut total=0u64;
+        for index in 0..archive.len(){total=total.checked_add(archive.by_index(index).map_err(format_error)?.size())
+            .ok_or_else(||Error::Invalid("工作簿大小溢出".into()))?;}
+        if total>512*1024*1024{return Err(Error::Invalid("工作簿解压后超过 512 MiB".into()));}
+    }
+    let mut workbook=open_workbook_auto(path).map_err(format_error)?;
+    let names=workbook.sheet_names();
+    let name=sheet.map(String::from)
+        .or_else(||preferred.and_then(|name| names.iter().find(|sheet|sheet.eq_ignore_ascii_case(name)).cloned()))
+        .or_else(||names.into_iter().find(|v|v!=META_SHEET))
+        .ok_or_else(||Error::Invalid("工作簿没有工作表".into()))?;
+    let range=workbook.worksheet_range(&name).map_err(format_error)?;
+    let (height,width)=range.get_size();
+    if height<2||width==0||width>4096||height.checked_mul(width).map_or(true,|v|v>8_000_000){return Err(Error::Invalid("工作表为空或超过 800 万单元格".into()));}
+    let convert=|v:&Data|->Result<Cell>{Ok(match v{
+        Data::Int(v)=>Cell::Number(*v as f64),Data::Float(v)if v.is_finite()=>Cell::Number(*v),
+        Data::String(v)|Data::DateTimeIso(v)|Data::DurationIso(v)=>Cell::Text(v.clone()),Data::Bool(v)=>Cell::Bool(*v),
+        Data::DateTime(v)if v.is_duration()=>Cell::Number(v.as_f64()*86400.),
+        Data::DateTime(v)=>{
+            let utc=v.as_datetime().ok_or_else(||Error::Invalid("Excel 日期超出可表示范围".into()))?.and_utc();
+            Cell::DateTime(utc.timestamp()as f64+utc.timestamp_subsec_nanos()as f64/1e9)
+        }
+        Data::Empty=>Cell::Empty,
+        Data::Error(error)=>return Err(Error::Invalid(format!("Excel 包含错误单元格：{error}"))),
+        _=>Cell::Empty,
+    })};
+    let mut rows=range.rows().map(|row|row.iter().map(convert).collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?;
+    let first=rows.remove(0);let header=first.iter().any(|v|matches!(v,Cell::Text(_)));
+    let headers=if header{normalize(&first.iter().map(Cell::text).collect::<Vec<_>>())}
+        else{rows.insert(0,first);(1..=width).map(|i|format!("CH{i}")).collect()};
+    let mut metadata=BTreeMap::new();
+    if workbook.sheet_names().iter().any(|v|v==META_SHEET){
+        let meta=workbook.worksheet_range(META_SHEET).map_err(format_error)?;
+        if meta.get_size().0>10000{return Err(Error::Invalid("工作簿元数据条目过多".into()));}
+        let mut chunks:BTreeMap<String,BTreeMap<usize,String>>=BTreeMap::new();
+        for row in meta.rows().skip(1){
+            if row.len()>=3&&matches!(&row[0],Data::String(v)if v==&name){
+                if let (Data::String(key),Data::String(value))=(&row[1],&row[2]){
+                    let part=match row.get(3){
+                        None|Some(Data::Empty)=>None,
+                        Some(Data::Int(v))if *v>=0&&*v<10000=>Some(*v as usize),
+                        Some(Data::Float(v))if *v>=0.&&*v<10000.&&v.fract()==0.=>Some(*v as usize),
+                        _=>return Err(Error::Invalid("工作簿元数据分段号无效".into())),
+                    };
+                    if let Some(part)=part{
+                        if metadata.contains_key(key)||chunks.entry(key.clone()).or_default().insert(part,value.clone()).is_some(){
+                            return Err(Error::Invalid("工作簿元数据包含重复分段".into()));
+                        }
+                    }else if chunks.contains_key(key)||metadata.insert(key.clone(),value.clone()).is_some(){
+                        return Err(Error::Invalid("工作簿元数据键重复".into()));
+                    }
+                }
+            }
+        }
+        for (key,parts) in chunks{
+            if parts.keys().copied().enumerate().any(|(expected,part)|expected!=part){
+                return Err(Error::Invalid("工作簿元数据分段缺失".into()));
+            }
+            metadata.insert(key,parts.into_values().collect::<String>());
+        }
+    }
+    Ok(Table{name,headers,rows,metadata})
+}
+pub fn write_workbook(path:&Path,tables:&[Table])->Result<()>{
+    if tables.is_empty(){return Err(Error::Invalid("没有可导出的工作表".into()));}
+    session::atomic_write(path,|file|{
+        let mut workbook=rust_xlsxwriter::Workbook::new();
+        let date_format=rust_xlsxwriter::Format::new().set_num_format("yyyy-mm-dd hh:mm:ss.000");
+        for table in tables{
+            if table.name==META_SHEET||table.headers.is_empty()||table.headers.len()>16384||table.rows.len()>=1_048_576
+                ||table.rows.iter().any(|r|r.len()!=table.headers.len()){return Err(Error::Invalid("Excel 行列数或表格形状无效".into()));}
+            let sheet=workbook.add_worksheet();sheet.set_name(&table.name).map_err(format_error)?;
+            for (i,header) in table.headers.iter().enumerate(){sheet.write_string(0,i as u16,header).map_err(format_error)?;}
+            for (r,row) in table.rows.iter().enumerate(){
+                for (c,cell) in row.iter().enumerate(){match cell{
+                    Cell::Number(v)if v.is_finite()=>{sheet.write_number(r as u32+1,c as u16,*v).map_err(format_error)?;}
+                    Cell::DateTime(v)if v.is_finite()=>{sheet.write_number_with_format(r as u32+1,c as u16,*v/86400.+25569.,&date_format).map_err(format_error)?;}
+                    Cell::Text(v)=>{sheet.write_string(r as u32+1,c as u16,v).map_err(format_error)?;}
+                    Cell::Bool(v)=>{sheet.write_boolean(r as u32+1,c as u16,*v).map_err(format_error)?;}
+                    Cell::Empty=>{},_=>return Err(Error::Invalid("Excel 导出包含非有限数值".into())),
+                }}
+            }
+        }
+        if tables.iter().any(|v|!v.metadata.is_empty()){
+            let sheet=workbook.add_worksheet();sheet.set_name(META_SHEET).map_err(format_error)?;
+            for (column,name) in ["Sheet","Key","Value","Part"].iter().enumerate(){sheet.write_string(0,column as u16,*name).map_err(format_error)?;}
+            let mut row=1u32;
+            for table in tables{for (key,value) in &table.metadata{
+                // Excel limits one cell to 32,767 UTF-16 units; spectra can exceed it.
+                let mut chunks=vec![];let mut chunk=String::new();let mut units=0;
+                for character in value.chars(){
+                    if units+character.len_utf16()>30000{chunks.push(std::mem::take(&mut chunk));units=0;}
+                    units+=character.len_utf16();chunk.push(character);
+                }
+                chunks.push(chunk);
+                for (part,chunk) in chunks.iter().enumerate(){
+                    if row>=10000{return Err(Error::Invalid("工作簿元数据超过 9999 行".into()));}
+                    sheet.write_string(row,0,&table.name).map_err(format_error)?;
+                    sheet.write_string(row,1,key).map_err(format_error)?;sheet.write_string(row,2,chunk).map_err(format_error)?;
+                    sheet.write_number(row,3,part as f64).map_err(format_error)?;row+=1;
+                }
+            }}
+        }
+        workbook.save_to_writer(file).map_err(format_error)?;Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn xlsx_roundtrip_keeps_unicode_booleans_numbers_blanks_and_sheet_selection(){
+        let root=tempfile::tempdir().unwrap();let path=root.path().join("中文.xlsx");
+        let tables=vec![Table{name:"PointMap".into(),headers:vec!["测点".into(),"坐标".into(),"启用".into()],
+            rows:vec![vec![Cell::Text("A&B <点>".into()),Cell::Number(1.25),Cell::Bool(true)],
+                vec![Cell::Text("P2".into()),Cell::Empty,Cell::Bool(false)]],metadata:Default::default()}];
+        write_workbook(&path,&tables).unwrap();
+        assert_eq!(workbook_sheets(&path).unwrap(),vec!["PointMap"]);
+        let actual=read_workbook(&path,Some("PointMap")).unwrap();
+        assert_eq!(actual.headers,tables[0].headers);assert_eq!(actual.rows[0][0].text(),"A&B <点>");
+        assert_eq!(actual.rows[0][1].number(),Some(1.25));assert!(matches!(actual.rows[1][1],Cell::Empty));
+        assert!(read_workbook(&path,Some("missing")).is_err());
+        let bytes=std::fs::read(&path).unwrap();let mut bad=tables;bad[0].rows[0][1]=Cell::Number(f64::NAN);
+        assert!(write_workbook(&path,&bad).is_err());assert_eq!(std::fs::read(path).unwrap(),bytes);
+    }
+    #[test]
+    fn long_complex_metadata_is_chunked_without_truncating_unicode(){
+        let root=tempfile::tempdir().unwrap();let path=root.path().join("spectra.xlsx");
+        let text=format!("{}{}{}", "相位".repeat(15000),char::from_u32(0x1f4c8).unwrap(),"复数".repeat(22000));
+        let table=Table{name:"Data".into(),headers:vec!["x".into(),"y".into()],
+            rows:vec![vec![Cell::Number(0.),Cell::Number(1.)],vec![Cell::Number(1.),Cell::Number(2.)]],
+            metadata:BTreeMap::from([("attached".into(),text)])};
+        write_workbook(&path,&[table.clone()]).unwrap();
+        let actual=read_workbook(&path,None).unwrap();
+        assert_eq!(actual.metadata,table.metadata);
+    }
+}

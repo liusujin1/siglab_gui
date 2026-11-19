@@ -1,0 +1,575 @@
+use std::{collections::BTreeMap, ffi::{c_char, c_void, CStr, CString}, io::{Read, Seek, SeekFrom}, path::Path};
+use vna_core::{library::Library, Dataset, Error, Result};
+use serde::{Deserialize, Serialize};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, MutexGuard};
+
+type Handle = *mut c_void;
+type Open = unsafe extern "C" fn(*const c_char) -> Handle;
+type Close = unsafe extern "C" fn(Handle) -> i32;
+type Next = unsafe extern "C" fn(Handle) -> Handle;
+type Free = unsafe extern "C" fn(Handle);
+type Int = unsafe extern "C" fn(Handle) -> i32;
+type Count = unsafe extern "C" fn(Handle) -> usize;
+type Dims = unsafe extern "C" fn(Handle) -> *const usize;
+type Name = unsafe extern "C" fn(Handle) -> *const c_char;
+type FieldName = unsafe extern "C" fn(Handle, usize) -> *const c_char;
+type Field = unsafe extern "C" fn(Handle, *const c_char, usize) -> Handle;
+type Cell = unsafe extern "C" fn(Handle, usize) -> Handle;
+type Numbers = unsafe extern "C" fn(Handle, *mut f64, *mut f64, usize) -> i32;
+type Bytes = unsafe extern "C" fn(Handle, *mut u8, usize) -> i32;
+type NewText = unsafe extern "C" fn(*const c_char, *mut u16, usize, usize) -> Handle;
+
+const ABI: u32 = 4;
+const NATIVE_METADATA: &str = "PythonVNANative_json";
+pub(crate) static FORMAT_ACCESS: Mutex<()> = Mutex::new(());
+
+#[derive(Serialize,Deserialize)]
+struct NativeMetadata {
+    version: u32,
+    title: String,
+    sample_rate: f64,
+    channel_names: Vec<String>,
+    units: Vec<String>,
+    metadata: BTreeMap<String,serde_json::Value>,
+}
+
+pub(crate) fn library() -> Result<Library> {
+    let dll = match std::env::var_os("VNA_FORMATS_DLL") {
+        Some(path) => std::path::PathBuf::from(path),
+        None => std::env::current_exe()?.parent().unwrap().join("vna_formats.dll"),
+    };
+    let library = Library::open(&dll)?;
+    let abi: unsafe extern "C" fn() -> u32 = unsafe { library.symbol(b"vna_format_abi\0")? };
+    if unsafe { abi() } != ABI { return Err(Error::Invalid("Unsupported format bridge ABI".into())); }
+    Ok(library)
+}
+
+#[derive(Debug, Clone)]
+pub enum MatValue {
+    Numeric { dims: Vec<usize>, real: Vec<f64>, imaginary: Vec<f64> },
+    Text(String),
+    TextRows(Vec<String>),
+    Struct { dims: Vec<usize>, values: Vec<BTreeMap<String, MatValue>> },
+    Cell { dims: Vec<usize>, values: Vec<MatValue> },
+    Empty,
+}
+impl MatValue {
+    pub fn numbers(&self) -> &[f64] {
+        match self { Self::Numeric { real, .. } => real, _ => &[] }
+    }
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Text(value) => value,
+            Self::TextRows(rows) => rows.first().map_or("", String::as_str),
+            _ => "",
+        }
+    }
+    pub fn fields(&self) -> Option<&BTreeMap<String, MatValue>> {
+        match self {
+            Self::Struct { values, .. } => values.first(),
+            Self::Cell { values, .. } if values.len() == 1 => values[0].fields(),
+            _ => None,
+        }
+    }
+    pub fn field(&self, name: &str) -> Option<&Self> { self.fields()?.get(name) }
+    pub fn elements(&self) -> Vec<&Self> {
+        match self { Self::Cell { values, .. } => values.iter().collect(), _ => vec![self] }
+    }
+}
+
+pub struct MatReader {
+    _guard: MutexGuard<'static,()>,
+    _library: Library,
+    handle: Handle,
+    close: Close,
+    next: Next,
+    free: Free,
+    class: Int,
+    rank: Int,
+    dims: Dims,
+    is_complex: Int,
+    fields: Count,
+    name: Name,
+    field_name: FieldName,
+    field: Field,
+    cell: Cell,
+    numbers: Numbers,
+    data_type: Int,
+    bytes: Count,
+    copy_bytes: Bytes,
+}
+impl MatReader {
+    pub fn open(path: &Path) -> Result<Self> {
+        let guard = FORMAT_ACCESS.lock().unwrap_or_else(|e|e.into_inner());
+        let library = library()?;
+        unsafe {
+            let abi: unsafe extern "C" fn() -> u32 = library.symbol(b"vna_format_abi\0")?;
+            if abi() != ABI { return Err(Error::Invalid("Unsupported format bridge ABI".into())); }
+            let open: Open = library.symbol(b"vna_mat_open\0")?;
+            let close = library.symbol(b"vna_mat_close\0")?;
+            let next = library.symbol(b"vna_mat_next\0")?;
+            let free = library.symbol(b"vna_var_free\0")?;
+            let class = library.symbol(b"vna_var_class\0")?;
+            let rank = library.symbol(b"vna_var_rank\0")?;
+            let dims = library.symbol(b"vna_var_dims\0")?;
+            let is_complex = library.symbol(b"vna_var_complex\0")?;
+            let fields = library.symbol(b"vna_var_fields\0")?;
+            let name = library.symbol(b"vna_var_name\0")?;
+            let field_name = library.symbol(b"vna_var_field_name\0")?;
+            let field = library.symbol(b"vna_var_field\0")?;
+            let cell = library.symbol(b"vna_var_cell\0")?;
+            let numbers = library.symbol(b"vna_var_numbers\0")?;
+            let data_type = library.symbol(b"vna_var_type\0")?;
+            let bytes = library.symbol(b"vna_var_bytes\0")?;
+            let copy_bytes = library.symbol(b"vna_var_copy_bytes\0")?;
+            let path_string = CString::new(path.to_string_lossy().as_bytes()).map_err(super::format_error)?;
+            let handle = open(path_string.as_ptr());
+            if handle.is_null() { return Err(Error::Invalid(format!("Cannot open MAT file: {}", path.display()))); }
+            Ok(Self { _guard: guard, _library: library, handle, close, next, free, class, rank, dims, is_complex,
+                fields, name, field_name, field, cell, numbers, data_type, bytes, copy_bytes })
+        }
+    }
+    pub fn read_all(&self) -> Result<BTreeMap<String, MatValue>> {
+        let mut result = BTreeMap::new();
+        let mut remaining = 32_000_000usize;
+        loop {
+            let value = unsafe { (self.next)(self.handle) };
+            if value.is_null() { break; }
+            let name = unsafe { (self.name)(value) };
+            let key = if name.is_null() { String::new() } else { unsafe { CStr::from_ptr(name) }.to_string_lossy().into() };
+            let decoded = unsafe { self.decode(value, 0, &mut remaining) };
+            unsafe { (self.free)(value); }
+            result.insert(key, decoded?);
+        }
+        Ok(result)
+    }
+    unsafe fn decode(&self, value: Handle, depth: usize, budget: &mut usize) -> Result<MatValue> {
+        if value.is_null() { return Ok(MatValue::Empty); }
+        if depth > 64 { return Err(Error::Invalid("MAT nesting exceeds 64 levels".into())); }
+        let rank = (self.rank)(value);
+        if !(0..=32).contains(&rank) { return Err(Error::Invalid("Invalid MAT rank".into())); }
+        let dims_ptr = (self.dims)(value);
+        if rank > 0 && dims_ptr.is_null() { return Err(Error::Invalid("Missing MAT dimensions".into())); }
+        let dims = if rank == 0 { vec![] } else { std::slice::from_raw_parts(dims_ptr, rank as usize).to_vec() };
+        let count = dims.iter().try_fold(1usize, |n, d| n.checked_mul(*d))
+            .ok_or_else(|| Error::Invalid("MAT dimensions overflow".into()))?;
+        if count > *budget { return Err(Error::Invalid("MAT data exceeds native preview memory limit".into())); }
+        *budget -= count;
+        match (self.class)(value) {
+            0 => Ok(MatValue::Empty),
+            1 => (0..count).map(|index| self.decode((self.cell)(value, index), depth + 1, budget))
+                .collect::<Result<Vec<_>>>().map(|values| MatValue::Cell { dims, values }),
+            2 => {
+                let fields = (self.fields)(value);
+                if fields > 4096 { return Err(Error::Invalid("Too many MAT struct fields".into())); }
+                let mut objects = Vec::with_capacity(count);
+                for index in 0..count {
+                    let mut object = BTreeMap::new();
+                    for field in 0..fields {
+                        let name = (self.field_name)(value, field);
+                        if name.is_null() { return Err(Error::Invalid("Missing MAT field name".into())); }
+                        let child = (self.field)(value, name, index);
+                        object.insert(CStr::from_ptr(name).to_string_lossy().into(),
+                            self.decode(child, depth + 1, budget)?);
+                    }
+                    objects.push(object);
+                }
+                Ok(MatValue::Struct { dims, values: objects })
+            }
+            4 => {
+                let count = (self.bytes)(value);
+                if count > 32_000_000 { return Err(super::format_error("MAT text exceeds preview limit")); }
+                let mut bytes = vec![0;count];
+                if (self.copy_bytes)(value,bytes.as_mut_ptr(),count) != 0 {
+                    return Err(super::format_error("Cannot decode MAT text"));
+                }
+                let text = match (self.data_type)(value) {
+                    1 | 2 | 16 => String::from_utf8(bytes).map_err(super::format_error)?,
+                    3 | 4 | 17 if count % 2 == 0 => {
+                        let text: Vec<_> = bytes.chunks_exact(2).map(|v|u16::from_ne_bytes(v.try_into().unwrap())).collect();
+                        if let [rows, columns] = dims.as_slice() {
+                            if *rows > 1 && *columns > 0 && text.len() == rows * columns {
+                                let rows = (0..*rows).map(|row| {
+                                    let units: Vec<_> = text.iter().skip(row).step_by(*rows).copied().collect();
+                                    String::from_utf16(&units).map_err(super::format_error)
+                                }).collect::<Result<Vec<_>>>()?;
+                                return Ok(MatValue::TextRows(rows));
+                            }
+                        }
+                        String::from_utf16(&text).map_err(super::format_error)?
+                    }
+                    5 | 6 | 18 if count % 4 == 0 => bytes.chunks_exact(4).map(|v|
+                        char::from_u32(u32::from_ne_bytes(v.try_into().unwrap()))
+                            .ok_or_else(||super::format_error("Invalid UTF32 character")))
+                        .collect::<Result<String>>()?,
+                    kind => return Err(super::format_error(format!("Unsupported MAT text type {kind}"))),
+                };
+                if dims.len() == 2 && dims[0] > 1 && dims[1] > 0 && text.chars().count() == dims[0] * dims[1] {
+                    let mut rows = vec![String::new(); dims[0]];
+                    for (index, character) in text.chars().enumerate() {
+                        rows[index % dims[0]].push(character);
+                    }
+                    Ok(MatValue::TextRows(rows))
+                } else {
+                    Ok(MatValue::Text(text.trim_end_matches('\0').into()))
+                }
+            }
+            6..=15 => {
+                let mut real = vec![0.0; count];
+                let mut imaginary = if (self.is_complex)(value) != 0 { vec![0.0; count] } else { vec![] };
+                if count > 0 && (self.numbers)(value, real.as_mut_ptr(),
+                    if imaginary.is_empty() { std::ptr::null_mut() } else { imaginary.as_mut_ptr() }, count) != 0 {
+                    return Err(Error::Invalid("Cannot decode MAT numeric payload".into()));
+                }
+                Ok(MatValue::Numeric { dims, real, imaginary })
+            }
+            _ if count == 0 => Ok(MatValue::Empty),
+            class => Err(Error::Invalid(format!("Unsupported MAT class {class}"))),
+        }
+    }
+}
+impl Drop for MatReader { fn drop(&mut self) { unsafe { (self.close)(self.handle); } } }
+
+pub enum AnalysisSource {
+    Dataset(Dataset),
+    Legacy(Dataset, Vec<vna_core::workspace::WorkspaceCurve>, Option<Arc<crate::recorded_vna::RecordedSpectra>>),
+    Cangfu(crate::external_import::Imported),
+}
+
+fn hdf5_signature_offset(path: &Path) -> Result<Option<u64>> {
+    use std::io::ErrorKind::UnexpectedEof;
+    let mut file = std::fs::File::open(path)?;
+    let mut signature = [0; 8];
+    for offset in std::iter::once(0).chain((9..=16).map(|power| 1 << power)) {
+        file.seek(SeekFrom::Start(offset))?;
+        match file.read_exact(&mut signature) {
+            Ok(()) if signature == *b"\x89HDF\r\n\x1a\n" => return Ok(Some(offset)),
+            Ok(()) => {}
+            Err(error) if error.kind() == UnexpectedEof => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(None)
+}
+
+pub fn load_for_analysis(path: &Path, fs_hint: f64, cancel: &std::sync::atomic::AtomicBool) -> Result<AnalysisSource> {
+    let hdf5 = hdf5_signature_offset(path)?;
+    let read_hdf5 = || crate::hdf5::read(path, cancel).map(|(dataset, curves)| {
+        if curves.is_empty() { AnalysisSource::Dataset(dataset) } else { AnalysisSource::Legacy(dataset, curves, None) }
+    });
+    if hdf5 == Some(0) { return read_hdf5(); }
+    let result = load_mat_for_analysis(path, fs_hint, cancel);
+    if result.is_err() && hdf5.is_some() { return read_hdf5().or(result); }
+    result
+}
+
+fn load_mat_for_analysis(path: &Path, fs_hint: f64, cancel: &std::sync::atomic::AtomicBool) -> Result<AnalysisSource> {
+    let values = MatReader::open(path)?.read_all()?;
+    if let Some(table) = crate::cangfu_mat::table(path, &values, cancel)? {
+        let imported = crate::external_import::from_table(path, table, &Default::default(), cancel)?;
+        return Ok(AnalysisSource::Cangfu(imported));
+    }
+    let dataset = dataset_from_values(path, fs_hint, &values, cancel)?;
+    if let Some(slm) = values.get("SLm") {
+        let curves = crate::legacy_vna::stored_curves(path, slm, &dataset, cancel)?;
+        let archived = crate::recorded_vna::RecordedSpectra::read(&values, slm, &dataset)?;
+        Ok(AnalysisSource::Legacy(dataset, curves, Some(Arc::new(archived))))
+    } else {
+        Ok(AnalysisSource::Dataset(dataset))
+    }
+}
+
+pub fn load_dataset(path: &Path, fs_hint: f64) -> Result<Dataset> {
+    let hdf5 = hdf5_signature_offset(path)?;
+    let read_hdf5 = || crate::hdf5::read(path, &Default::default()).map(|(dataset, _)| dataset);
+    if hdf5 == Some(0) { return read_hdf5(); }
+    let result = load_mat_dataset(path, fs_hint);
+    if result.is_err() && hdf5.is_some() { return read_hdf5().or(result); }
+    result
+}
+
+fn load_mat_dataset(path: &Path, fs_hint: f64) -> Result<Dataset> {
+    let values = MatReader::open(path)?.read_all()?;
+    if let Some(table) = crate::cangfu_mat::table(path, &values, &Default::default())? {
+        let imported = crate::external_import::from_table(path, table, &Default::default(), &Default::default())?;
+        return imported.dataset.map(std::sync::Arc::unwrap_or_clone)
+            .ok_or_else(|| Error::Invalid("苍孚环路 MAT 不包含可用于回放的时域数据".into()));
+    }
+    dataset_from_values(path, fs_hint, &values, &Default::default())
+}
+
+fn dataset_from_values(path: &Path, fs_hint: f64, values: &BTreeMap<String, MatValue>, cancel: &AtomicBool) -> Result<Dataset> {
+    if let Some(header) = values.get(NATIVE_METADATA) {
+        let header: NativeMetadata = serde_json::from_str(header.text())?;
+        if header.version != 1 { return Err(super::format_error("Unsupported native MAT document")); }
+        let matrix = values.get("raw_volts").ok_or_else(||super::format_error("Missing raw_volts matrix"))?;
+        let (dims,real) = match matrix {
+            MatValue::Numeric{dims,real,imaginary} if imaginary.is_empty() => (dims,real),
+            _ => return Err(super::format_error("raw_volts must be a real matrix")),
+        };
+        if dims.len() != 2 || dims[1] != header.channel_names.len() || dims[0] < 2 {
+            return Err(super::format_error("MAT channel order or dimensions do not match metadata"));
+        }
+        let dataset = Dataset {
+            title: header.title, sample_rate: header.sample_rate, channel_names: header.channel_names,
+            values: real.chunks_exact(dims[0]).map(|v|v.to_vec()).collect(),
+            units: header.units, metadata: header.metadata,
+        };
+        dataset.frame(0,0,dims[0])?;
+        return Ok(dataset);
+    }
+    let mut dataset = Dataset { title: path.file_name().unwrap_or_default().to_string_lossy().into(),
+        sample_rate: fs_hint, channel_names: vec![], values: vec![], units: vec![], metadata: BTreeMap::new() };
+    if let Some(slm) = values.get("SLm") {
+        crate::legacy_vna::read_channels(&mut dataset, values, slm, crate::legacy_vna::matlab_view_limits(path))?;
+    } else {
+        if let Some(dataset) = simulink_dataset(path, values, cancel)? { return Ok(dataset); }
+        // Numeric matrices use MATLAB column-major layout; preserve channel columns.
+        for (name, value) in values {
+            if let MatValue::Numeric { dims, real, imaginary } = value {
+                if real.len() < 2 || !imaginary.is_empty() || name.eq_ignore_ascii_case("time") || name == "t" { continue; }
+                let rows = dims.first().copied().unwrap_or(real.len());
+                let columns = if dims.len() > 1 { dims[1] } else { 1 };
+                if rows > 1 && columns > 1 {
+                    for index in 0..columns {
+                        dataset.channel_names.push(format!("{name}:{}", index + 1));
+                        dataset.values.push(real[index * rows..(index + 1) * rows].to_vec());
+                    }
+                } else { dataset.channel_names.push(name.clone()); dataset.values.push(real.clone()); }
+            }
+        }
+        for key in ["time", "t"] {
+            if let Some(times) = values.get(key).map(MatValue::numbers) {
+                if times.len() > 1 && times[1] > times[0] { dataset.sample_rate = 1.0 / (times[1] - times[0]); }
+            }
+        }
+    }
+    if dataset.values.is_empty() { return Err(Error::Invalid("MAT file has no supported time-domain arrays".into())); }
+    let n = dataset.values[0].len();
+    if dataset.values.iter().any(|v|v.len() != n) {
+        return Err(super::format_error("MAT channel lengths differ; refusing to truncate data"));
+    }
+    dataset.frame(0, 0, n)?;
+    Ok(dataset)
+}
+
+fn simulink_dataset(path: &Path, values: &BTreeMap<String, MatValue>, cancel: &AtomicBool) -> Result<Option<Dataset>> {
+    let named_time = values.keys().any(|name| crate::hdf5::time_key(name));
+    let structured = values.values().any(|value| matches!(value, MatValue::Struct { .. } | MatValue::Cell { .. }));
+    if !(named_time || structured) { return Ok(None); }
+    let mut reader = SimulinkReader { signals: crate::hdf5::SignalRecords::new(cancel), cancel };
+    reader.fields("", values, None, 0)?;
+    if reader.signals.is_empty() { Ok(None) } else { reader.signals.finish(path).map(Some) }
+}
+
+struct SimulinkReader<'a> {
+    signals: crate::hdf5::SignalRecords<'a>,
+    cancel: &'a AtomicBool,
+}
+
+impl SimulinkReader<'_> {
+    fn fields(&mut self, name: &str, fields: &BTreeMap<String, MatValue>, time: Option<&Arc<Vec<f64>>>, depth: usize) -> Result<()> {
+        let local_time = fields.iter().find_map(|(field, value)| {
+            if !crate::hdf5::time_key(field) { return None; }
+            match value {
+                MatValue::Numeric { dims, real, imaginary } if imaginary.is_empty()
+                    && dims.iter().filter(|&&dimension| dimension > 1).count() == 1
+                    && crate::hdf5::increasing_time(real) => Some(Arc::new(real.clone())),
+                _ => None,
+            }
+        });
+        let time = local_time.as_ref().or(time);
+        for (field, value) in fields {
+            if field.starts_with('#') || crate::hdf5::time_key(field) { continue; }
+            let label = if name.is_empty() { field.clone() }
+                else if field.eq_ignore_ascii_case("data") || field.eq_ignore_ascii_case("values") { name.to_owned() }
+                else { format!("{name}.{field}") };
+            self.collect(&label, value, time, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    fn collect(&mut self, name: &str, value: &MatValue, time: Option<&Arc<Vec<f64>>>, depth: usize) -> Result<()> {
+        if self.cancel.load(Ordering::Relaxed) { return Err(super::format_error("已取消读取 Simulink MAT")); }
+        if depth > 32 { return Err(super::format_error("Simulink MAT 结构嵌套过深")); }
+        match value {
+            MatValue::Struct { values, .. } => {
+                for (index, fields) in values.iter().enumerate() {
+                    let candidate = if values.len() == 1 { name.to_owned() } else { format!("{name}_{}", index + 1) };
+                    let label = fields.iter().find_map(|(field, value)| {
+                        matches!(field.to_ascii_lowercase().as_str(), "name" | "label" | "blockname" | "blockpath")
+                            .then(|| value.text().trim()).filter(|text| !text.is_empty())
+                    }).unwrap_or(&candidate);
+                    self.fields(label, fields, time, depth)?;
+                }
+            }
+            MatValue::Cell { values, .. } => {
+                for (index, value) in values.iter().enumerate() {
+                    let label = if values.len() == 1 { name.to_owned() } else { format!("{name}_{}", index + 1) };
+                    self.collect(&label, value, time, depth + 1)?;
+                }
+            }
+            MatValue::Numeric { dims, real, imaginary } if dims.len() == 2 && real.len() >= 2 => {
+                let (rows, columns) = (dims[0], dims[1]);
+                let matrix = |data: &[f64]| crate::hdf5::Matrix {
+                    rows, columns,
+                    values: (0..rows).flat_map(|row| (0..columns).map(move |column| data[column * rows + row])).collect(),
+                };
+                if imaginary.iter().any(|value| value.abs() > 1e-12 || !value.is_finite()) {
+                    self.signals.append(&format!("{name}.real"), matrix(real), time)?;
+                    self.signals.append(&format!("{name}.imag"), matrix(imaginary), time)?;
+                } else {
+                    self.signals.append(name, matrix(real), time)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+pub fn write_dataset(path: &Path, dataset: &Dataset) -> Result<()> {
+    let samples = dataset.values.first().map_or(0,Vec::len);
+    dataset.frame(0,0,samples)?;
+    let metadata = NativeMetadata {
+        version: 1, title: dataset.title.clone(), sample_rate: dataset.sample_rate,
+        channel_names: dataset.channel_names.clone(), units: dataset.units.clone(),
+        metadata: dataset.metadata.clone(),
+    };
+    let mut text: Vec<u16> = serde_json::to_string(&metadata)?.encode_utf16().collect();
+    let mut time: Vec<_> = (0..samples).map(|i|i as f64 / dataset.sample_rate).collect();
+    let mut data: Vec<_> = dataset.values.iter().flatten().copied().collect();
+    let _guard = FORMAT_ACCESS.lock().unwrap_or_else(|e|e.into_inner());
+    let library = library()?;
+    type NewNumbers = unsafe extern "C" fn(*const c_char,i32,*mut usize,*mut f64,*mut f64)->Handle;
+    type Write = unsafe extern "C" fn(Handle,Handle)->i32;
+    unsafe {
+        let create: Open = library.symbol(b"vna_mat_create\0")?;
+        let close: Close = library.symbol(b"vna_mat_close\0")?;
+        let free: Free = library.symbol(b"vna_var_free\0")?;
+        let write: Write = library.symbol(b"vna_mat_write\0")?;
+        let new_numbers: NewNumbers = library.symbol(b"vna_new_numbers\0")?;
+        let new_text: NewText = library.symbol(b"vna_new_text\0")?;
+        super::session::atomic_path_write(path,|temporary| {
+            let path = CString::new(temporary.to_string_lossy().as_bytes()).map_err(super::format_error)?;
+            let handle = create(path.as_ptr());
+            if handle.is_null() { return Err(super::format_error("Cannot create MAT staging file")); }
+            let result = (|| {
+                let mut dimensions = [samples,dataset.channel_names.len()];
+                let matrix = new_numbers(b"raw_volts\0".as_ptr() as _,2,dimensions.as_mut_ptr(),
+                    data.as_mut_ptr(),std::ptr::null_mut());
+                let mut dimensions = [samples,1];
+                let axis = new_numbers(b"time\0".as_ptr() as _,2,dimensions.as_mut_ptr(),
+                    time.as_mut_ptr(),std::ptr::null_mut());
+                let header = new_text(b"PythonVNANative_json\0".as_ptr() as _,text.as_mut_ptr(),1,text.len());
+                let mut failed = false;
+                for variable in [matrix,axis,header] {
+                    if variable.is_null() { failed = true; }
+                    else {
+                        if !failed && write(handle,variable) != 0 { failed = true; }
+                        free(variable);
+                    }
+                }
+                if failed { return Err(super::format_error("MAT variable write failed")); }
+                Ok(())
+            })();
+            let closed = close(handle);
+            result?;
+            if closed != 0 { return Err(super::format_error("MAT close failed")); }
+            Ok(())
+        })
+    }
+}
+
+struct OwnedVariable(Handle, Free);
+impl Drop for OwnedVariable {
+    fn drop(&mut self) {
+        if !self.0.is_null() { unsafe { (self.1)(self.0) }; }
+    }
+}
+
+pub(crate) fn write_variables(path: &Path, variables: BTreeMap<String, MatValue>) -> Result<()> {
+    struct Writer {
+        free: Free,
+        numbers: unsafe extern "C" fn(*const c_char, i32, *mut usize, *mut f64, *mut f64) -> Handle,
+        text: NewText,
+        structure: unsafe extern "C" fn(*const c_char, i32, *mut usize, *const *const c_char, u32) -> Handle,
+        set: unsafe extern "C" fn(Handle, *const c_char, usize, Handle),
+    }
+    impl Writer {
+        unsafe fn new_variable(&self, name: &str, value: MatValue) -> Result<OwnedVariable> {
+            let name = CString::new(name).map_err(super::format_error)?;
+            let handle = match value {
+                MatValue::Numeric { mut dims, mut real, mut imaginary } => {
+                    let imaginary = if imaginary.is_empty() { std::ptr::null_mut() } else { imaginary.as_mut_ptr() };
+                    (self.numbers)(name.as_ptr(), dims.len() as i32, dims.as_mut_ptr(), real.as_mut_ptr(), imaginary)
+                }
+                MatValue::Empty => (self.numbers)(name.as_ptr(), 2, [0, 0].as_mut_ptr(),
+                    std::ptr::null_mut(), std::ptr::null_mut()),
+                MatValue::Text(text) => {
+                    let mut text: Vec<_> = text.encode_utf16().collect();
+                    (self.text)(name.as_ptr(), text.as_mut_ptr(), 1, text.len())
+                }
+                MatValue::TextRows(rows) => {
+                    let columns = rows.iter().map(|row| row.encode_utf16().count()).max().unwrap_or(0);
+                    let mut text = vec![u16::from(b' '); rows.len() * columns];
+                    for (row, value) in rows.iter().enumerate() {
+                        for (column, unit) in value.encode_utf16().enumerate() {
+                            text[row + column * rows.len()] = unit;
+                        }
+                    }
+                    (self.text)(name.as_ptr(), text.as_mut_ptr(), rows.len(), columns)
+                }
+                MatValue::Struct { mut dims, values } => {
+                    let fields: std::collections::BTreeSet<_> = values.iter().flat_map(|row| row.keys().cloned()).collect();
+                    let names = fields.into_iter().map(|field| CString::new(field).map_err(super::format_error))
+                        .collect::<Result<Vec<_>>>()?;
+                    let pointers: Vec<_> = names.iter().map(|field| field.as_ptr()).collect();
+                    let root = (self.structure)(name.as_ptr(), dims.len() as i32, dims.as_mut_ptr(),
+                        pointers.as_ptr(), pointers.len() as u32);
+                    if root.is_null() { return Err(super::format_error("Cannot allocate MAT struct")); }
+                    let root = OwnedVariable(root, self.free);
+                    for (index, mut row) in values.into_iter().enumerate() {
+                        for field in &names {
+                            let key = field.to_str().map_err(super::format_error)?;
+                            let mut child = self.new_variable(key, row.remove(key).unwrap_or(MatValue::Empty))?;
+                            (self.set)(root.0, field.as_ptr(), index, child.0);
+                            child.0 = std::ptr::null_mut();
+                        }
+                    }
+                    return Ok(root);
+                }
+                _ => return Err(super::format_error("This MAT output type is unsupported")),
+            };
+            if handle.is_null() { return Err(super::format_error("Cannot allocate MAT variable")); }
+            Ok(OwnedVariable(handle, self.free))
+        }
+    }
+
+    let _guard = FORMAT_ACCESS.lock().unwrap_or_else(|error| error.into_inner());
+    let library = library()?;
+    unsafe {
+        let create: Open = library.symbol(b"vna_mat_create\0")?;
+        let close: Close = library.symbol(b"vna_mat_close\0")?;
+        let write: unsafe extern "C" fn(Handle, Handle) -> i32 = library.symbol(b"vna_mat_write\0")?;
+        let writer = Writer { free: library.symbol(b"vna_var_free\0")?,
+            numbers: library.symbol(b"vna_new_numbers\0")?, text: library.symbol(b"vna_new_text\0")?,
+            structure: library.symbol(b"vna_new_struct_count\0")?, set: library.symbol(b"vna_set_field\0")? };
+        super::session::atomic_path_write(path, |temporary| {
+            let name = CString::new(temporary.to_string_lossy().as_bytes()).map_err(super::format_error)?;
+            let file = create(name.as_ptr());
+            if file.is_null() { return Err(super::format_error("Cannot create VNA staging file")); }
+            let result = (|| {
+                for (name, value) in variables {
+                    let variable = writer.new_variable(&name, value)?;
+                    if write(file, variable.0) != 0 { return Err(super::format_error(format!("Cannot write MAT variable {name}"))); }
+                }
+                Ok(())
+            })();
+            let closed = close(file);
+            result?;
+            if closed != 0 { return Err(super::format_error("MAT close failed")); }
+            Ok(())
+        })
+    }
+}

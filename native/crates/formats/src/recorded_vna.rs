@@ -1,0 +1,343 @@
+//! Original VNA spectra and settings, separate from the editable workspace.
+use super::{legacy_vna::{numeric, object_rows, scalar, structure}, mat::MatValue};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use vna_core::{Dataset, Error, Frame, Result, SessionConfig};
+
+const MAX_CHANNELS: usize = 256;
+const MAX_VALUES: usize = 16_000_000;
+
+// JSON cannot represent nonfinite bins. IEEE bits retain gaps, signed zero,
+// and complex phase without round-trip error or a change of engineering units.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Bins {
+    real: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    imaginary: Vec<u64>,
+}
+
+impl Bins {
+    fn read(value: Option<&MatValue>) -> Self {
+        match value {
+            Some(MatValue::Numeric { real, imaginary, .. }) => Self {
+                real: real.iter().map(|v| v.to_bits()).collect(),
+                imaginary: imaginary.iter().map(|v| v.to_bits()).collect(),
+            },
+            _ => Self::default(),
+        }
+    }
+
+    fn mat(&self) -> MatValue {
+        if self.real.is_empty() { return MatValue::Empty; }
+        MatValue::Numeric {
+            dims: vec![self.real.len(), 1],
+            real: self.real.iter().copied().map(f64::from_bits).collect(),
+            imaginary: self.imaginary.iter().copied().map(f64::from_bits).collect(),
+        }
+    }
+
+    fn validate(&self, total: &mut usize) -> bool {
+        *total = total.saturating_add(self.real.len()).saturating_add(self.imaginary.len());
+        *total <= MAX_VALUES && (self.imaginary.is_empty() || self.real.len() == self.imaginary.len())
+    }
+}
+
+const SINGLE_FIELDS: [&str; 3] = ["fft", "aspec", "acor"];
+const PAIR_FIELDS: [&str; 5] = ["xfer", "coh", "cspec", "ccor", "imp"];
+const DIALOG_FIELDS: &[&str] = &[
+    "num_io", "SampleRate", "CenterFreq", "vdlg1_s1", "vdlg1_s2", "ChanStat", "ChanLabel", "EULabel",
+    "hdlg1_s1", "hdlg2_s1", "vdlg2_s1", "exdlg2_s1",
+    "PythonVNAAcquisition_json", "PythonVNADcRemoval_json",
+];
+const CHANNEL_FIELDS: &[&str] = &[
+    "label", "eu_string", "fs_val", "db_ref", "euscale_fac", "eu_on_off", "eu_val", "a_r_flag",
+];
+const DISPLAY_UNIT_FIELDS: &[&str] = &["val", "str"];
+const MAX_SETTINGS_SIZE: usize = 1024 * 1024;
+type Single = [Bins; SINGLE_FIELDS.len()];
+type Cross = [Bins; PAIR_FIELDS.len()];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+enum Setting {
+    Numbers { dims: [usize; 2], bits: Vec<u64> },
+    Text(String),
+    TextRows(Vec<String>),
+    Empty,
+}
+
+impl Setting {
+    fn read(value: &MatValue) -> Option<Self> {
+        let setting = match value {
+            MatValue::Numeric { dims, real, imaginary } if imaginary.is_empty()
+                && real.len() <= MAX_SETTINGS_SIZE / 8 =>
+                Self::Numbers { dims: dims.as_slice().try_into().ok()?, bits: real.iter().map(|v| v.to_bits()).collect() },
+            MatValue::Text(value) if value.len() <= MAX_SETTINGS_SIZE => Self::Text(value.clone()),
+            MatValue::TextRows(rows) if rows.iter().map(String::len).sum::<usize>() <= MAX_SETTINGS_SIZE =>
+                Self::TextRows(rows.clone()),
+            MatValue::Empty => Self::Empty,
+            _ => return None,
+        };
+        setting.size().filter(|size| *size <= MAX_SETTINGS_SIZE).map(|_| setting)
+    }
+
+    fn size(&self) -> Option<usize> {
+        match self {
+            Self::Numbers { dims: [rows, columns], bits } =>
+                (rows.checked_mul(*columns)? == bits.len() && *rows <= MAX_SETTINGS_SIZE
+                    && *columns <= MAX_SETTINGS_SIZE).then(|| bits.len().saturating_mul(8)),
+            Self::Text(value) => Some(value.len()),
+            Self::TextRows(rows) => {
+                let width = rows.iter().map(String::len).max().unwrap_or(0);
+                rows.len().checked_mul(width.max(1))
+            }
+            Self::Empty => Some(0),
+        }
+    }
+
+    fn mat(&self) -> MatValue {
+        match self {
+            Self::Numbers { dims, bits } => MatValue::Numeric {
+                dims: dims.to_vec(), real: bits.iter().copied().map(f64::from_bits).collect(), imaginary: vec![],
+            },
+            Self::Text(value) => MatValue::Text(value.clone()),
+            Self::TextRows(rows) => MatValue::TextRows(rows.clone()),
+            Self::Empty => MatValue::Empty,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct RecordedSettings {
+    dialogs: BTreeMap<String, Setting>,
+    channels: Vec<BTreeMap<String, Setting>>,
+}
+
+fn collect_settings(fields: &BTreeMap<String, MatValue>, names: &[&str]) -> BTreeMap<String, Setting> {
+    names.iter().filter_map(|&name| Some((name.into(), Setting::read(fields.get(name)?)?))).collect()
+}
+
+impl RecordedSettings {
+    fn size(&self, count: usize) -> Option<usize> {
+        if self.channels.len() > count { return None; }
+        self.dialogs.iter().map(|(key, value)| (DIALOG_FIELDS, key, value)).chain(
+            self.channels.iter().flat_map(|row| row.iter().map(|(key, value)| (CHANNEL_FIELDS, key, value)))
+        ).try_fold(0usize, |size, (keys, key, value)| {
+            if !keys.contains(&key.as_str()) { return None; }
+            size.checked_add(value.size()?).filter(|size| *size <= MAX_SETTINGS_SIZE)
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Reference {
+    slot: usize,
+    responses: Vec<(usize, Cross)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecordedSpectra {
+    rate: f64,
+    channels: Vec<String>,
+    slots: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    time_axis: Option<Bins>,
+    frequencies: Bins,
+    rbw: Option<f64>,
+    window: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_correction: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    display_units: BTreeMap<String, Setting>,
+    averages: Option<f64>,
+    processing_options: Bins,
+    singles: Vec<Single>,
+    references: Vec<Reference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<RecordedSettings>,
+}
+
+impl RecordedSpectra {
+    pub(crate) fn read(variables: &BTreeMap<String, MatValue>, slm: &MatValue, dataset: &Dataset) -> Result<Self> {
+        let rows = object_rows(slm.field("scmeas"));
+        let mut singles: Vec<_> = rows.iter().take(MAX_CHANNELS)
+            .map(|row| SINGLE_FIELDS.map(|field| Bins::read(row.and_then(|row| row.get(field))))).collect();
+        let slots: Vec<usize> = serde_json::from_value(dataset.metadata["legacy_channel_indices"].clone())?;
+        let count = scalar(variables.get("num_io")).map_or(singles.len(), |v| v as usize)
+            .max(slots.last().copied().unwrap_or(0) + 1).min(MAX_CHANNELS);
+        singles.resize_with(count, Default::default);
+        let mut references = Vec::new();
+        let slot = |value: f64| (value.is_finite() && value.fract() == 0. && value >= 1. && value <= count as f64)
+            .then(|| value as usize - 1);
+        if let (Some(state), Some(matrix)) = (slm.field("xcstate"), slm.field("xcmeas")) {
+            let dims = match matrix {
+                MatValue::Cell { dims, .. } | MatValue::Struct { dims, .. } => dims.as_slice(),
+                _ => &[],
+            };
+            if let [rows, columns] = dims {
+                let entries = object_rows(Some(matrix));
+                let lists = object_rows(state.field("resp"));
+                let refc = state.field("refc").map_or(&[][..], MatValue::numbers);
+                let mut seen = BTreeSet::new();
+                for (row, &source) in refc.iter().take(*rows).enumerate() {
+                    let Some(source) = slot(source).filter(|source| seen.insert(*source)) else { continue; };
+                    let numbers = lists.get(row).copied().flatten().and_then(|response| response.get("r"))
+                        .map_or(&[][..], MatValue::numbers);
+                    let mut responses = Vec::new();
+                    let mut targets = BTreeSet::new();
+                    for target in numbers.iter().copied().filter_map(slot).filter(|&index| index < *columns) {
+                        if !targets.insert(target) { continue; }
+                        let entry = entries.get(row + target * rows).copied().flatten();
+                        responses.push((target, PAIR_FIELDS.map(|field|
+                            Bins::read(entry.and_then(|entry| entry.get(field))))));
+                    }
+                    references.push(Reference { slot: source, responses });
+                }
+            }
+        }
+        let time_axis = Bins::read(slm.field("tdxvec"));
+        let spectra = Self {
+            rate: dataset.sample_rate, channels: dataset.channel_names.clone(), slots,
+            time_axis: (!time_axis.real.is_empty()).then_some(time_axis),
+            frequencies: Bins::read(slm.field("fdxvec")), rbw: scalar(slm.field("rbw")),
+            window: scalar(slm.field("winsel")), averages: scalar(slm.field("navg")),
+            window_correction: scalar(slm.field("wincor")),
+            display_units: object_rows(slm.field("units")).into_iter().next().flatten()
+                .map_or_else(BTreeMap::new, |row| collect_settings(row, DISPLAY_UNIT_FIELDS)),
+            processing_options: Bins::read(variables.get("vdlg2_s1")),
+            singles, references,
+            settings: Some(RecordedSettings {
+                dialogs: collect_settings(variables, DIALOG_FIELDS),
+                channels: rows.into_iter().take(count).map(|row| row
+                    .map_or_else(BTreeMap::new, |row| collect_settings(row, CHANNEL_FIELDS))).collect(),
+            }),
+        };
+        spectra.validate(&dataset.channel_names, dataset.sample_rate)?;
+        Ok(spectra)
+    }
+
+    pub(crate) fn validate(&self, channels: &[String], sample_rate: f64) -> Result<()> {
+        let mut total = 0;
+        let mut seen = BTreeSet::new();
+        let count = self.singles.len();
+        if self.rate != sample_rate || self.channels != channels || self.slots.len() != channels.len()
+            || count == 0 || count > MAX_CHANNELS || self.slots.iter().any(|&slot| slot >= count)
+            || self.slots.windows(2).any(|pair| pair[0] >= pair[1])
+            || self.references.len() > count || self.references.iter().any(|entry| {
+                let mut targets = BTreeSet::new();
+                entry.slot >= count || !seen.insert(entry.slot) || entry.responses.len() > count
+                    || entry.responses.iter().any(|(slot, _)| *slot >= count || !targets.insert(*slot))
+            }) || [self.rbw, self.window, self.averages, self.window_correction]
+                .into_iter().flatten().any(|value| !value.is_finite())
+            || self.display_units.iter().any(|(name, value)| {
+                !DISPLAY_UNIT_FIELDS.contains(&name.as_str()) || value.size().map_or(true, |size| size > MAX_SETTINGS_SIZE)
+            })
+            || self.settings.as_ref().is_some_and(|settings| settings.size(count).is_none())
+            || self.time_axis.as_ref().is_some_and(|axis| !axis.validate(&mut total))
+            || !self.frequencies.validate(&mut total) || !self.processing_options.validate(&mut total)
+            || self.singles.iter().flatten().chain(self.references.iter()
+                .flat_map(|entry| entry.responses.iter().flat_map(|(_, bins)| bins))).any(|bins| !bins.validate(&mut total)) {
+            return Err(Error::Invalid("原始 VNA 频谱与时程通道不一致或超出大小限制".into()));
+        }
+        Ok(())
+    }
+
+    pub fn bin_values(&self) -> usize {
+        self.time_axis.iter().chain([&self.frequencies, &self.processing_options])
+            .chain(self.singles.iter().flatten())
+            .chain(self.references.iter().flat_map(|entry| entry.responses.iter().flat_map(|(_, bins)| bins)))
+            .map(|bins| bins.real.len().saturating_add(bins.imaginary.len()))
+            .fold(0, usize::saturating_add).saturating_add(self.settings.as_ref()
+                .and_then(|settings| settings.size(self.singles.len())).unwrap_or(0).div_ceil(8))
+    }
+
+    pub(super) fn export_session(&self, session: &SessionConfig, frame: &Frame) -> Result<SessionConfig> {
+        self.validate(&frame.channel_names, frame.sample_rate)?;
+        let mut expanded = session.clone();
+        expanded.ai_channels.clear();
+        let mut slots = self.slots.iter().copied().zip(&self.channels).peekable();
+        for index in 0..self.singles.len() {
+            if slots.peek().is_some_and(|(slot, _)| *slot == index) {
+                let (_, name) = slots.next().unwrap();
+                expanded.ai_channels.push(session.ai_channels.iter().find(|channel| channel.enabled && channel.name == *name)
+                    .ok_or_else(|| Error::Invalid("原始 VNA 通道已不在导出配置中".into()))?.clone());
+            } else {
+                let mut name = format!("__vna_empty_{index}");
+                while self.channels.contains(&name) { name.push('_'); }
+                expanded.ai_channels.push(vna_core::ChannelConfig { name, enabled: false, ..Default::default() });
+            }
+        }
+        if let Some(reference) = self.references.first().filter(|entry| expanded.ai_channels[entry.slot].enabled) {
+            expanded.acquisition.reference_channel.clone_from(&expanded.ai_channels[reference.slot].name);
+        }
+        Ok(expanded)
+    }
+
+    pub(super) fn restore_fields(&self, row: &mut BTreeMap<String, MatValue>) -> Option<MatValue> {
+        let single = row.get_mut("scmeas").expect("VNA writer creates channel rows");
+        let MatValue::Struct { values, .. } = single else { unreachable!() };
+        for (fields, spectra) in values.iter_mut().zip(&self.singles) {
+            fields.extend(SINGLE_FIELDS.into_iter().zip(spectra).map(|(name, data)| (name.into(), data.mat())));
+        }
+        if let Some(settings) = &self.settings {
+            for (index, fields) in values.iter_mut().enumerate() {
+                for name in CHANNEL_FIELDS { fields.remove(*name); }
+                if let Some(channel) = settings.channels.get(index) {
+                    fields.extend(channel.iter().map(|(name, value)| (name.clone(), value.mat())));
+                }
+            }
+        }
+        if let Some(axis) = &self.time_axis { row.insert("tdxvec".into(), axis.mat()); }
+        row.insert("fdxvec".into(), self.frequencies.mat());
+        for (field, value) in [("rbw", self.rbw), ("winsel", self.window), ("navg", self.averages)] {
+            row.insert(field.into(), value.map_or(MatValue::Empty, |v| numeric(vec![v])));
+        }
+        if let Some(value) = self.window_correction {
+            row.insert("wincor".into(), numeric(vec![value]));
+        }
+        if !self.display_units.is_empty() {
+            let units = self.display_units.iter().map(|(name, value)| (name.clone(), value.mat())).collect();
+            row.insert("units".into(), structure(1, 1, vec![units]));
+        }
+        let count = self.singles.len();
+        let rows = self.references.len();
+        let references: Vec<_> = self.references.iter().map(|entry| (entry.slot + 1) as f64).collect();
+        let responses = self.references.iter().map(|entry| [("r".into(),
+            numeric(entry.responses.iter().map(|(index, _)| (index + 1) as f64).collect()))].into()).collect();
+        let clist = numeric((1..=count).map(|index| index as f64).collect());
+        row.insert("xcstate".into(), structure(1, 1, vec![[
+            ("refc".into(), numeric(references)), ("clist".into(), clist),
+            ("resp".into(), if rows == 0 { MatValue::Empty } else { structure(1, rows, responses) }),
+        ].into()]));
+        let mut pairs = Vec::with_capacity(rows * count);
+        let mut lookup = vec![None; rows * count];
+        for (row, entry) in self.references.iter().enumerate() {
+            for (column, bins) in &entry.responses { lookup[row + column * rows] = Some(bins); }
+        }
+        for bins in lookup {
+            pairs.push(PAIR_FIELDS.into_iter().enumerate().map(|(index, field)| {
+                (field.into(), bins.map_or(MatValue::Empty, |bins| bins[index].mat()))
+            }).collect());
+        }
+        row.insert("xcmeas".into(), if rows == 0 { MatValue::Empty } else { structure(rows, count, pairs) });
+        (!self.processing_options.real.is_empty()).then(|| {
+            // Historical files and the Python reader expect this parameter vector as a row.
+            let mut value = self.processing_options.mat();
+            if let MatValue::Numeric { dims, .. } = &mut value { dims.swap(0, 1); }
+            value
+        })
+    }
+
+    pub(super) fn restore_dialogs(&self, variables: &mut BTreeMap<String, MatValue>) {
+        let Some(settings) = &self.settings else { return };
+        // A historical export retains its original calibration fallbacks.
+        for name in ["SampleRate", "vdlg1_s1", "PythonVNAAcquisition_json", "PythonVNADcRemoval_json"] {
+            variables.remove(name);
+        }
+        for (name, value) in &settings.dialogs {
+            let value = value.mat();
+            if name != "num_io" || scalar(Some(&value)) == Some(self.singles.len() as f64) {
+                variables.insert(name.clone(), value);
+            }
+        }
+    }
+}

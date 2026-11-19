@@ -1,0 +1,615 @@
+use crate::{format_error,tables::{self,Cell,Table}};
+use num_complex::Complex64;
+use serde::{Deserialize,Serialize};
+use serde_json::json;
+use std::{collections::BTreeMap,path::Path,sync::{Arc,atomic::{AtomicBool,Ordering}}};
+use vna_core::{analysis::Calibration,traces::TraceKind,workspace::{CurveData,Provenance,WorkspaceCurve},Dataset,Error,Result};
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum Kind{Auto,Time,Psd,Frf,Xy,Log}
+impl Default for Kind{fn default()->Self{Self::Auto}}
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum FrfEncoding{RealImag,MagnitudePhase,DecibelsPhase,MagnitudeOnlyDb}
+impl Default for FrfEncoding{fn default()->Self{Self::RealImag}}
+const MAGNITUDE_ONLY_WARNING: &str = "仅含幅值的传递曲线可用于 PSD 派生，时域传递、模态识别和耦合矩阵需要相位";
+#[derive(Debug,Clone,Serialize,Deserialize)]
+#[serde(default)]
+pub struct Options{
+    pub kind:Kind,pub sample_rate:f64,pub sheet:Option<String>,pub axis_column:Option<usize>,pub infer_axis:bool,
+    pub value_columns:Vec<usize>,pub unit:String,pub frf_encoding:FrfEncoding,pub phase_degrees:bool,
+    pub sdm_sampling:Option<crate::sdm::Sampling>,
+}
+impl Default for Options{
+    fn default()->Self{Self{kind:Kind::Auto,sample_rate:1000.,sheet:None,axis_column:None,infer_axis:true,value_columns:vec![],
+        unit:String::new(),frf_encoding:Default::default(),phase_degrees:true,sdm_sampling:None}}
+}
+#[derive(Debug,Clone,Serialize,Deserialize)]
+pub struct Imported{
+    pub kind:Kind,pub source:String,pub table:Table,pub dataset:Option<Arc<Dataset>>,pub curves:Vec<WorkspaceCurve>,pub warnings:Vec<String>,
+}
+pub fn curve_table(curve:&WorkspaceCurve,name:&str)->Result<Table>{
+    curve.data.validate()?;
+    let complex=matches!(&curve.data,CurveData::Complex{..});
+    let axis=match curve.trace{TraceKind::Time|TraceKind::ImpulseResponse=>"time_s",TraceKind::Xy=>"x",_=>"frequency_hz"};
+    let mut headers=vec![axis.into(),format!("{} [{}]",curve.name,curve.unit)];
+    if complex{headers.push("imag".into());}
+    let rows=match &curve.data{
+        CurveData::Real{x,y}=>x.iter().zip(y).map(|(x,y)|vec![Cell::Number(*x),y.map_or(Cell::Empty,Cell::Number)]).collect(),
+        CurveData::Complex{x,y}=>x.iter().zip(y).map(|(x,y)|vec![Cell::Number(*x),
+            y.map_or(Cell::Empty,|v|Cell::Number(v.re)),y.map_or(Cell::Empty,|v|Cell::Number(v.im))]).collect(),
+    };
+    let metadata=BTreeMap::from([("native_curve".into(),serde_json::to_string(&crate::workspace::Header::from_curve(curve))?)]);
+    Ok(Table{name:name.into(),headers,rows,metadata})
+}
+fn cancelled(cancel:&AtomicBool)->Result<()>{if cancel.load(Ordering::Relaxed){Err(Error::Invalid("已取消数据导入".into()))}else{Ok(())}}
+pub(crate) fn label_unit(header:&str)->(String,String){
+    if let Some(left)=header.rfind('[').filter(|_|header.ends_with(']')){
+        (header[..left].trim().into(),header[left+1..header.len()-1].trim().into())
+    }else if let Some(left)=header.rfind('(').filter(|_|header.ends_with(')')){
+        let unit=header[left+1..header.len()-1].trim();
+        if vna_core::units::physical(unit).kind!=vna_core::units::Kind::Other
+            ||["V","mV","C","°C","Hz","s","ms"].contains(&unit){
+            (header[..left].trim().into(),unit.into())
+        }else{(header.trim().into(),String::new())}
+    }else{(header.trim().into(),String::new())}
+}
+fn axis_kind(header:&str)->Option<Kind>{
+    let lower=header.trim().to_lowercase().replace(' ',"");
+    if ["f","freq","frequency","frequency_hz","频率"].contains(&lower.as_str())||lower.starts_with("freq(")||lower.starts_with("frequency["){Some(Kind::Psd)}
+    else if ["t","time","time_s","time_seconds","time(s)","elapsed","elapsedtime","timestamp","datetime","sample_index","时间"].contains(&lower.as_str())
+        ||lower.starts_with("time(")||lower.starts_with("time_"){Some(Kind::Time)}
+    else{None}
+}
+pub fn timestamp(cell:&Cell)->Option<f64>{
+    if let Some(value)=cell.number(){return Some(value);}
+    let Cell::Text(value)=cell else{return None};
+    if let Ok(date)=chrono::DateTime::parse_from_rfc3339(value.trim()){
+        return Some(date.timestamp()as f64+date.timestamp_subsec_nanos()as f64/1e9);
+    }
+    for format in ["%Y-%m-%d %H:%M:%S%.f","%Y/%m/%d %H:%M:%S%.f","%Y%m%d %H:%M:%S%.f"]{
+        if let Ok(date)=chrono::NaiveDateTime::parse_from_str(value.trim(),format){
+            let date=date.and_utc();return Some(date.timestamp()as f64+date.timestamp_subsec_nanos()as f64/1e9);
+        }
+    }None
+}
+fn values(table:&Table,column:usize)->Vec<Option<f64>>{table.rows.iter().map(|row|row.get(column).and_then(Cell::number)).collect()}
+fn axis_scale(header:&str,time:bool)->f64{
+    let text=header.to_lowercase().replace(' ',"");
+    if time{
+        if ["[ms]","(ms)","_ms"].iter().any(|s|text.contains(s)){0.001}
+        else if ["[us]","(us)","_us","[µs]","(µs)"].iter().any(|s|text.contains(s)){1e-6}
+        else{1.}
+    }else{
+        let (_,unit)=label_unit(header);
+        match unit.as_str(){"kHz"|"khz"|"KHz"=>1000.,"MHz"=>1e6,"mHz"=>0.001,_=>1.}
+    }
+}
+fn axis(table:&Table,column:usize,time:bool,scale:f64)->Result<(Vec<f64>,f64)>{
+    let mut result=vec![];
+    for (i,row) in table.rows.iter().enumerate(){
+        let cell=row.get(column);
+        let value=cell.and_then(|v|if time{timestamp(v)}else{v.number()})
+            .ok_or_else(||Error::Invalid(format!("第 {} 行横轴缺失或无效",i+2)))?;
+        let value=if time&&cell.map_or(false,|v|matches!(v,Cell::DateTime(_))||v.number().is_none()){value}else{value*scale};
+        result.push(value);
+    }
+    if result.is_empty()||result.windows(2).any(|p|p[1]<=p[0]){return Err(Error::Invalid("横轴需要有效且严格递增的点，未自动排序或去重".into()));}
+    let origin=if time&&result[0].abs()>86400.{result[0]}else{0.};
+    if origin!=0.{for value in &mut result{*value-=origin;}}
+    Ok((result,origin))
+}
+pub(crate) fn uniform_rate(axis:&[f64])->Result<f64>{
+    if axis.len()<2{return Err(Error::Invalid("等采样频谱至少需要两个时间点".into()));}
+    let mean=(axis[axis.len()-1]-axis[0])/(axis.len()-1)as f64;
+    if !mean.is_finite()||mean<=0.||axis.windows(2).any(|p|(p[1]-p[0]-mean).abs()>1e-7f64.max(mean*1e-4)){
+        return Err(Error::Invalid("时间列有间隔缺失或不等间距；可按日志/XY 导入，不能直接做等采样频谱".into()));
+    }Ok(1./mean)
+}
+
+fn import_legacy_plot(path: &Path, table: &Table, options: &Options, cancel: &AtomicBool)
+    -> Result<Option<(Kind, Vec<WorkspaceCurve>, Vec<String>)>>
+{
+    if table.metadata.get("python_vna_plot_export").map(String::as_str) != Some("1")
+        || options.kind != Kind::Auto || options.axis_column.is_some()
+        || !options.value_columns.is_empty() || !options.infer_axis {
+        return Ok(None);
+    }
+    let (kind, trace) = match table.metadata.get("plot_kind").map(String::as_str) {
+        Some("time") => (Kind::Time, TraceKind::Time),
+        Some("psd") => (Kind::Psd, TraceKind::Psd),
+        Some("transfer") => (Kind::Frf, TraceKind::Frf),
+        Some("cumulative") => (Kind::Xy, TraceKind::Cumulative),
+        Some("foundation") => (Kind::Xy, TraceKind::ThirdOctave),
+        Some("coherence") => (Kind::Xy, TraceKind::Coherence),
+        _ => (Kind::Xy, TraceKind::Xy),
+    };
+    let is_pair = |pair: &[String]| {
+        pair.len() == 2 && pair[0].strip_suffix("_x").is_some_and(|label| pair[1].strip_suffix("_y") == Some(label))
+    };
+    if !table.headers.chunks(2).all(is_pair) {
+        if table.headers.iter().any(|name| name.ends_with("_x") || name.ends_with("_y")) {
+            return Err(Error::Invalid("旧版绘图导出需要成对的 _x / _y 列".into()));
+        }
+        return Ok(None);
+    }
+    if table.headers.len() > 512 {
+        return Err(Error::Invalid("旧版绘图导出超过 256 条曲线".into()));
+    }
+    let source = path.to_string_lossy().into_owned();
+    let mut curves = Vec::new();
+    let mut warnings = Vec::new();
+    for (index, headers) in table.headers.chunks_exact(2).enumerate() {
+        cancelled(cancel)?;
+        let label = headers[0].strip_suffix("_x").unwrap();
+        let (name, mut unit) = label_unit(label);
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        for row in &table.rows {
+            let axis = row[index * 2].number();
+            let value = row[index * 2 + 1].number();
+            match (axis, value) {
+                (Some(axis), value) => {
+                    x.push(axis);
+                    y.push(value);
+                }
+                (None, None) => {}
+                (None, Some(_)) => return Err(Error::Invalid(format!("曲线 {name} 的数据行缺少横轴"))),
+            }
+        }
+        if x.is_empty() { continue; }
+        if matches!(kind, Kind::Frf | Kind::Psd) && x.iter().any(|value| *value < 0.) {
+            return Err(Error::Invalid(format!("曲线 {name} 的频率不能为负数")));
+        }
+        let mut provenance = Provenance {
+            description: "旧版绘图导出".into(), source_files: vec![source.clone()],
+            metadata: BTreeMap::from([("source_metadata".into(), json!(table.metadata))]),
+            ..Default::default()
+        };
+        let data = if trace == TraceKind::Frf {
+            provenance.metadata.insert("frf_encoding".into(), json!(FrfEncoding::MagnitudeOnlyDb));
+            if unit.eq_ignore_ascii_case("dB") { unit.clear(); }
+            let y = y.into_iter().map(|value| value.map(|db| Complex64::from(10f64.powf(db / 20.)))).collect();
+            CurveData::Complex { x, y }
+        } else {
+            if trace == TraceKind::Psd && y.iter().flatten().any(|value| *value < 0.) {
+                return Err(Error::Invalid(format!("曲线 {name} 的 PSD 需要非负密度值")));
+            }
+            if trace == TraceKind::ThirdOctave && unit.is_empty() { unit = "um/s".into(); }
+            CurveData::Real { x, y }
+        };
+        data.validate()?;
+        curves.push(WorkspaceCurve { id: 0, name, trace,
+            unit: if options.unit.is_empty() { unit } else { options.unit.clone() }, data, provenance,
+            nonpositive_clipped: false });
+    }
+    if curves.is_empty() {
+        return Err(Error::Invalid("旧版绘图导出中没有有效曲线".into()));
+    }
+    if trace == TraceKind::Frf {
+        warnings.push(MAGNITUDE_ONLY_WARNING.into());
+    }
+    Ok(Some((kind, curves, warnings)))
+}
+
+pub fn from_table(path:&Path,mut table:Table,options:&Options,cancel:&AtomicBool)->Result<Imported>{
+    cancelled(cancel)?;
+    if let Some(sampling) = options.sdm_sampling {
+        crate::sdm::apply_sampling(&mut table, sampling, cancel)?;
+    }
+    if table.metadata.get("import_kind").map(String::as_str)==Some("hac_transfer"){
+        return crate::legacy_text::import_hac_transfer(path,table,options,cancel);
+    }
+    if table.metadata.get("cangfu_source").map(String::as_str) == Some("mat_loop_tf") {
+        if !matches!(options.kind, Kind::Auto | Kind::Frf) {
+            return Err(Error::Invalid("苍孚环路文件需按传递函数导入".into()));
+        }
+        let curves = crate::cangfu_mat::transfer_curves(path, &table, cancel)?;
+        return Ok(Imported { kind: Kind::Frf, source: path.to_string_lossy().into_owned(),
+            table, dataset: None, curves, warnings: vec![] });
+    }
+    if table.headers.is_empty()||table.rows.is_empty()||table.rows.iter().any(|r|r.len()!=table.headers.len())
+        ||!options.sample_rate.is_finite()||options.sample_rate<=0.{return Err(Error::Invalid("导入表格、采样率或列形状无效".into()));}
+    if let Some((kind, curves, warnings)) = import_legacy_plot(path, &table, options, cancel)? {
+        return Ok(Imported { kind, source: path.to_string_lossy().into_owned(), table,
+            dataset: None, curves, warnings });
+    }
+    if options.kind==Kind::Auto{
+        if let Some(encoded)=table.metadata.get("native_curve"){
+            let header:crate::workspace::Header=serde_json::from_str(encoded)?;
+            if header.version!=1||table.headers.len()!=if header.complex{3}else{2}{return Err(Error::Invalid("原生曲线工作簿列数或版本无效".into()));}
+            let (x,_)=axis(&table,0,false,1.)?;
+            let data=if header.complex{
+                let a=values(&table,1);let b=values(&table,2);
+                let y=a.into_iter().zip(b).map(|(a,b)|match (a,b){
+                    (Some(re),Some(im))=>Ok(Some(Complex64::new(re,im))),(None,None)=>Ok(None),
+                    _=>Err(Error::Invalid("原生复数曲线工作簿某行缺少一个分量".into())),
+                }).collect::<Result<Vec<_>>>()?;
+                CurveData::Complex{x,y}
+            }else{CurveData::Real{x,y:values(&table,1)}};
+            data.validate()?;
+            let curve=WorkspaceCurve{id:0,name:header.name,trace:header.trace,unit:header.unit,data,
+                provenance:header.provenance,nonpositive_clipped:header.nonpositive_clipped};
+            return Ok(Imported{kind:match curve.trace{TraceKind::Psd=>Kind::Psd,TraceKind::Frf=>Kind::Frf,TraceKind::Time=>Kind::Time,_=>Kind::Xy},
+                source:path.to_string_lossy().into(),table,dataset:None,curves:vec![curve],warnings:vec![]});
+        }
+    }
+    let inferred=table.headers.iter().enumerate().find_map(|(i,h)|axis_kind(&label_unit(h).0).map(|kind|(i,kind)));
+    let kind=if options.kind!=Kind::Auto{options.kind}else if let Some(explicit)=table.metadata.get("plot_kind"){
+        match explicit.as_str(){"psd"=>Kind::Psd,"transfer"=>Kind::Frf,"time"=>Kind::Time,"log"=>Kind::Log,_=>Kind::Xy}
+    }else if inferred.map_or(false,|(_,kind)|kind==Kind::Psd){Kind::Xy}
+    else if inferred.map_or(false,|(_,kind)|kind==Kind::Time){
+        if inferred.and_then(|(column,_)|table.rows[0].get(column)).map_or(false,|v|matches!(v,Cell::Text(_)|Cell::DateTime(_))){Kind::Log}else{Kind::Time}
+    }else{Kind::Time};
+    let axis_column=if options.infer_axis{options.axis_column.or_else(||inferred.map(|v|v.0)).or_else(||if kind==Kind::Time{None}else{Some(0)})}
+        else{options.axis_column};
+    let columns=if options.value_columns.is_empty(){(0..table.headers.len()).filter(|i|Some(*i)!=axis_column).collect::<Vec<_>>()}else{options.value_columns.clone()};
+    if columns.is_empty()||columns.len()>256||columns.iter().collect::<std::collections::HashSet<_>>().len()!=columns.len()
+        ||columns.iter().any(|i|*i>=table.headers.len()||Some(*i)==axis_column)
+        ||axis_column.map_or(false,|i|i>=table.headers.len()){return Err(Error::Invalid("所选横轴或数据列无效".into()));}
+    let source=path.to_string_lossy().to_string();let mut warnings=table.metadata.get("warning").cloned().into_iter().collect::<Vec<_>>();
+    if kind==Kind::Time{
+        let declared_rate=table.metadata.get("sample_rate").map(|v|v.parse::<f64>().map_err(format_error)).transpose()?.unwrap_or(options.sample_rate);
+        if !declared_rate.is_finite()||declared_rate<=0.{return Err(Error::Invalid("表格声明的采样率无效".into()));}
+        let (time,origin)=if let Some(column)=axis_column{axis(&table,column,true,axis_scale(&table.headers[column],true))?}
+            else{((0..table.rows.len()).map(|i|i as f64/declared_rate).collect(),0.)};
+        let sample_rate=uniform_rate(&time)?;
+        let mut raw=vec![];let mut names=vec![];let mut units=vec![];let selected_columns=columns.clone();
+        for column in columns{
+            cancelled(cancel)?;
+            let values=values(&table,column).into_iter().map(|v|v.ok_or_else(||Error::Invalid(format!("{} 包含缺失值，未补零后做 FFT",table.headers[column])))).collect::<Result<Vec<_>>>()?;
+            let (name,unit)=label_unit(&table.headers[column]);names.push(name);
+            units.push(if options.unit.is_empty(){if unit.is_empty(){"V".into()}else{unit}}else{options.unit.clone()});raw.push(values);
+        }
+        let mut metadata=BTreeMap::new();metadata.insert("time_origin_seconds".into(),json!(origin+time[0]));
+        metadata.insert("source_metadata".into(),json!(table.metadata));
+        metadata.insert("source_table".into(),json!(table.name));metadata.insert("source_file".into(),json!(source));
+        if let Some(value)=table.metadata.get("channel_calibrations"){
+            let all:Vec<Calibration>=serde_json::from_str(value)?;
+            let mut calibrations=if all.len()==table.headers.len(){selected_columns.iter().map(|i|all[*i].clone()).collect::<Vec<_>>()}
+                else if all.len()==names.len(){all}else{return Err(Error::Invalid("表格校准参数与所选通道不一致".into()));};
+            if !options.unit.is_empty(){for calibration in &mut calibrations{calibration.unit=options.unit.clone();}}
+            metadata.insert("channel_calibrations".into(),json!(calibrations));
+        }
+        let dataset=Dataset{title:path.file_name().unwrap_or_default().to_string_lossy().into(),sample_rate,channel_names:names,
+            values:raw,units,metadata};
+        dataset.frame(0,0,dataset.values[0].len())?;
+        let curves:Vec<WorkspaceCurve>=table.metadata.get("native_attached_curves")
+            .map(|encoded|serde_json::from_str(encoded)).transpose()?.unwrap_or_default();
+        if curves.len()>256{return Err(Error::Invalid("历史文件附带曲线数量超过 256".into()));}
+        for curve in &curves{curve.data.validate()?;}
+        return Ok(Imported{kind,source,table,dataset:Some(Arc::new(dataset)),curves,warnings});
+    }
+    let axis_column=axis_column.ok_or_else(||Error::Invalid("频率或曲线导入需要横轴".into()))?;
+    let scale=if matches!(kind,Kind::Psd|Kind::Frf|Kind::Log){axis_scale(&table.headers[axis_column],kind==Kind::Log)}else{1.};
+    let (x,origin)=axis(&table,axis_column,kind==Kind::Log,scale)?;
+    if matches!(kind,Kind::Psd|Kind::Frf)&&x.iter().any(|v|*v<0.){return Err(Error::Invalid("频率不能为负数".into()));}
+    let mut metadata=BTreeMap::new();metadata.insert("axis_label".into(),json!(table.headers[axis_column]));
+    metadata.insert("table".into(),json!(table.name));metadata.insert("time_origin_seconds".into(),json!(origin));
+    if kind!=Kind::Log{metadata.insert("source_metadata".into(),json!(table.metadata));}
+    let provenance=Provenance{description:format!("外部 {kind:?} 表格导入"),source_files:vec![source.clone()],metadata,..Default::default()};
+    let mut curves=vec![];
+    if kind==Kind::Frf{
+        let encoding=if table.metadata.get("frf_kind").map(String::as_str)==Some("magnitude_db")
+            ||(table.metadata.get("python_vna_plot_export").map(String::as_str)==Some("1")
+                &&table.metadata.get("plot_kind").map(String::as_str)==Some("transfer")){FrfEncoding::MagnitudeOnlyDb}else{options.frf_encoding};
+        let stride=if encoding==FrfEncoding::MagnitudeOnlyDb{1}else{2};
+        if columns.len()%stride!=0{return Err(Error::Invalid("复数 FRF 需成对的实部/虚部或幅值/相位列".into()));}
+        for pair in columns.chunks(stride){
+            cancelled(cancel)?;
+            let a=values(&table,pair[0]);let b=if stride==2{values(&table,pair[1])}else{vec![Some(0.);x.len()]};
+            let y=a.into_iter().zip(b).map(|(a,b)|->Result<Option<Complex64>>{
+                match (a,b){
+                    (None,None)=>Ok(None),(None,Some(_))if stride==1=>Ok(None),
+                    (Some(a),Some(b))=>{
+                        let value=match encoding{
+                            FrfEncoding::RealImag=>Complex64::new(a,b),
+                            FrfEncoding::MagnitudePhase|FrfEncoding::DecibelsPhase|FrfEncoding::MagnitudeOnlyDb=>{
+                                let amplitude=if matches!(encoding,FrfEncoding::DecibelsPhase|FrfEncoding::MagnitudeOnlyDb){10f64.powf(a/20.)}else{a};
+                                if amplitude<0.{return Err(Error::Invalid("FRF 线性幅值不能为负数".into()));}
+                                Complex64::from_polar(amplitude,if options.phase_degrees{b.to_radians()}else{b})
+                            }
+                        };
+                        if !value.re.is_finite()||!value.im.is_finite(){return Err(Error::Invalid("FRF 幅值换算溢出".into()));}
+                        Ok(Some(value))
+                    }
+                    _=>Err(Error::Invalid("FRF 某行仅有一个复数分量，未用零补齐".into())),
+                }
+            }).collect::<Result<Vec<_>>>()?;
+            let (name,unit)=label_unit(&table.headers[pair[0]]);
+            let mut provenance=provenance.clone();provenance.metadata.insert("frf_encoding".into(),json!(encoding));
+            curves.push(WorkspaceCurve{id:0,name,trace:TraceKind::Frf,unit:if options.unit.is_empty(){unit}else{options.unit.clone()},
+                data:CurveData::Complex{x:x.clone(),y},provenance,nonpositive_clipped:false});
+        }
+        if encoding==FrfEncoding::MagnitudeOnlyDb{
+            warnings.push(MAGNITUDE_ONLY_WARNING.into());
+        }
+    }else{
+        for (channel,column) in columns.iter().copied().enumerate(){
+            cancelled(cancel)?;
+            let y=values(&table,column);
+            if kind==Kind::Psd&&y.iter().flatten().any(|v|*v<0.){return Err(Error::Invalid("PSD 密度必须为非负功率值，未将 dB 或幅值当作 PSD".into()));}
+            if kind!=Kind::Log&&y.iter().flatten().count()<1{continue;}
+            let (name,unit)=label_unit(&table.headers[column]);
+            let mut provenance=provenance.clone();
+            if kind==Kind::Log{provenance.metadata.insert("log_channel".into(),json!(channel));}
+            curves.push(WorkspaceCurve{id:0,name,trace:match kind{Kind::Psd=>TraceKind::Psd,Kind::Log=>TraceKind::Time,_=>TraceKind::Xy},
+                unit:if options.unit.is_empty(){unit}else{options.unit.clone()},data:CurveData::Real{x:x.clone(),y},
+                provenance,nonpositive_clipped:false});
+        }
+    }
+    if curves.is_empty(){return Err(Error::Invalid("未找到至少包含两个有效点的数据列".into()));}
+    if kind==Kind::Log{
+        use sha2::{Digest,Sha256};
+        let headers=columns.iter().map(|i|table.headers[*i].clone()).collect();
+        let info=crate::sensor_logs::source(path,headers,&table)?;
+        let mut identity=Sha256::new();identity.update(serde_json::to_vec(&info)?);
+        for curve in &curves{
+            identity.update(curve.unit.as_bytes());
+            if let CurveData::Real{x,y}=&curve.data{
+                identity.update((x.len()as u64).to_le_bytes());
+                for value in x{identity.update(value.to_bits().to_le_bytes());}
+                for value in y{
+                    identity.update([u8::from(value.is_some())]);
+                    if let Some(value)=value{identity.update(value.to_bits().to_le_bytes());}
+                }
+            }
+        }
+        let key=format!("{:x}",identity.finalize());
+        for curve in &mut curves{curve.provenance.metadata.insert("log_source".into(),json!(key));}
+        curves[0].provenance.metadata.insert("log_source_document".into(),serde_json::to_value(info)?);
+    }
+    for curve in &curves{curve.data.validate()?;}
+    if curves.iter().any(|c|match &c.data{CurveData::Real{y,..}=>y.iter().any(Option::is_none),CurveData::Complex{y,..}=>y.iter().any(Option::is_none)}){
+        warnings.push("缺失或非数值单元格保留为曲线缺口，未插值或补零".into());
+    }
+    Ok(Imported{kind,source,table,dataset:None,curves,warnings})
+}
+pub fn load(path:&Path,options:&Options,cancel:&AtomicBool)->Result<Imported>{
+    cancelled(cancel)?;
+    let extension=path.extension().and_then(|v|v.to_str()).unwrap_or("").to_lowercase();
+    if extension=="sdm"{return from_table(path,crate::sdm::table(path,cancel)?,options,cancel);}
+    if extension == "mat" {
+        let values = crate::mat::MatReader::open(path)?.read_all()?;
+        let table = crate::cangfu_mat::table(path, &values, cancel)?
+            .ok_or_else(|| Error::Invalid("常规 MAT 请使用打开数据".into()))?;
+        return from_table(path, table, options, cancel);
+    }
+    let table=if ["xlsx","xls","xlsb","ods"].contains(&extension.as_str()){tables::read_workbook(path,options.sheet.as_deref())?}
+        else{
+            let text=tables::read_text(path)?;
+            if let Some(table) = crate::cangfu_mat::sidecar(path, &text, cancel)? {
+                return from_table(path, table, options, cancel);
+            }
+            if text.starts_with("# pythonvna-native-curve "){
+                let curve=crate::workspace::import_curve(path)?;
+                let kind=match curve.trace{TraceKind::Time=>Kind::Time,TraceKind::Psd=>Kind::Psd,TraceKind::Frf=>Kind::Frf,_=>Kind::Xy};
+                let table=curve_table(&curve,path.file_name().unwrap_or_default().to_string_lossy().as_ref())?;
+                return Ok(Imported{kind,source:path.to_string_lossy().into(),
+                    table,
+                    dataset:None,curves:vec![curve],warnings:vec![]});
+            }
+            if let Some(table)=crate::sensor_logs::table(path,&text,cancel)?{
+                return from_table(path,table,options,cancel);
+            }
+            if let Some(table)=crate::legacy_text::table(path,&text,cancel)?{
+                return from_table(path,table,options,cancel);
+            }
+            if text.lines().next().map_or(false,|line|line.trim().to_lowercase().starts_with("sample frequency")){
+                if !matches!(options.kind,Kind::Auto|Kind::Time){return Err(Error::Invalid("IDE Trace 是时域记录，请按时域导入后计算频谱".into()));}
+                return ide_trace(path,&text,cancel);
+            }
+            tables::parse_text(path.file_name().unwrap_or_default().to_string_lossy().as_ref(),&text)?
+        };
+    from_table(path,table,options,cancel)
+}
+pub fn inspect(path:&Path,sheet:Option<&str>,cancel:&AtomicBool)->Result<(Table,Vec<String>)>{
+    cancelled(cancel)?;
+    let extension=path.extension().and_then(|v|v.to_str()).unwrap_or("").to_lowercase();
+    if extension=="sdm"{return Ok((crate::sdm::table(path,cancel)?,vec![]));}
+    if extension == "mat" {
+        let values = crate::mat::MatReader::open(path)?.read_all()?;
+        let table = crate::cangfu_mat::table(path, &values, cancel)?
+            .ok_or_else(|| Error::Invalid("常规 MAT 请使用打开数据".into()))?;
+        return Ok((table, vec![]));
+    }
+    if ["xlsx","xls","xlsb","ods"].contains(&extension.as_str()){
+        let sheets=tables::workbook_sheets(path)?;let table=tables::read_workbook(path,sheet)?;cancelled(cancel)?;Ok((table,sheets))
+    }else{
+        let text=tables::read_text(path)?;
+        let table=if let Some(table)=crate::cangfu_mat::sidecar(path,&text,cancel)?{table}
+        else if let Some(table)=crate::sensor_logs::table(path,&text,cancel)?{table}
+        else if let Some(table)=crate::legacy_text::table(path,&text,cancel)?{table}
+        else if text.lines().next().map_or(false,|line|line.trim().to_lowercase().starts_with("sample frequency")){
+            ide_trace(path,&text,cancel)?.table
+        }else{tables::parse_text(path.file_name().unwrap_or_default().to_string_lossy().as_ref(),&text)?};
+        cancelled(cancel)?;Ok((table,vec![]))
+    }
+}
+pub fn inferred_axis(table:&Table)->Option<usize>{table.headers.iter().position(|h|axis_kind(&label_unit(h).0).is_some())}
+
+pub const IDE_SUFFIXES: [&str; 4] = ["PROX", "FB", "ACC", "POS"];
+
+pub fn ide_suffix(name: &str) -> Option<usize> {
+    static ANNOTATIONS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let annotations = ANNOTATIONS.get_or_init(|| regex::Regex::new(r"\([^)]*\)|\[[^]]*\]|\s+").unwrap());
+    let normalized = annotations.replace_all(name, "").to_uppercase();
+    IDE_SUFFIXES.iter().position(|suffix| normalized.ends_with(suffix))
+}
+
+pub fn is_ide_trace(dataset: &Dataset) -> bool {
+    let kind = dataset.metadata.get("import_kind").or_else(|| {
+        dataset.metadata.get("source_metadata").and_then(|metadata| metadata.get("import_kind"))
+    });
+    kind.and_then(serde_json::Value::as_str) == Some("ide_trace")
+}
+
+pub fn apply_ide_factors(
+    dataset: &Dataset, options: &mut vna_core::analysis::AnalysisOptions, factors: [Option<f64>; 4],
+) -> Result<usize> {
+    if !is_ide_trace(dataset) || factors.iter().flatten().any(|factor| !factor.is_finite() || *factor == 0.) {
+        return Err(Error::Invalid("IDE Trace 类型或后缀工程系数无效".into()));
+    }
+    let mut calibrations = options.calibrations.clone();
+    if calibrations.is_empty() {
+        calibrations = vna_core::analysis::AnalysisOptions::for_dataset(dataset)?.calibrations;
+    }
+    if calibrations.is_empty() {
+        calibrations = dataset.channel_names.iter().enumerate().map(|(index, _)| Calibration {
+            factor: 1., unit: dataset.units.get(index).cloned().unwrap_or_else(|| "V".into()),
+        }).collect();
+    }
+    if calibrations.len() != dataset.channel_names.len() {
+        return Err(Error::Invalid("IDE 校准数量与数据通道不一致".into()));
+    }
+    let mut affected = 0;
+    for (calibration, name) in calibrations.iter_mut().zip(&dataset.channel_names) {
+        if let Some(factor) = ide_suffix(name).and_then(|index| factors[index]) {
+            calibration.factor = factor;
+            affected += 1;
+        }
+    }
+    if affected != 0 { options.calibrations = calibrations; }
+    Ok(affected)
+}
+
+fn ide_trace(path:&Path,text:&str,cancel:&AtomicBool)->Result<Imported>{
+    let lines=text.lines().collect::<Vec<_>>();if lines.len()<6{return Err(Error::Invalid("IDE Trace 文件过短".into()));}
+    let scalar=|line:&str,key:&str|->Result<f64>{
+        let expression=regex::Regex::new(&format!(r"(?i)^\s*{}\s*:?\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)",regex::escape(key))).map_err(format_error)?;
+        let value:f64=expression.captures(line).and_then(|m|m.get(1)).ok_or_else(||Error::Invalid(format!("IDE 头缺少 {key}")))?
+            .as_str().parse().map_err(format_error)?;
+        if !value.is_finite()||value<=0.{return Err(Error::Invalid(format!("IDE {key} 无效")));}Ok(value)
+    };
+    let rate=scalar(lines[0],"sample frequency")?/scalar(lines[1],"undersample")?;
+    let count=scalar(lines[2],"signal num")?;let samples=scalar(lines[3],"buffer length")?;
+    if count.fract()!=0.||samples.fract()!=0.||count>256.||samples*count>8_000_000.{return Err(Error::Invalid("IDE 通道数或记录长度无效".into()));}
+    let count=count as usize;let samples=samples as usize;
+    let mut headers=lines[4].split(';').take(count).map(|v|v.trim().to_string()).collect::<Vec<_>>();
+    while headers.len()<count{headers.push(format!("CH{}",headers.len()+1));}
+    let mut rows=vec![];
+    for line in lines.iter().skip(5).filter(|v|!v.trim().is_empty()){
+        cancelled(cancel)?;
+        let values=line.split_whitespace().map(|v|v.parse::<f64>().map_err(format_error)).collect::<Result<Vec<_>>>()?;
+        if values.len()!=count||values.iter().any(|v|!v.is_finite()){return Err(Error::Invalid("IDE 数值行与通道数不一致".into()));}
+        rows.push(values.into_iter().map(Cell::Number).collect::<Vec<_>>());
+    }
+    if rows.len()!=samples{return Err(Error::Invalid("IDE 数据行数与 Buffer length 不一致".into()));}
+    let mut metadata=BTreeMap::new();metadata.insert("sample_rate".into(),rate.to_string());
+    metadata.insert("import_kind".into(), "ide_trace".into());
+    let table=Table{name:path.file_name().unwrap_or_default().to_string_lossy().into(),headers,rows,metadata};
+    let mut imported=from_table(path,table,&Options{kind:Kind::Time,sample_rate:rate,..Default::default()},cancel)?;
+    if let Some(dataset)=&mut imported.dataset{
+        let dataset=Arc::make_mut(dataset);
+        let calibrations=dataset.channel_names.iter().zip(&dataset.units).map(|(name,unit)|Calibration{
+            factor:if ide_suffix(name) == Some(0){3.75}else{1.},unit:unit.clone(),
+        }).collect::<Vec<_>>();
+        dataset.metadata.insert("channel_calibrations".into(),json!(calibrations));
+        dataset.metadata.insert("import_kind".into(),json!("ide_trace"));
+        imported.table.metadata.insert("channel_calibrations".into(),serde_json::to_string(&calibrations)?);
+    }Ok(imported)
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn ide_trace_preserves_raw_channels_and_default_suffix_calibration() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("ide.txt");
+        let header = "Sample frequency: 2048\nUndersample: 2\nSignal num: 4\nBuffer length: 64\nRotor Prox[um];Stage FB[V];Case ACC[Gs];Axis POS[mm]\n";
+        let text = format!("{header}{}", "2 3 4 5\n".repeat(64));
+        std::fs::write(&path, text).unwrap();
+        let imported = load(&path, &Options::default(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(imported.table.metadata["import_kind"], "ide_trace");
+        let dataset = imported.dataset.unwrap();
+        assert_eq!(dataset.sample_rate, 1024.);
+        assert_eq!(dataset.values.iter().map(|values| values[0]).collect::<Vec<_>>(), [2., 3., 4., 5.]);
+        assert_eq!(dataset.channel_names.iter().map(|name| ide_suffix(name)).collect::<Vec<_>>(),
+            [Some(0), Some(1), Some(2), Some(3)]);
+        let defaults = vna_core::analysis::AnalysisOptions::for_dataset(&dataset).unwrap();
+        assert_eq!(defaults.calibrations.iter().map(|entry| entry.factor).collect::<Vec<_>>(), [3.75, 1., 1., 1.]);
+        assert_eq!(ide_suffix("X POS (mm)"), Some(3));
+        assert_eq!(ide_suffix("X ACC REF"), None);
+    }
+    #[test]
+    fn native_complex_curve_excel_roundtrip_keeps_units_missing_samples_and_provenance(){
+        let root=tempfile::tempdir().unwrap();let path=root.path().join("curve.xlsx");
+        let curve=WorkspaceCurve{id:1,name:"带相位".into(),trace:TraceKind::Frf,unit:"m/N".into(),
+            data:CurveData::Complex{x:vec![1.,2.,3.],y:vec![Some(Complex64::new(1.,2.)),None,Some(Complex64::new(-3.,4.))]},
+            provenance:Provenance{metadata:BTreeMap::from([("amplitude_warning".into(),json!("需校核"))]),..Default::default()},
+            nonpositive_clipped:false};
+        crate::workspace::export_curve(&path,&curve).unwrap();
+        let imported=load(&path,&Default::default(),&AtomicBool::new(false)).unwrap();
+        assert!(imported.dataset.is_none());assert_eq!(imported.curves[0].unit,"m/N");assert_eq!(imported.curves[0].trace,TraceKind::Frf);
+        assert_eq!(serde_json::to_value(&imported.curves[0].data).unwrap(),serde_json::to_value(&curve.data).unwrap());
+        assert_eq!(imported.curves[0].provenance.metadata,curve.provenance.metadata);
+    }
+    #[test]
+    fn frequency_data_keeps_density_phase_and_gaps_without_fabricated_time(){
+        let cancel=AtomicBool::new(false);let path=Path::new("频率.csv");
+        let table=tables::parse_text("PSD","frequency_hz,P[(m/s^2)^2/Hz]\n1,4\n2,\n3,9\n").unwrap();
+        let imported=from_table(path,table,&Options{kind:Kind::Psd,..Default::default()},&cancel).unwrap();
+        assert!(imported.dataset.is_none());assert!(matches!(&imported.curves[0].data,CurveData::Real{y,..}if y==&vec![Some(4.),None,Some(9.)]));
+        let table=tables::parse_text("FRF","frequency_hz,H_real[m/N],H_imag\n1,1,2\n2,,\n3,3,-4\n").unwrap();
+        let imported=from_table(path,table,&Options{kind:Kind::Frf,..Default::default()},&cancel).unwrap();
+        assert!(matches!(&imported.curves[0].data,CurveData::Complex{y,..}if y[0]==Some(Complex64::new(1.,2.))&&y[1].is_none()));
+        let table=tables::parse_text("bad","f,real,imag\n1,1,\n2,2,3\n").unwrap();
+        assert!(from_table(path,table,&Options{kind:Kind::Frf,..Default::default()},&cancel).is_err());
+        assert!(load(path,&Default::default(),&AtomicBool::new(true)).is_err());
+    }
+    #[test]
+    fn legacy_magnitude_plot_cannot_be_mistaken_for_measured_phase_after_roundtrip() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("transfer.csv");
+        let table = tables::parse_text("Transfer",
+            "# python_vna_plot_export=1\n# plot_kind=transfer\nfrequency_hz,H[dB]\n1,0\n2,20\n3,0\n").unwrap();
+        let imported = from_table(&path, table, &Default::default(), &AtomicBool::new(false)).unwrap();
+        let curve = &imported.curves[0];
+        assert!(!curve.has_transfer_phase());
+        assert!((curve.data.as_transfer().unwrap().y[1].norm() - 10.).abs() < 1e-12);
+        crate::workspace::export_curve(&path, curve).unwrap();
+        let restored = crate::workspace::import_curve(&path).unwrap();
+        assert!(!restored.has_transfer_phase());
+    }
+    #[test]
+    fn python_plot_exports_keep_each_axis_and_ignore_blank_padding() {
+        let path = Path::new("legacy.csv");
+        let cancel = AtomicBool::new(false);
+        let table = tables::parse_text("Curves", concat!(
+            "# python_vna_plot_export=1\n# plot_kind=psd\n",
+            "A[V^2/Hz]_x,A[V^2/Hz]_y,B[V^2/Hz]_x,B[V^2/Hz]_y\n",
+            "1,2,5,10\n2,,7,11\n3,8,,\n",
+        )).unwrap();
+        let imported = from_table(path, table, &Default::default(), &cancel).unwrap();
+        assert!(imported.dataset.is_none());
+        assert_eq!(imported.curves.len(), 2);
+        assert!(matches!(&imported.curves[0].data, CurveData::Real { x, y }
+            if x == &[1., 2., 3.] && y == &[Some(2.), None, Some(8.)]));
+        assert!(matches!(&imported.curves[1].data, CurveData::Real { x, y }
+            if x == &[5., 7.] && y == &[Some(10.), Some(11.)]));
+        assert_eq!(imported.curves[1].unit, "V^2/Hz");
+        assert_eq!(imported.curves[1].name, "B");
+        let table = tables::parse_text("Missing axis",
+            "# python_vna_plot_export=1\n# plot_kind=psd\nA_x,A_y\n1,2\n,10\n").unwrap();
+        assert!(from_table(path, table, &Default::default(), &cancel).is_err());
+        let table = tables::parse_text("Time",
+            "# python_vna_plot_export=1\n# plot_kind=time\nA_x,A_y\n0.5,2\n1.0,10\n").unwrap();
+        let time = from_table(path, table, &Default::default(), &cancel).unwrap();
+        assert!(time.dataset.is_none());
+        assert_eq!(time.curves[0].trace, TraceKind::Time);
+        assert_eq!(time.curves[0].data.axis(), &[0.5, 1.0]);
+    }
+    #[test]
+    fn time_import_uses_all_rows_and_retains_origin_while_irregular_logs_are_not_fft_data(){
+        let cancel=AtomicBool::new(false);let path=Path::new("time.csv");
+        let table=tables::parse_text("time","time_s,force[N],response[m/s^2]\n10,1,2\n10.01,3,4\n10.02,5,6\n").unwrap();
+        let imported=from_table(path,table,&Default::default(),&cancel).unwrap();
+        let data=imported.dataset.unwrap();assert!((data.sample_rate-100.).abs()<1e-8);assert_eq!(data.metadata["time_origin_seconds"],10.);
+        assert_eq!(data.units,vec!["N","m/s^2"]);assert_eq!(data.values[1],vec![2.,4.,6.]);
+        let table=tables::parse_text("log","time,signal\n0,1\n1,2\n3,3\n").unwrap();
+        assert!(from_table(path,table.clone(),&Default::default(),&cancel).is_err());
+        assert!(from_table(path,table,&Options{kind:Kind::Log,..Default::default()},&cancel).unwrap().dataset.is_none());
+    }
+}

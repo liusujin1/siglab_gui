@@ -1,0 +1,589 @@
+use crate::{format_error,session};
+use serde::{Deserialize,Serialize};
+use std::{fs::{self, File},io::{BufRead,BufReader,Write},path::{Path, PathBuf}};
+use vna_core::{curves::{DerivationOptions, Direction, OutputQuantity}, ground::{Quantity, RealCurve},
+    workspace::{CurveData,Document,Provenance,PsdResult,WorkspaceCurve},
+    traces::TraceKind,Error,Result};
+
+pub fn save(path:&Path,document:&Document)->Result<()>{
+    document.validate()?;
+    session::atomic_write(path,|file|{serde_json::to_writer(file,document)?;Ok(())})
+}
+pub fn load(path:&Path)->Result<Document>{
+    let file=File::open(path)?;
+    if file.metadata()?.len()>2*1024*1024*1024{return Err(Error::Invalid("Workspace file exceeds 2 GiB".into()));}
+    let document:Document=serde_json::from_reader(BufReader::new(file))?;
+    document.validate()?;Ok(document)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurveReference {
+    pub name: String,
+    pub unit: String,
+}
+
+impl CurveReference {
+    pub fn from_curve(curve: &WorkspaceCurve) -> Self {
+        Self { name: curve.name.clone(), unit: curve.unit.clone() }
+    }
+
+    pub fn resolve(&self, workspace: &Document, trace: TraceKind) -> Result<u64> {
+        workspace.curves.iter().find(|curve| curve.name == self.name && curve.unit == self.unit && curve.trace == trace)
+            .map(|curve| curve.id).ok_or_else(|| Error::Invalid(format!("工作区缺少配方所需的曲线 {}", self.name)))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DerivationRecipe {
+    pub format: String,
+    pub version: u32,
+    pub trace: TraceKind,
+    #[serde(default)]
+    pub result: PsdResult,
+    pub options: DerivationOptions,
+    pub transfer: CurveReference,
+    pub targets: Vec<CurveReference>,
+    pub coherence: Option<CurveReference>,
+    pub name_template: String,
+    pub output_unit: String,
+    pub batch: bool,
+}
+
+impl DerivationRecipe {
+    pub fn accepts_target(&self, trace: TraceKind) -> bool {
+        trace == self.trace || self.trace == TraceKind::Psd && self.result == PsdResult::ApproximateTime && trace == TraceKind::Time
+    }
+
+    pub fn resolve_targets(&self, workspace: &Document) -> Result<Vec<u64>> {
+        self.targets.iter().map(|target| {
+            workspace.curves.iter().find(|curve| curve.name == target.name && curve.unit == target.unit
+                && self.accepts_target(curve.trace)).map(|curve| curve.id)
+                .ok_or_else(|| Error::Invalid(format!("工作区缺少配方所需的曲线 {}", target.name)))
+        }).collect()
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.options.validate()?;
+        if self.format != "pythonvna-native-derivation" || self.version != 1
+            || !matches!(self.trace, TraceKind::Psd | TraceKind::Time)
+            || (self.trace != TraceKind::Psd && self.result != PsdResult::Psd)
+            || self.options.coherence.is_some() || (self.trace == TraceKind::Time && self.coherence.is_some())
+            || self.targets.is_empty() || self.targets.len() > 128 || (!self.batch && self.targets.len() != 1)
+            || self.name_template.len() > 1024 || self.output_unit.trim().is_empty() || self.output_unit.len() > 1024
+            || self.targets.iter().chain(self.coherence.iter()).chain(std::iter::once(&self.transfer))
+                .any(|curve| curve.name.trim().is_empty() || curve.name.len() > 1024 || curve.unit.len() > 1024) {
+            return Err(Error::Invalid("派生配方格式或字段无效".into()));
+        }
+        Ok(())
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        session::atomic_write(path, |file| { serde_json::to_writer_pretty(file, self)?; Ok(()) })
+    }
+
+    fn read_json(path: &Path) -> Result<serde_json::Value> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        File::open(path)?.take(1_048_577).read_to_end(&mut bytes)?;
+        if bytes.len() > 1_048_576 { return Err(Error::Invalid("派生配方超过 1 MiB".into())); }
+        Ok(serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))?)
+    }
+
+    pub fn open(path: &Path, workspace: &Document) -> Result<Self> {
+        let document = Self::read_json(path)?;
+        let recipe = if document.get("format").is_some() {
+            serde_json::from_value(document)?
+        } else {
+            LegacyRecipe::translate(serde_json::from_value(document)?, workspace)?
+        };
+        recipe.validate()?;
+        Ok(recipe)
+    }
+}
+
+#[derive(Deserialize)]
+struct LegacyCurve {
+    name: String,
+    #[serde(default)]
+    unit: String,
+}
+
+#[derive(Deserialize)]
+struct LegacyRecipe {
+    transfer: LegacyCurve,
+    targets: Vec<LegacyCurve>,
+    direction: Direction,
+    transfer_factor: f64,
+    input_factor: f64,
+    frequency_min_hz: Option<f64>,
+    frequency_max_hz: Option<f64>,
+    regularization_floor: f64,
+    quantity: String,
+    result_mode: String,
+    coherence_correction: bool,
+    allow_dimensionless: bool,
+    output_name_template: String,
+    #[serde(default)]
+    curve_edits: LegacyEdits,
+}
+
+#[derive(Default, Deserialize)]
+struct LegacyEdits {
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    frequency_hz: Vec<f64>,
+    #[serde(default)]
+    values_db: Vec<f64>,
+}
+
+fn resolve_legacy_curve<'a>(workspace: &'a Document, key: &LegacyCurve, trace: TraceKind) -> Result<&'a WorkspaceCurve> {
+    let canonical = |unit: &str| unit.replace('²', "^2").replace(' ', "");
+    workspace.curves.iter().find(|curve| {
+        curve.name == key.name && curve.trace == trace &&
+            (key.unit.is_empty() || canonical(&key.unit) == canonical(&curve.unit)
+                || (trace == TraceKind::Psd && canonical(&vna_core::units::density(&key.unit)) == canonical(&curve.unit)))
+    }).ok_or_else(|| Error::Invalid(format!("请先在工作区载入或重命名配方曲线 {}", key.name)))
+}
+
+impl LegacyRecipe {
+    fn translate(self, workspace: &Document) -> Result<DerivationRecipe> {
+        let transfer = resolve_legacy_curve(workspace, &self.transfer, TraceKind::Frf)?;
+        let (trace, result) = match self.result_mode.as_str() {
+            "PSD" => (TraceKind::Psd, PsdResult::Psd),
+            "CumPSD" => (TraceKind::Psd, PsdResult::Cumulative),
+            "地基振动" => (TraceKind::Psd, PsdResult::Foundation),
+            "近似时域" if transfer.has_transfer_phase() &&
+                self.targets.iter().all(|key| resolve_legacy_curve(workspace, key, TraceKind::Time).is_ok()) =>
+                (TraceKind::Time, PsdResult::Psd),
+            "近似时域" => (TraceKind::Psd, PsdResult::ApproximateTime),
+            _ => return Err(Error::Invalid(format!("旧配方的结果类型 {} 需要原 Python 版", self.result_mode))),
+        };
+        if self.targets.is_empty() || self.targets.len() > 128 {
+            return Err(Error::Invalid("旧配方目标数量无效".into()));
+        }
+        let transfer_profile = if self.curve_edits.frequency_hz.is_empty() && self.curve_edits.values_db.is_empty() {
+            None
+        } else if self.curve_edits.mode == "transfer" {
+            Some(RealCurve { x: self.curve_edits.frequency_hz, y: self.curve_edits.values_db })
+        } else {
+            return Err(Error::Invalid("旧配方包含单独的 PSD 编辑结果，请先将该曲线导入工作区".into()));
+        };
+        if !matches!(transfer.data, CurveData::Complex { .. }) {
+            return Err(Error::Invalid("旧配方需要工作区传递率曲线".into()));
+        }
+        let targets = self.targets.iter().map(|key| {
+            if result == PsdResult::ApproximateTime && transfer.has_transfer_phase() {
+                if let Ok(target) = resolve_legacy_curve(workspace, key, TraceKind::Time) {
+                    return Ok(target);
+                }
+            }
+            resolve_legacy_curve(workspace, key, trace)
+        }).collect::<Result<Vec<_>>>()?;
+        let input_unit = |target: &WorkspaceCurve| if target.trace == TraceKind::Psd {
+            vna_core::units::density_base(&target.unit)
+                .ok_or_else(|| Error::Invalid("旧配方需要明确的 PSD 密度单位".into()))
+        } else {
+            Ok(target.unit.replace('²', "^2").replace(' ', ""))
+        };
+        let units = targets.iter().map(|target| input_unit(target)).collect::<Result<Vec<_>>>()?;
+        if units.iter().any(|unit| unit != &units[0]) {
+            return Err(Error::Invalid("旧配方各目标需要相同的输入单位".into()));
+        }
+        let input = units[0].as_str();
+        let ratio = transfer.unit.replace(' ', "");
+        let output = if matches!(ratio.as_str(), "" | "1" | "无量纲") && self.allow_dimensionless {
+            input
+        } else {
+            match self.direction {
+                Direction::BaseToTop => ratio.strip_suffix(&format!("/{input}")),
+                Direction::TopToBase => ratio.strip_prefix(&format!("{input}/")),
+            }.ok_or_else(|| Error::Invalid("旧配方的 FRF 单位与工作区输入不一致".into()))?
+        };
+        let quantity = match self.quantity.to_ascii_lowercase().as_str() {
+            "acceleration" => Quantity::Acceleration,
+            "velocity" => Quantity::Velocity,
+            "displacement" => Quantity::Displacement,
+            "force" => Quantity::Force,
+            _ => return Err(Error::Invalid("旧配方包含不支持的物理量".into())),
+        };
+        let output_quantity = OutputQuantity { source_unit: output.into(), quantity };
+        let output = output_quantity.conversion()?.unit;
+        let output_unit = if trace == TraceKind::Psd { vna_core::units::density(&output) } else { output };
+        let coherence = if self.coherence_correction && trace == TraceKind::Psd {
+            let mut matching = workspace.curves.iter().filter(|curve| {
+                curve.trace == TraceKind::Coherence && !transfer.provenance.source_files.is_empty()
+                    && curve.provenance.source_files == transfer.provenance.source_files
+            });
+            let selected = matching.next();
+            if matching.next().is_some() {
+                return Err(Error::Invalid("有多条相干性曲线，请在原生配方中明确选择".into()));
+            }
+            selected.map(CurveReference::from_curve)
+        } else { None };
+        Ok(DerivationRecipe {
+            format: "pythonvna-native-derivation".into(), version: 1, trace, result,
+            options: DerivationOptions {
+                direction: self.direction, transfer_factor: self.transfer_factor, input_factor: self.input_factor,
+                frequency_min_hz: self.frequency_min_hz, frequency_max_hz: self.frequency_max_hz,
+                output_quantity: Some(output_quantity), transfer_profile,
+                regularization_floor: self.regularization_floor, ..Default::default()
+            },
+            transfer: CurveReference::from_curve(transfer),
+            batch: true,
+            targets: targets.into_iter().map(CurveReference::from_curve).collect(),
+            coherence, name_template: self.output_name_template, output_unit,
+        })
+    }
+}
+#[derive(Serialize,Deserialize)]
+pub(crate) struct Header{
+    pub(crate) version:u32,
+    pub(crate) name:String,
+    pub(crate) trace:TraceKind,
+    pub(crate) unit:String,
+    pub(crate) complex:bool,
+    pub(crate) provenance:Provenance,
+    pub(crate) nonpositive_clipped:bool,
+}
+impl Header{
+    pub(crate) fn from_curve(curve:&WorkspaceCurve)->Self{
+        Self{version:1,name:curve.name.clone(),trace:curve.trace,unit:curve.unit.clone(),
+            complex:matches!(&curve.data,CurveData::Complex{..}),provenance:curve.provenance.clone(),nonpositive_clipped:curve.nonpositive_clipped}
+    }
+}
+const PREFIX:&str="# pythonvna-native-curve ";
+pub fn export_curve(path:&Path,curve:&WorkspaceCurve)->Result<()>{
+    curve.data.validate()?;
+    if path.extension().and_then(|v|v.to_str()).map_or(false,|v|v.eq_ignore_ascii_case("xlsx")){
+        let table=crate::external_import::curve_table(curve,"Curve")?;
+        return crate::tables::write_workbook(path,&[table]);
+    }
+    session::atomic_write(path,|file| write_curve_csv(file, curve, || false))
+}
+
+fn write_curve_csv(file: &mut File, curve: &WorkspaceCurve, cancelled: impl Fn() -> bool) -> Result<()> {
+    let header = Header::from_curve(curve);
+    file.write_all(PREFIX.as_bytes())?;
+    serde_json::to_writer(&mut *file, &header)?;
+    file.write_all(b"\n")?;
+    let mut writer = csv::Writer::from_writer(file);
+    let axis = match curve.trace {
+        TraceKind::Time | TraceKind::ImpulseResponse => "time_s",
+        TraceKind::AutoCorrelation | TraceKind::CrossCorrelation => "lag_s",
+        TraceKind::Xy => "x",
+        _ => "frequency_hz",
+    };
+    match &curve.data {
+        CurveData::Real { x, y } => {
+            writer.write_record([axis,"value"]).map_err(format_error)?;
+            for (index, (x, y)) in x.iter().zip(y).enumerate() {
+                if index % 4096 == 0 && cancelled() { return Err(Error::Invalid("已取消批量导出".into())); }
+                writer.write_record([x.to_string(), y.map(|value| value.to_string()).unwrap_or_default()]).map_err(format_error)?;
+            }
+        }
+        CurveData::Complex { x, y } => {
+            writer.write_record([axis,"real","imag"]).map_err(format_error)?;
+            for (index, (x, y)) in x.iter().zip(y).enumerate() {
+                if index % 4096 == 0 && cancelled() { return Err(Error::Invalid("已取消批量导出".into())); }
+                writer.write_record([x.to_string(), y.map(|value| value.re.to_string()).unwrap_or_default(),
+                    y.map(|value| value.im.to_string()).unwrap_or_default()]).map_err(format_error)?;
+            }
+        }
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+pub fn export_curves(
+    parent: &Path, curves: &[WorkspaceCurve], cancelled: impl Fn() -> bool, mut progress: impl FnMut(usize),
+) -> Result<PathBuf> {
+    if !(1..=128).contains(&curves.len()) {
+        return Err(Error::Invalid("请选择 1 到 128 条曲线进行导出".into()));
+    }
+    for curve in curves { curve.data.validate()?; }
+    let directory = (1..=10_000).find_map(|index| {
+        let name = if index == 1 { "VIanalysis-results".into() } else { format!("VIanalysis-results-{index}") };
+        let path = parent.join(name);
+        match fs::create_dir(&path) {
+            Ok(()) => Some(Ok(path)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+            Err(error) => Some(Err(error)),
+        }
+    }).transpose()?.ok_or_else(|| Error::Invalid("无法分配批量导出目录".into()))?;
+    let mut files = Vec::with_capacity(curves.len() * 2);
+    let result = (|| {
+        for (index, curve) in curves.iter().enumerate() {
+            if cancelled() { return Err(Error::Invalid("已取消批量导出".into())); }
+            let safe: String = curve.name.chars().take(60).map(|c| {
+                if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c }
+            }).collect();
+            let stem = format!("{:03}-{}", index + 1, safe.trim_matches([' ', '.']));
+            let csv_path = directory.join(format!("{stem}.csv"));
+            let mut csv = File::options().create_new(true).write(true).open(&csv_path)?;
+            files.push(csv_path);
+            write_curve_csv(&mut csv, curve, &cancelled)?;
+            csv.sync_all()?;
+            let json_path = directory.join(format!("{stem}.json"));
+            let mut json = File::options().create_new(true).write(true).open(&json_path)?;
+            files.push(json_path);
+            serde_json::to_writer_pretty(&mut json, &Header::from_curve(curve))?;
+            json.sync_all()?;
+            progress(index + 1);
+        }
+        if cancelled() { return Err(Error::Invalid("已取消批量导出".into())); }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        for path in files { let _ = fs::remove_file(path); }
+        let _ = fs::remove_dir(&directory);
+        return Err(error);
+    }
+    Ok(directory)
+}
+
+#[cfg(test)]
+#[test]
+fn batch_export_preserves_phase_and_metadata_and_cancels_without_overwrite() {
+    let root = tempfile::tempdir().unwrap();
+    let existing = root.path().join("VIanalysis-results");
+    fs::create_dir(&existing).unwrap();
+    fs::write(existing.join("existing.csv"), "keep").unwrap();
+    let curve = WorkspaceCurve {
+        id: 0, name: "响应/力".into(), trace: TraceKind::Frf, unit: "m/N".into(),
+        data: CurveData::Complex { x: vec![1., 2.], y: vec![None, Some(num_complex::Complex64::new(-2., 1.))] },
+        provenance: Provenance { metadata: [("synthetic".into(), false.into())].into(), ..Default::default() },
+        nonpositive_clipped: false,
+    };
+    let cancelled = std::cell::Cell::new(false);
+    let curves = [curve.clone(), curve];
+    assert!(export_curves(root.path(), &curves, || cancelled.get(), |_| cancelled.set(true)).is_err());
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    let path = export_curves(root.path(), &curves, || false, |_| {}).unwrap();
+    assert_eq!(path.file_name().unwrap(), "VIanalysis-results-2");
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 4);
+    let csv = import_curve(&path.join("001-响应_力.csv")).unwrap();
+    assert_eq!(serde_json::to_value(csv.data).unwrap(), serde_json::to_value(&curves[0].data).unwrap());
+    let json: Header = serde_json::from_reader(File::open(path.join("002-响应_力.json")).unwrap()).unwrap();
+    assert_eq!(json.name, "响应/力");
+    assert_eq!(json.provenance.metadata["synthetic"], false);
+    assert_eq!(fs::read_to_string(existing.join("existing.csv")).unwrap(), "keep");
+}
+
+pub fn import_curve(path:&Path)->Result<WorkspaceCurve>{
+    let file=File::open(path)?;
+    if file.metadata()?.len()>2*1024*1024*1024{return Err(Error::Invalid("Curve file exceeds 2 GiB".into()));}
+    let mut input=BufReader::new(file);
+    let mut first=String::new();input.read_line(&mut first)?;
+    let header:Header=serde_json::from_str(first.strip_prefix(PREFIX)
+        .ok_or_else(||Error::Invalid("Not a native curve CSV; use the data/frequency importer for external files".into()))?)?;
+    if header.version!=1{return Err(Error::Invalid("Unsupported native curve CSV version".into()));}
+    let mut reader=csv::ReaderBuilder::new().from_reader(input);
+    let columns=if header.complex{3}else{2};
+    if reader.headers().map_err(format_error)?.len()!=columns{
+        return Err(Error::Invalid("Curve CSV header dimensions do not match metadata".into()));
+    }
+    let parse=|text:&str|->Result<f64>{
+        let value:f64=text.parse().map_err(format_error)?;
+        if !value.is_finite(){return Err(Error::Invalid("Curve CSV has a nonfinite numeric cell".into()));}
+        Ok(value)
+    };
+    let mut x=vec![];let mut real=vec![];let mut complex=vec![];
+    for record in reader.records(){
+        let record=record.map_err(format_error)?;
+        if record.len()!=columns||x.len()>=2_097_152{return Err(Error::Invalid("Invalid or oversized curve CSV row".into()));}
+        x.push(parse(&record[0])?);
+        if header.complex{
+            let value=if record[1].is_empty()&&record[2].is_empty(){None}
+                else if record[1].is_empty()||record[2].is_empty(){return Err(Error::Invalid("Complex curve CSV has only one component of a sample".into()));}
+                else{Some(num_complex::Complex64::new(parse(&record[1])?,parse(&record[2])?))};
+            complex.push(value);
+        }else{real.push(if record[1].is_empty(){None}else{Some(parse(&record[1])?)});}
+    }
+    let data=if header.complex{CurveData::Complex{x,y:complex}}else{CurveData::Real{x,y:real}};
+    data.validate()?;
+    Ok(WorkspaceCurve{id:0,name:header.name,trace:header.trace,unit:header.unit,data,provenance:header.provenance,
+        nonpositive_clipped:header.nonpositive_clipped})
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use vna_core::{curves::ComplexCurve,workspace::{Workspace,Command}};
+    #[test]
+    fn python_recipe_restores_units_profile_and_numerical_psd() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("previous-python-recipe.json");
+        let f = vec![5., 10., 20.];
+        let transfer = WorkspaceCurve {
+            id: 0, name: "Rig FRF".into(), trace: TraceKind::Frf, unit: "m/s^2/N".into(),
+            data: CurveData::complex(ComplexCurve { x: f.clone(), y: vec![num_complex::Complex64::new(0., 1.); 3] }),
+            provenance: Default::default(), nonpositive_clipped: false,
+        };
+        let target = WorkspaceCurve {
+            id: 0, name: "Force input".into(), trace: TraceKind::Psd, unit: "N^2/Hz".into(),
+            data: CurveData::real(RealCurve { x: f.clone(), y: vec![0.5; 3] }),
+            provenance: Default::default(), nonpositive_clipped: false,
+        };
+        let mut workspace = Workspace::default();
+        workspace.add_curves(vec![transfer, target]).unwrap();
+        let recipe = serde_json::json!({
+            "transfer": {"name": "Rig FRF", "curve_type": "transfer"},
+            "targets": [{"name": "Force input", "unit": "N", "curve_type": "series"}],
+            "direction": "base_to_top", "transfer_factor": 3., "input_factor": 2.,
+            "frequency_min_hz": 5., "frequency_max_hz": 20., "regularization_floor": 0.,
+            "quantity": "Velocity", "result_mode": "PSD", "coherence_correction": false,
+            "allow_dimensionless": false, "output_name_template": "{name}_{mode}",
+            "curve_edits": {"mode": "transfer", "frequency_hz": [5., 20.], "values_db": [0., 0.]}
+        });
+        std::fs::write(&path, serde_json::to_vec(&recipe).unwrap()).unwrap();
+        let imported = DerivationRecipe::open(&path, &workspace.document).unwrap();
+        assert_eq!(imported.output_unit, "(um/s)^2/Hz");
+        assert!(imported.batch);
+        assert!(imported.options.transfer_profile.is_some());
+        for (label, expected) in [("CumPSD", PsdResult::Cumulative), ("地基振动", PsdResult::Foundation),
+            ("近似时域", PsdResult::ApproximateTime)] {
+            let mut legacy = recipe.clone();
+            legacy["result_mode"] = label.into();
+            std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            let restored = DerivationRecipe::open(&path, &workspace.document).unwrap();
+            assert_eq!(restored.trace, TraceKind::Psd);
+            assert_eq!(restored.result, expected);
+        }
+        let id = workspace.execute(Command::DerivePower { psd: 2, transfer: 1, name: "Converted".into(),
+            output_unit: imported.output_unit, options: imported.options, coherence_id: None }).unwrap().unwrap();
+        let computed = workspace.curve(id).unwrap().data.as_real().unwrap();
+        assert_eq!(computed.x, f);
+        let expected = 2e12 / (std::f64::consts::TAU * 10.).powi(2);
+        assert!((computed.y[1] / expected - 1.).abs() < 1e-12);
+    }
+    #[test]
+    fn portable_derivation_recipe_rebinds_by_curve_type_name_and_unit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("派生.vnarecipe");
+        let transfer = WorkspaceCurve {
+            id: 0, name: "顶部/基底".into(), trace: TraceKind::Frf, unit: "V/V".into(),
+            data: CurveData::complex(ComplexCurve {
+                x: vec![1., 2.], y: vec![num_complex::Complex64::from(2.); 2],
+            }),
+            provenance: Default::default(), nonpositive_clipped: false,
+        };
+        let target = WorkspaceCurve {
+            id: 0, name: "工况 A".into(), trace: TraceKind::Psd, unit: "V^2/Hz".into(),
+            data: CurveData::real(RealCurve { x: vec![1., 2.], y: vec![3., 4.] }),
+            provenance: Default::default(), nonpositive_clipped: false,
+        };
+        let mut recipe = DerivationRecipe {
+            format: "pythonvna-native-derivation".into(), version: 1, trace: TraceKind::Psd, result: PsdResult::Cumulative,
+            options: DerivationOptions { input_factor: 3., frequency_min_hz: Some(1.), ..Default::default() },
+            transfer: CurveReference::from_curve(&transfer), targets: vec![CurveReference::from_curve(&target)],
+            coherence: None, name_template: "{name} · {mode}".into(), output_unit: "V^2/Hz".into(), batch: false,
+        };
+        recipe.save(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        recipe.options.frequency_max_hz = Some(0.5);
+        assert!(recipe.save(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let restored = DerivationRecipe::open(&path, &Document::default()).unwrap();
+        assert_eq!(restored.result, PsdResult::Cumulative);
+        assert_eq!(restored.options.input_factor, 3.);
+        assert_eq!(restored.name_template, "{name} · {mode}");
+        let mut workspace = Workspace::default();
+        workspace.add_curves(vec![target, transfer]).unwrap();
+        assert_eq!(restored.transfer.resolve(&workspace.document, TraceKind::Frf).unwrap(), 2);
+        assert_eq!(restored.targets[0].resolve(&workspace.document, TraceKind::Psd).unwrap(), 1);
+        assert!(restored.targets[0].resolve(&workspace.document, TraceKind::Time).is_err());
+        workspace.document.curves[0].unit = "N^2/Hz".into();
+        assert!(restored.targets[0].resolve(&workspace.document, TraceKind::Psd).is_err());
+    }
+
+    #[test]
+    fn mixed_python_recipe_uses_direct_time_with_phase_and_synthesizes_only_the_psd_target() {
+        use vna_core::workspace::BatchDerivation;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("mixed.json");
+        let mut workspace = Workspace::default();
+        let frequencies = (1..=64).map(f64::from).collect::<Vec<_>>();
+        let time = (0..128).map(|i| 2. + f64::from(i) / 128.).collect::<Vec<_>>();
+        let wave = time.iter().map(|value| (std::f64::consts::TAU * 4. * value).sin()).collect::<Vec<_>>();
+        let entry = |name: &str, unit: &str, trace, data| WorkspaceCurve {
+            id: 0, name: name.into(), trace, unit: unit.into(), data,
+            provenance: Default::default(), nonpositive_clipped: false,
+        };
+        let ids = workspace.add_curves(vec![
+            entry("FRF", "N/N", TraceKind::Frf, CurveData::complex(ComplexCurve {
+                x: vec![1., 64.], y: vec![num_complex::Complex64::from(2.); 2],
+            })),
+            entry("现场记录", "N", TraceKind::Time, CurveData::real(RealCurve { x: time.clone(), y: wave.clone() })),
+            entry("规范谱", "N^2/Hz", TraceKind::Psd, CurveData::real(RealCurve { x: frequencies, y: vec![0.1; 64] })),
+        ]).unwrap();
+        let recipe = serde_json::json!({
+            "transfer": {"name": "FRF"}, "targets": [{"name": "现场记录", "unit": "N"}, {"name": "规范谱", "unit": "N"}],
+            "direction": "base_to_top", "transfer_factor": 1., "input_factor": 1., "regularization_floor": 0.,
+            "quantity": "force", "result_mode": "近似时域", "coherence_correction": false,
+            "allow_dimensionless": false, "output_name_template": "{name}_{mode}"
+        });
+        std::fs::write(&path, serde_json::to_vec(&recipe).unwrap()).unwrap();
+        let restored = DerivationRecipe::open(&path, &workspace.document).unwrap();
+        assert_eq!(restored.result, PsdResult::ApproximateTime);
+        let portable = folder.path().join("mixed.vnarecipe");
+        restored.save(&portable).unwrap();
+        let restored = DerivationRecipe::open(&portable, &workspace.document).unwrap();
+        let targets = restored.resolve_targets(&workspace.document).unwrap();
+        assert_eq!(targets, ids[1..]);
+        let result = workspace.derive_batch(BatchDerivation {
+            targets, transfer: ids[0], name_template: restored.name_template, output_unit: restored.output_unit,
+            trace: restored.trace, result: restored.result, options: restored.options, coherence_id: None,
+        }, || false).unwrap();
+        let direct = workspace.curve(result[0]).unwrap();
+        assert_eq!(direct.unit, "N");
+        let actual = direct.data.as_real().unwrap();
+        assert_eq!(actual.x, time);
+        assert!(actual.y.iter().zip(wave).all(|(actual, expected)| (actual - 2. * expected).abs() < 1e-10));
+        assert!(!direct.provenance.metadata.contains_key("synthetic"));
+        let synthetic = workspace.curve(result[1]).unwrap();
+        assert_eq!(synthetic.unit, "N");
+        assert_eq!(synthetic.trace, TraceKind::Time);
+        assert_eq!(synthetic.provenance.metadata["synthetic"], true);
+        workspace.execute(Command::Undo).unwrap();
+        assert_eq!(workspace.document.curves.len(), ids.len());
+    }
+
+    #[test]
+    fn workspace_document_and_complex_csv_preserve_unicode_phase_and_missing_values(){
+        let folder=tempfile::tempdir().unwrap();
+        let csv=folder.path().join("测点,一.csv");
+        let curve=WorkspaceCurve{id:0,name:"测点,一".into(),trace:TraceKind::Frf,unit:"(m/s^2)/N".into(),
+            data:CurveData::complex(ComplexCurve{x:vec![1.0,2.0,3.0],
+                y:vec![num_complex::Complex64::new(1.0,2.0),num_complex::Complex64::new(f64::NAN,f64::NAN),
+                    num_complex::Complex64::new(-2.0,1.0)]}),provenance:Default::default(),nonpositive_clipped:false};
+        export_curve(&csv,&curve).unwrap();
+        let restored=import_curve(&csv).unwrap();
+        assert_eq!(restored.name,curve.name);
+        assert_eq!(serde_json::to_value(&restored.data).unwrap(),serde_json::to_value(&curve.data).unwrap());
+        let mut workspace=Workspace::default();
+        workspace.execute(Command::Add{curve:restored}).unwrap();
+        let path=folder.path().join("工作区.vnawork");
+        save(&path,&workspace.document).unwrap();
+        assert_eq!(serde_json::to_value(load(&path).unwrap()).unwrap(),serde_json::to_value(&workspace.document).unwrap());
+    }
+    #[test]
+    fn failed_save_preserves_old_document_and_csv_missing_component_is_error(){
+        let folder=tempfile::tempdir().unwrap();
+        let path=folder.path().join("workspace.vnawork");
+        std::fs::write(&path,b"old data").unwrap();
+        let mut invalid=Document::default();invalid.version=99;
+        assert!(save(&path,&invalid).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),b"old data");
+        let curve=WorkspaceCurve{id:0,name:"sample".into(),trace:TraceKind::Psd,unit:"m^2/Hz".into(),
+            data:CurveData::real(RealCurve{x:vec![1.0,2.0],y:vec![3.0,4.0]}),
+            provenance:Default::default(),nonpositive_clipped:false};
+        let csv=folder.path().join("curve.csv");
+        export_curve(&csv,&curve).unwrap();
+        let mut text=std::fs::read_to_string(&csv).unwrap().replace("\"complex\":false","\"complex\":true");
+        text=text.replace("frequency_hz,value","frequency_hz,real,imag").replace("1,3","1,3,").replace("2,4","2,4,");
+        std::fs::write(&csv,text).unwrap();
+        assert!(import_curve(&csv).is_err());
+    }
+}
