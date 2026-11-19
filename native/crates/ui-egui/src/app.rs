@@ -1,8 +1,10 @@
 use crate::{
+    acquisition_view::{self, AcquisitionViewState},
     dialogs,
     modal_view::{self, ModalViewState},
     plot::{self, PlotPanelState},
     theme::{self, Palette},
+    tools_view::{self, ToolsViewState},
     workspace_view::{self, MimoViewState, WorkspaceViewState},
 };
 use egui::{Color32, Margin, Rounding, Stroke, Vec2};
@@ -25,6 +27,9 @@ enum NavPage {
     Workspace,
     Modal,
     Mimo,
+    DataTools,
+    AcqSettings,
+    AcqQuality,
 }
 
 pub struct VnaEguiApp {
@@ -34,6 +39,7 @@ pub struct VnaEguiApp {
     dark: bool,
     page: NavPage,
     single_plot: bool,
+    link_x_axes: bool,
     show_inspector: bool,
     upper: PlotPanelState,
     lower: PlotPanelState,
@@ -47,12 +53,15 @@ pub struct VnaEguiApp {
     replay_path: Option<PathBuf>,
     session_draft: SessionConfig,
     last_session_rev: u64,
+    last_default_ptr: usize,
     notes_draft: String,
     last_notes_sync: String,
     // Subpage states
     modal_state: ModalViewState,
     workspace_state: WorkspaceViewState,
     mimo_state: MimoViewState,
+    tools_state: ToolsViewState,
+    acq_state: AcquisitionViewState,
     // Toast / UX feedback
     status_toast: Option<String>,
     dismissed_error: Option<String>,
@@ -86,6 +95,7 @@ impl VnaEguiApp {
             dark,
             page: NavPage::MainPlots,
             single_plot: false,
+            link_x_axes: false,
             show_inspector: true,
             upper: PlotPanelState::new("upper_plot", "上图 · 时域 / 主曲线", TraceKind::Time),
             lower: PlotPanelState::new("lower_plot", "下图 · 频谱 / 传递特性", TraceKind::Psd),
@@ -97,11 +107,14 @@ impl VnaEguiApp {
             replay_path: None,
             session_draft: SessionConfig::default(),
             last_session_rev: u64::MAX,
+            last_default_ptr: 0,
             notes_draft: String::new(),
             last_notes_sync: String::new(),
             modal_state: ModalViewState::default(),
             workspace_state: WorkspaceViewState::default(),
             mimo_state: MimoViewState::default(),
+            tools_state: ToolsViewState::default(),
+            acq_state: AcquisitionViewState::default(),
             status_toast: None,
             dismissed_error: None,
         }
@@ -128,6 +141,21 @@ impl VnaEguiApp {
             self.last_analysis_ptr = analysis_ptr;
             if let Some(a) = &self.snapshot.analysis {
                 self.analysis_opts = a.options.clone();
+            }
+        }
+        let def_ptr = self
+            .snapshot
+            .restored_acquisition_default
+            .as_ref()
+            .map_or(0, |d| std::sync::Arc::as_ptr(d) as usize);
+        if def_ptr != 0 && def_ptr != self.last_default_ptr {
+            self.last_default_ptr = def_ptr;
+            if let Some(def) = &self.snapshot.restored_acquisition_default {
+                self.session_draft = def.session.clone();
+                self.device_text = def.device.clone();
+                if let Some(idx) = BACKENDS.iter().position(|(id, _)| *id == def.backend) {
+                    self.backend_index = idx;
+                }
             }
         }
         if self.last_session_rev == u64::MAX {
@@ -181,14 +209,13 @@ impl VnaEguiApp {
     fn render_nav_rail(&mut self, ctx: &egui::Context, p: Palette) {
         egui::SidePanel::left("nav_rail")
             .resizable(false)
-            .exact_width(188.0)
+            .exact_width(192.0)
             .frame(
                 egui::Frame::none()
                     .fill(p.nav_bg)
                     .inner_margin(Margin::symmetric(12.0, 14.0)),
             )
             .show(ctx, |ui| {
-                // Brand header (mirrors diagnostic/shell.py)
                 ui.horizontal(|ui| {
                     egui::Frame::none()
                         .fill(p.accent)
@@ -207,7 +234,7 @@ impl VnaEguiApp {
                 });
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(format!("Rust egui 预览 · v{}", env!("CARGO_PKG_VERSION")))
+                    egui::RichText::new(format!("Rust egui · v{}", env!("CARGO_PKG_VERSION")))
                         .color(p.nav_muted)
                         .size(10.5),
                 );
@@ -221,16 +248,19 @@ impl VnaEguiApp {
 
                 let items: &[(NavPage, &str, &str)] = if self.product == Product::Analysis {
                     &[
-                        (NavPage::MainPlots, "振动与频谱", "主图 / 通道 / 统计"),
-                        (NavPage::OfflineProcessing, "离线处理", "滤波 / 谱估计 / 单位"),
-                        (NavPage::Workspace, "曲线工作区", "派生 / 拼合 / 合成"),
-                        (NavPage::Modal, "模态与 3D 振型", "LSCF / 动画 / 骨架"),
+                        (NavPage::MainPlots, "振动与频谱", "主图 / 标定 / A-B 标记"),
+                        (NavPage::OfflineProcessing, "离线处理", "滤波 / 谱估计 / 物理量"),
+                        (NavPage::Workspace, "曲线工作区", "派生 / dB 编辑 / 校核"),
+                        (NavPage::Modal, "模态与 3D 振型", "LSCF / 稳定图 / AutoMAC"),
                         (NavPage::Mimo, "三轴耦合 MIMO", "传递矩阵 / 正逆反推"),
+                        (NavPage::DataTools, "数据与日志工具", "表格导入 / 连续记录 / 日志"),
                     ]
                 } else {
                     &[
-                        (NavPage::MainPlots, "实时采集监控", "波形 / 频谱 / 触发"),
-                        (NavPage::Workspace, "曲线工作区", "保存曲线与对比"),
+                        (NavPage::MainPlots, "实时采集监控", "双图 / 游标 / 叠加"),
+                        (NavPage::AcqSettings, "采集参数与触发", "通道 / 选锤 / 激励 / DASP"),
+                        (NavPage::AcqQuality, "质量报告与选锤", "原始电压统计 / 敲击记录"),
+                        (NavPage::Workspace, "曲线工作区", "派生 / dB 编辑 / 对比"),
                         (NavPage::Modal, "3D 振型预览", "模态识别与骨架"),
                     ]
                 };
@@ -279,7 +309,6 @@ impl VnaEguiApp {
                     ui.add_space(4.0);
                 }
 
-                // Bottom pinned controls
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.add_space(4.0);
                     let theme_btn = egui::Button::new(
@@ -357,23 +386,22 @@ impl VnaEguiApp {
                             }
                         }
                     } else {
-                        // Acquisition toolbar (PythonVNATest)
                         let busy = self.snapshot.running || self.snapshot.busy;
                         ui.add_enabled_ui(!busy, |ui| {
-                            if theme::primary_button(ui, "▶ 瞬时", p).clicked() {
+                            if theme::primary_button(ui, "瞬时", p).clicked() {
                                 self.start_acquisition(Mode::Instant, None);
                             }
-                            if ui.button("◎ 平均").clicked() {
+                            if ui.button("平均").clicked() {
                                 self.start_acquisition(Mode::Average, None);
                             }
-                            if ui.button("⏺ 连续记录").clicked() {
+                            if ui.button("连续记录").clicked() {
                                 if let Some(dir) = dialogs::pick_folder("选择连续记录保存目录") {
                                     self.start_acquisition(Mode::Record, Some(dir));
                                 }
                             }
                         });
                         ui.add_enabled_ui(busy, |ui| {
-                            if theme::danger_button(ui, "⏹ 停止", p).clicked() {
+                            if theme::danger_button(ui, "停止", p).clicked() {
                                 self.runtime.request(Request::Stop);
                             }
                         });
@@ -396,6 +424,10 @@ impl VnaEguiApp {
                     ui.separator();
                     ui.selectable_value(&mut self.single_plot, false, "双图");
                     ui.selectable_value(&mut self.single_plot, true, "单图");
+                    if !self.single_plot {
+                        ui.checkbox(&mut self.link_x_axes, "联锁横轴")
+                            .on_hover_text("开启后上下图横轴同步缩放与游标对齐（同为频域或时域时推荐）");
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.snapshot.running || self.snapshot.busy {
@@ -455,8 +487,8 @@ impl VnaEguiApp {
         }
         egui::SidePanel::left("inspector_panel")
             .resizable(true)
-            .default_width(272.0)
-            .width_range(220.0..=380.0)
+            .default_width(276.0)
+            .width_range(220.0..=390.0)
             .frame(
                 egui::Frame::none()
                     .fill(p.panel_bg)
@@ -475,7 +507,6 @@ impl VnaEguiApp {
     }
 
     fn render_analysis_inspector(&mut self, ui: &mut egui::Ui, p: Palette) {
-        // 1) Datasets list
         theme::card_frame(p).show(ui, |ui| {
             theme::section_title(ui, "已加载数据集", Some(&format!("{} 组", self.snapshot.datasets.len())), p);
             ui.add_space(4.0);
@@ -501,7 +532,6 @@ impl VnaEguiApp {
 
         ui.add_space(8.0);
 
-        // 2) Channel visibility + statistics
         theme::card_frame(p).show(ui, |ui| {
             ui.horizontal(|ui| {
                 theme::section_title(ui, "通道控制与统计", None, p);
@@ -550,7 +580,6 @@ impl VnaEguiApp {
 
         ui.add_space(8.0);
 
-        // 3) Condition Notes
         theme::card_frame(p).show(ui, |ui| {
             theme::section_title(ui, "工况说明", None, p);
             ui.add_space(4.0);
@@ -584,11 +613,18 @@ impl VnaEguiApp {
 
             ui.add_space(4.0);
             if BACKENDS[self.backend_index].0 == "replay" {
-                if ui.button("选择回放文件…").clicked() {
-                    if let Some(path) = dialogs::open_file("选择回放数据", dialogs::DATA_FILTERS) {
-                        self.replay_path = Some(path);
+                ui.horizontal(|ui| {
+                    if ui.button("选文件…").clicked() {
+                        if let Some(path) = dialogs::open_file("选择回放数据", dialogs::DATA_FILTERS) {
+                            self.replay_path = Some(path);
+                        }
                     }
-                }
+                    if ui.button("选目录…").clicked() {
+                        if let Some(dir) = dialogs::pick_folder("选择连续记录或 DASP 目录") {
+                            self.replay_path = Some(dir);
+                        }
+                    }
+                });
                 if let Some(rp) = &self.replay_path {
                     ui.label(egui::RichText::new(rp.display().to_string()).size(10.5).color(p.muted_text));
                 }
@@ -616,7 +652,14 @@ impl VnaEguiApp {
         ui.add_space(8.0);
 
         theme::card_frame(p).show(ui, |ui| {
-            theme::section_title(ui, "采样与平均参数", None, p);
+            ui.horizontal(|ui| {
+                theme::section_title(ui, "快速采样参数", None, p);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("完整设置 →").clicked() {
+                        self.page = NavPage::AcqSettings;
+                    }
+                });
+            });
             ui.add_space(4.0);
             egui::Grid::new("acq_params_grid").spacing([8.0, 5.0]).show(ui, |ui| {
                 ui.label("采样率 Hz:");
@@ -627,6 +670,9 @@ impl VnaEguiApp {
                 ui.end_row();
                 ui.label("平均次数:");
                 ui.add(egui::DragValue::new(&mut self.session_draft.acquisition.averaging.count).clamp_range(1..=10000));
+                ui.end_row();
+                ui.label("触发模式:");
+                ui.label(egui::RichText::new(&self.session_draft.acquisition.trigger.mode).size(11.0).color(p.accent));
                 ui.end_row();
                 ui.label("模拟激励:");
                 ui.checkbox(&mut self.session_draft.acquisition.excitation.enabled, "启用波形源");
@@ -657,6 +703,17 @@ impl VnaEguiApp {
                         ui.checkbox(&mut ch.dc_removal_enabled, "去直流");
                     });
                 });
+            }
+        });
+
+        ui.add_space(8.0);
+        theme::card_frame(p).show(ui, |ui| {
+            theme::section_title(ui, "工况备注", None, p);
+            ui.add_space(4.0);
+            ui.add(egui::TextEdit::multiline(&mut self.notes_draft).desired_rows(3).desired_width(f32::INFINITY));
+            if self.notes_draft != self.last_notes_sync && ui.small_button("保存备注").clicked() {
+                self.last_notes_sync = self.notes_draft.clone();
+                self.runtime.request(Request::SetNotes { notes: self.notes_draft.clone() });
             }
         });
     }
@@ -820,7 +877,7 @@ impl VnaEguiApp {
                     if let Some(err) = &self.snapshot.error {
                         if self.dismissed_error.as_deref() != Some(err.as_str()) {
                             ui.separator();
-                            ui.label(egui::RichText::new(format!("⚠ {err}")).size(11.5).color(p.danger));
+                            ui.label(egui::RichText::new(format!("错误: {err}")).size(11.5).color(p.danger));
                             if ui.small_button("忽略").clicked() {
                                 self.dismissed_error = Some(err.clone());
                             }
@@ -836,7 +893,6 @@ impl eframe::App for VnaEguiApp {
         self.sync_snapshot();
         let p = Palette::of(self.dark);
 
-        // Smooth 30-60Hz repaint during live acquisition or background processing
         if self.snapshot.running || self.snapshot.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
@@ -851,6 +907,7 @@ impl eframe::App for VnaEguiApp {
             .show(ctx, |ui| match self.page {
                 NavPage::MainPlots => {
                     let avail = ui.available_height();
+                    let link_id = self.link_x_axes.then(|| egui::Id::new("dual_plot_x_link"));
                     if self.single_plot {
                         plot::render_plot_panel(
                             ui,
@@ -860,6 +917,7 @@ impl eframe::App for VnaEguiApp {
                             &self.visible_channels,
                             p,
                             avail,
+                            None,
                             &mut self.status_toast,
                         );
                     } else {
@@ -872,6 +930,7 @@ impl eframe::App for VnaEguiApp {
                             &self.visible_channels,
                             p,
                             each,
+                            link_id,
                             &mut self.status_toast,
                         );
                         ui.add_space(10.0);
@@ -883,6 +942,7 @@ impl eframe::App for VnaEguiApp {
                             &self.visible_channels,
                             p,
                             each,
+                            link_id,
                             &mut self.status_toast,
                         );
                     }
@@ -922,6 +982,45 @@ impl eframe::App for VnaEguiApp {
                             &self.snapshot,
                             &self.runtime,
                             p,
+                        );
+                    });
+                }
+                NavPage::DataTools => {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        tools_view::render_tools_page(
+                            ui,
+                            &mut self.tools_state,
+                            &self.snapshot,
+                            &self.runtime,
+                            p,
+                            &mut self.status_toast,
+                        );
+                    });
+                }
+                NavPage::AcqSettings => {
+                    let backend_id = BACKENDS[self.backend_index].0;
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        acquisition_view::render_acquisition_settings_page(
+                            ui,
+                            &mut self.acq_state,
+                            &mut self.session_draft,
+                            backend_id,
+                            &self.device_text,
+                            &self.snapshot,
+                            &self.runtime,
+                            p,
+                            &mut self.status_toast,
+                        );
+                    });
+                }
+                NavPage::AcqQuality => {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        acquisition_view::render_quality_impact_page(
+                            ui,
+                            &self.snapshot,
+                            &self.runtime,
+                            p,
+                            &mut self.status_toast,
                         );
                     });
                 }

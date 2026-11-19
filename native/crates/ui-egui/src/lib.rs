@@ -1,8 +1,10 @@
+mod acquisition_view;
 mod app;
 mod dialogs;
 mod modal_view;
 mod plot;
 mod theme;
+mod tools_view;
 mod workspace_view;
 
 use std::{path::PathBuf, sync::Arc};
@@ -10,7 +12,6 @@ use vna_core::{Error, Result};
 use vna_ui::Product;
 
 fn brand_icon(product: Product) -> egui::IconData {
-    // 32x32 clean rounded teal badge icon with crisp waveform stroke
     let size = 32usize;
     let mut rgba = vec![0u8; size * size * 4];
     let (bg_r, bg_g, bg_b) = match product {
@@ -29,7 +30,6 @@ fn brand_icon(product: Product) -> egui::IconData {
             if !inside {
                 continue;
             }
-            // Stylized damped sine wave across center
             let t = (x as f32 - 5.0) / 22.0;
             let wave_y = if (0.0..=1.0).contains(&t) {
                 16.0 - (t * std::f32::consts::TAU * 1.5).sin() * (1.0 - 0.55 * t) * 8.0
@@ -60,8 +60,8 @@ fn brand_icon(product: Product) -> egui::IconData {
 
 pub fn run(product: Product, startup_paths: Vec<PathBuf>) -> Result<()> {
     let title = match product {
-        Product::Analysis => "VIanalysis · Rust egui 预览",
-        Product::Test => "PythonVNATest · Rust egui 预览",
+        Product::Analysis => "VIanalysis · Rust egui",
+        Product::Test => "PythonVNATest · Rust egui",
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -101,5 +101,20 @@ mod tests {
         let pos = shape.positions(0.5, 0.25).unwrap();
         let proj = state.camera.project(&pos, 600.0, 400.0).unwrap();
         assert!(proj.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn decimation_preserves_spike_extremes() {
+        let n = 20_000;
+        let x: Vec<f64> = (0..n).map(|i| i as f64 / 1000.0).collect();
+        let mut y = vec![0.0; n];
+        y[7777] = 123.45;
+        y[14321] = -98.76;
+        let dec = plot::decimate_preserve_peaks(&x, &y, false, false, 1000);
+        assert!(dec.len() <= 1002);
+        let max_y = dec.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        let min_y = dec.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        assert!((max_y - 123.45).abs() < 1e-12);
+        assert!((min_y + 98.76).abs() < 1e-12);
     }
 }

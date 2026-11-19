@@ -1,6 +1,7 @@
 use crate::theme::{self, Palette};
 use egui::Color32;
-use egui_plot::{Corner, Legend, Line, LineStyle, Plot, PlotPoint, PlotPoints};
+use egui_plot::{Corner, Legend, Line, LineStyle, Plot, PlotBounds, PlotPoint, PlotPoints, Points, VLine};
+use std::collections::BTreeMap;
 use vna_core::{
     traces::{self, PowerDisplay, TraceKind, ValueMode, XAxisUnit},
     vc,
@@ -38,11 +39,46 @@ pub const VALUE_MODES: &[(ValueMode, &str)] = &[
 
 pub const INTEGRATION_LABELS: &[&str] = &["原始", "1次积分", "2次积分", "1次微分", "2次微分"];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StrokeKind {
+    Solid,
+    Dashed,
+    Dotted,
+}
+
+#[derive(Clone)]
+pub struct CurveStyleOverride {
+    pub alias: String,
+    pub hidden: bool,
+    pub color: Option<Color32>,
+    pub width: f32,
+    pub stroke: StrokeKind,
+}
+
+impl Default for CurveStyleOverride {
+    fn default() -> Self {
+        Self {
+            alias: String::new(),
+            hidden: false,
+            color: None,
+            width: 1.8,
+            stroke: StrokeKind::Solid,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct OverlaySeries {
     pub label: String,
     pub x: Vec<f64>,
     pub y: Vec<f64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MarkerPickMode {
+    None,
+    PickA,
+    PickB,
 }
 
 #[derive(Clone)]
@@ -60,6 +96,20 @@ pub struct PlotPanelState {
     pub overlays: Vec<OverlaySeries>,
     pub show_overlays: bool,
     pub reset_view_once: bool,
+    // A/B markers stored in displayed linear/physical coordinates (not log10)
+    pub marker_a: Option<[f64; 2]>,
+    pub marker_b: Option<[f64; 2]>,
+    pub marker_pick: MarkerPickMode,
+    // Manual axis bounds
+    pub manual_x: bool,
+    pub manual_x_min: f64,
+    pub manual_x_max: f64,
+    pub manual_y: bool,
+    pub manual_y_min: f64,
+    pub manual_y_max: f64,
+    pub apply_bounds_once: bool,
+    // Per-curve visual customization
+    pub styles: BTreeMap<String, CurveStyleOverride>,
 }
 
 impl PlotPanelState {
@@ -84,20 +134,33 @@ impl PlotPanelState {
             overlays: Vec::new(),
             show_overlays: true,
             reset_view_once: false,
+            marker_a: None,
+            marker_b: None,
+            marker_pick: MarkerPickMode::None,
+            manual_x: false,
+            manual_x_min: 0.0,
+            manual_x_max: 1000.0,
+            manual_y: false,
+            manual_y_min: -10.0,
+            manual_y_max: 10.0,
+            apply_bounds_once: false,
+            styles: BTreeMap::new(),
         }
     }
 }
 
 pub struct DisplaySeries {
+    pub key: String,
     pub label: String,
     pub x: Vec<f64>,
     pub y: Vec<f64>,
     pub color: Color32,
-    pub dashed: bool,
+    pub stroke: StrokeKind,
     pub width: f32,
+    pub is_reference: bool,
 }
 
-fn format_eng(v: f64) -> String {
+pub fn format_eng(v: f64) -> String {
     if !v.is_finite() {
         return "NaN".into();
     }
@@ -116,7 +179,7 @@ fn format_eng(v: f64) -> String {
 }
 
 /// Min-max peak-preserving decimation so 1M+ sample curves render at 60fps without losing spikes.
-fn decimate_preserve_peaks(x: &[f64], y: &[f64], log_x: bool, log_y: bool, max_points: usize) -> Vec<[f64; 2]> {
+pub fn decimate_preserve_peaks(x: &[f64], y: &[f64], log_x: bool, log_y: bool, max_points: usize) -> Vec<[f64; 2]> {
     let n = x.len().min(y.len());
     let mut valid: Vec<[f64; 2]> = Vec::with_capacity(n.min(max_points + 8));
     let transform = |xv: f64, yv: f64| -> Option<[f64; 2]> {
@@ -182,11 +245,7 @@ fn decimate_preserve_peaks(x: &[f64], y: &[f64], log_x: bool, log_y: bool, max_p
     valid
 }
 
-fn workspace_curve_series(
-    curve: &WorkspaceCurve,
-    panel: &PlotPanelState,
-    color: Color32,
-) -> DisplaySeries {
+fn workspace_curve_series(curve: &WorkspaceCurve, panel: &PlotPanelState, color: Color32) -> DisplaySeries {
     let display = PowerDisplay {
         mode: panel.value_mode,
         integration_index: panel.integration_index,
@@ -194,6 +253,7 @@ fn workspace_curve_series(
     };
     let choices = XAxisUnit::choices(curve.trace);
     let x_unit = panel.x_unit.effective(choices);
+    let key = format!("ws#{}", curve.id);
     match &curve.data {
         CurveData::Real { x, y } => {
             let xs: Vec<f64> = x.iter().map(|&v| x_unit.display(v)).collect();
@@ -217,6 +277,7 @@ fn workspace_curve_series(
                 ys
             };
             DisplaySeries {
+                key,
                 label: if curve.unit.is_empty() {
                     curve.name.clone()
                 } else {
@@ -225,8 +286,9 @@ fn workspace_curve_series(
                 x: xs,
                 y: ys,
                 color,
-                dashed: false,
+                stroke: StrokeKind::Solid,
                 width: 1.8,
+                is_reference: false,
             }
         }
         CurveData::Complex { x, y } => {
@@ -236,17 +298,20 @@ fn workspace_curve_series(
                 .collect();
             if traces::is_nyquist(curve.trace, panel.value_mode) {
                 DisplaySeries {
+                    key,
                     label: format!("{} (Nyquist)", curve.name),
                     x: complex.iter().map(|c| c.re).collect(),
                     y: complex.iter().map(|c| c.im).collect(),
                     color,
-                    dashed: false,
+                    stroke: StrokeKind::Solid,
                     width: 1.8,
+                    is_reference: false,
                 }
             } else {
                 let ys = traces::spectral_values(curve.trace, x, &complex, &display);
                 let xs: Vec<f64> = x.iter().map(|&v| x_unit.display(v)).collect();
                 DisplaySeries {
+                    key,
                     label: if curve.unit.is_empty() {
                         curve.name.clone()
                     } else {
@@ -255,8 +320,9 @@ fn workspace_curve_series(
                     x: xs,
                     y: ys,
                     color,
-                    dashed: false,
+                    stroke: StrokeKind::Solid,
                     width: 1.8,
+                    is_reference: false,
                 }
             }
         }
@@ -269,8 +335,9 @@ pub fn collect_series(
     slot: PlotSlot,
     visible_channels: &[bool],
     dark: bool,
-) -> (Vec<DisplaySeries>, String, String) {
+) -> (Vec<DisplaySeries>, String, String, Vec<String>) {
     let mut series = Vec::new();
+    let mut available_channels = Vec::new();
     let choices = XAxisUnit::choices(panel.trace);
     let x_unit = panel.x_unit.effective(choices);
     let mut x_label = if traces::is_nyquist(panel.trace, panel.value_mode) {
@@ -313,7 +380,7 @@ pub fn collect_series(
                 series.push(workspace_curve_series(curve, panel, theme::trace_color(idx, dark)));
             }
         }
-        return (series, x_label, y_label);
+        return (series, x_label, y_label, available_channels);
     }
 
     // 2) Log plot if assigned to this slot
@@ -325,7 +392,7 @@ pub fn collect_series(
         for (idx, curve) in log.curves.iter().enumerate() {
             series.push(workspace_curve_series(curve, panel, theme::trace_color(idx, dark)));
         }
-        return (series, "样本 / 时间".into(), y_label);
+        return (series, "样本 / 时间".into(), y_label, available_channels);
     }
 
     let display = PowerDisplay {
@@ -336,6 +403,7 @@ pub fn collect_series(
 
     // 3) Offline analysis result (VIanalysis)
     if let Some(analysis) = &snapshot.analysis {
+        available_channels = analysis.channels.iter().map(|c| c.name.clone()).collect();
         if panel.trace == TraceKind::Xy {
             let x_ch = panel.xy_channel.min(analysis.channels.len().saturating_sub(1));
             if let Some(base) = analysis.channels.get(x_ch) {
@@ -346,12 +414,14 @@ pub fn collect_series(
                     }
                     let curve = traces::paired_time_curve(&base.time, &ch.time, 1.0, 1.0, ValueMode::Real, ValueMode::Real);
                     series.push(DisplaySeries {
+                        key: format!("xy_{i}"),
                         label: format!("{} vs {}", ch.name, base.name),
                         x: curve.x,
                         y: curve.y,
                         color: theme::trace_color(i, dark),
-                        dashed: false,
+                        stroke: StrokeKind::Solid,
                         width: 1.7,
+                        is_reference: false,
                     });
                 }
             }
@@ -374,16 +444,19 @@ pub fn collect_series(
                         _ => &ch.fft,
                     };
                     series.push(DisplaySeries {
+                        key: format!("ch_{i}"),
                         label: format!("{} (Nyquist)", ch.name),
                         x: complex.iter().map(|c| c.re).collect(),
                         y: complex.iter().map(|c| c.im).collect(),
                         color: theme::trace_color(i, dark),
-                        dashed: false,
+                        stroke: StrokeKind::Solid,
                         width: 1.7,
+                        is_reference: false,
                     });
                 } else if let Ok(curve) = analysis.curve(i, panel.trace, &display) {
                     let xs: Vec<f64> = curve.x.iter().map(|&v| x_unit.display(v)).collect();
                     series.push(DisplaySeries {
+                        key: format!("ch_{i}"),
                         label: if ch.unit.is_empty() {
                             ch.name.clone()
                         } else {
@@ -392,14 +465,16 @@ pub fn collect_series(
                         x: xs,
                         y: curve.y,
                         color: theme::trace_color(i, dark),
-                        dashed: false,
+                        stroke: StrokeKind::Solid,
                         width: 1.7,
+                        is_reference: false,
                     });
                 }
             }
         }
     } else if let Some(meas) = &snapshot.measurement {
         // 4) Live acquisition / measurement (PythonVNATest)
+        available_channels = meas.channel_names.clone();
         let fs = meas.sample_rate.max(1.0);
         let n_time = snapshot.time.first().map_or(0, Vec::len);
         let time_axis: Vec<f64> = (0..n_time).map(|k| x_unit.display(k as f64 / fs)).collect();
@@ -416,12 +491,14 @@ pub fn collect_series(
                 let name = snapshot.channels.get(i).cloned().unwrap_or_else(|| format!("ch{i}"));
                 let curve = traces::paired_time_curve(&snapshot.time[x_ch], ys, 1.0, 1.0, ValueMode::Real, ValueMode::Real);
                 series.push(DisplaySeries {
+                    key: format!("xy_{i}"),
                     label: format!("{name} vs {x_name}"),
                     x: curve.x,
                     y: curve.y,
                     color: theme::trace_color(i, dark),
-                    dashed: false,
+                    stroke: StrokeKind::Solid,
                     width: 1.7,
+                    is_reference: false,
                 });
             }
         } else {
@@ -434,17 +511,20 @@ pub fn collect_series(
                 let unit = ch_cfg.map_or("V", |c| c.engineering_unit.as_str());
                 let label_name = ch_cfg.map_or(name.as_str(), |c| c.display_name());
                 let color = theme::trace_color(i, dark);
+                let key = format!("live_{i}");
                 match panel.trace {
                     TraceKind::Time => {
                         if let Some(samples) = snapshot.time.get(i) {
                             let ys: Vec<f64> = samples.iter().map(|&v| v * eu).collect();
                             series.push(DisplaySeries {
+                                key,
                                 label: format!("{label_name} [{unit}]"),
                                 x: time_axis.clone(),
                                 y: ys,
                                 color,
-                                dashed: false,
+                                stroke: StrokeKind::Solid,
                                 width: 1.7,
+                                is_reference: false,
                             });
                         }
                     }
@@ -463,12 +543,14 @@ pub fn collect_series(
                                 })
                                 .collect();
                             series.push(DisplaySeries {
+                                key,
                                 label: format!("{label_name} [{unit}]"),
                                 x: freq_axis.clone(),
                                 y: ys,
                                 color,
-                                dashed: false,
+                                stroke: StrokeKind::Solid,
                                 width: 1.7,
+                                is_reference: false,
                             });
                         }
                     }
@@ -477,12 +559,14 @@ pub fn collect_series(
                             let scaled: Vec<_> = fft.iter().map(|&c| c * eu).collect();
                             let ys = traces::spectral_values(TraceKind::Fft, &meas.frequencies, &scaled, &display);
                             series.push(DisplaySeries {
+                                key,
                                 label: format!("{label_name} [{unit}]"),
                                 x: freq_axis.clone(),
                                 y: ys,
                                 color,
-                                dashed: false,
+                                stroke: StrokeKind::Solid,
                                 width: 1.7,
+                                is_reference: false,
                             });
                         }
                     }
@@ -490,22 +574,26 @@ pub fn collect_series(
                         if let Some(frf) = meas.frf.get(i) {
                             if traces::is_nyquist(TraceKind::Frf, panel.value_mode) {
                                 series.push(DisplaySeries {
+                                    key,
                                     label: format!("{label_name} (Nyquist)"),
                                     x: frf.iter().map(|c| c.re).collect(),
                                     y: frf.iter().map(|c| c.im).collect(),
                                     color,
-                                    dashed: false,
+                                    stroke: StrokeKind::Solid,
                                     width: 1.7,
+                                    is_reference: false,
                                 });
                             } else {
                                 let ys = traces::spectral_values(TraceKind::Frf, &meas.frequencies, frf, &display);
                                 series.push(DisplaySeries {
+                                    key,
                                     label: format!("{label_name} FRF"),
                                     x: freq_axis.clone(),
                                     y: ys,
                                     color,
-                                    dashed: false,
+                                    stroke: StrokeKind::Solid,
                                     width: 1.7,
+                                    is_reference: false,
                                 });
                             }
                         }
@@ -513,12 +601,14 @@ pub fn collect_series(
                     TraceKind::Coherence => {
                         if let Some(coh) = meas.coherence.get(i) {
                             series.push(DisplaySeries {
+                                key,
                                 label: format!("{label_name} 相干"),
                                 x: freq_axis.clone(),
                                 y: coh.clone(),
                                 color,
-                                dashed: false,
+                                stroke: StrokeKind::Solid,
                                 width: 1.7,
+                                is_reference: false,
                             });
                         }
                     }
@@ -526,12 +616,14 @@ pub fn collect_series(
                         if let Some(csd) = meas.cross_spectrum.get(i) {
                             let ys = traces::spectral_values(TraceKind::CrossSpectrum, &meas.frequencies, csd, &display);
                             series.push(DisplaySeries {
+                                key,
                                 label: format!("{label_name} 互谱"),
                                 x: freq_axis.clone(),
                                 y: ys,
                                 color,
-                                dashed: false,
+                                stroke: StrokeKind::Solid,
                                 width: 1.7,
+                                is_reference: false,
                             });
                         }
                     }
@@ -540,12 +632,14 @@ pub fn collect_series(
                             let scaled: Vec<f64> = psd.iter().map(|&v| v * eu * eu).collect();
                             let c = vna_core::ground::cumulative(&meas.frequencies, &scaled);
                             series.push(DisplaySeries {
+                                key,
                                 label: format!("{label_name} 3σ"),
                                 x: c.x.iter().map(|&f| x_unit.display(f)).collect(),
                                 y: c.y,
                                 color,
-                                dashed: false,
+                                stroke: StrokeKind::Solid,
                                 width: 1.7,
+                                is_reference: false,
                             });
                         }
                     }
@@ -555,24 +649,28 @@ pub fn collect_series(
                             let rbw = meas.frequencies.windows(2).next().map_or(1.0, |w| (w[1] - w[0]).abs().max(1e-9));
                             let c = vna_core::ground::third_octave_velocity(&meas.frequencies, &scaled, rbw);
                             series.push(DisplaySeries {
+                                key,
                                 label: format!("{label_name} 1/3 Oct"),
                                 x: c.x.iter().map(|&f| x_unit.display(f)).collect(),
                                 y: c.y,
                                 color,
-                                dashed: false,
+                                stroke: StrokeKind::Solid,
                                 width: 1.7,
+                                is_reference: false,
                             });
                         }
                     }
                     _ => {
                         if let Some(psd) = meas.psd.get(i) {
                             series.push(DisplaySeries {
-                                label: format!("{label_name}"),
+                                key,
+                                label: label_name.to_string(),
                                 x: freq_axis.clone(),
                                 y: psd.clone(),
                                 color,
-                                dashed: false,
+                                stroke: StrokeKind::Solid,
                                 width: 1.7,
+                                is_reference: false,
                             });
                         }
                     }
@@ -587,12 +685,14 @@ pub fn collect_series(
             if panel.show_vc[idx] {
                 let curve = level.velocity();
                 series.push(DisplaySeries {
+                    key: format!("vc_{idx}"),
                     label: level.name().to_string(),
                     x: curve.x.iter().map(|&f| x_unit.display(f)).collect(),
                     y: curve.y,
                     color: theme::vc_color(idx),
-                    dashed: true,
+                    stroke: StrokeKind::Dashed,
                     width: 1.5,
+                    is_reference: true,
                 });
             }
         }
@@ -602,39 +702,49 @@ pub fn collect_series(
     if panel.show_overlays {
         for (idx, ov) in panel.overlays.iter().enumerate() {
             let base = theme::trace_color(idx, dark);
-            let faded = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 155);
+            let faded = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 160);
             series.push(DisplaySeries {
+                key: format!("ov_{idx}"),
                 label: format!("[叠加] {}", ov.label),
                 x: ov.x.clone(),
                 y: ov.y.clone(),
                 color: faded,
-                dashed: true,
+                stroke: StrokeKind::Dashed,
                 width: 1.35,
+                is_reference: true,
             });
         }
     }
 
-    (series, x_label, y_label)
+    (series, x_label, y_label, available_channels)
 }
 
-fn export_series_csv(series: &[DisplaySeries], x_label: &str) -> Result<Option<std::path::PathBuf>, String> {
-    if series.is_empty() {
-        return Err("当前图窗没有可导出的曲线".into());
+fn export_series_csv(series: &[DisplaySeries], styles: &BTreeMap<String, CurveStyleOverride>, x_label: &str) -> Result<Option<std::path::PathBuf>, String> {
+    let visible: Vec<&DisplaySeries> = series
+        .iter()
+        .filter(|s| !styles.get(&s.key).map_or(false, |st| st.hidden))
+        .collect();
+    if visible.is_empty() {
+        return Err("当前图窗没有可导出的可见曲线".into());
     }
     let Some(path) = crate::dialogs::save_file("导出当前图窗曲线 CSV", "plot_curves.csv", "csv", crate::dialogs::CSV_FILTERS) else {
         return Ok(None);
     };
     let mut writer = csv::Writer::from_path(&path).map_err(|e| e.to_string())?;
     let mut header = Vec::new();
-    for s in series {
-        header.push(format!("{}_x ({})", s.label, x_label));
-        header.push(format!("{}_y", s.label));
+    for s in &visible {
+        let name = styles
+            .get(&s.key)
+            .filter(|st| !st.alias.trim().is_empty())
+            .map_or(s.label.as_str(), |st| st.alias.trim());
+        header.push(format!("{name}_x ({x_label})"));
+        header.push(format!("{name}_y"));
     }
     writer.write_record(&header).map_err(|e| e.to_string())?;
-    let max_len = series.iter().map(|s| s.x.len().min(s.y.len())).max().unwrap_or(0);
+    let max_len = visible.iter().map(|s| s.x.len().min(s.y.len())).max().unwrap_or(0);
     for row in 0..max_len {
-        let mut rec = Vec::with_capacity(series.len() * 2);
-        for s in series {
+        let mut rec = Vec::with_capacity(visible.len() * 2);
+        for s in &visible {
             if row < s.x.len().min(s.y.len()) {
                 rec.push(format!("{}", s.x[row]));
                 rec.push(format!("{}", s.y[row]));
@@ -649,6 +759,44 @@ fn export_series_csv(series: &[DisplaySeries], x_label: &str) -> Result<Option<s
     Ok(Some(path))
 }
 
+fn nearest_point_on_series(series: &[DisplaySeries], styles: &BTreeMap<String, CurveStyleOverride>, x_target: f64, y_target: f64) -> [f64; 2] {
+    let mut best: Option<(f64, [f64; 2])> = None;
+    for s in series {
+        if styles.get(&s.key).map_or(false, |st| st.hidden) || s.x.is_empty() {
+            continue;
+        }
+        let n = s.x.len().min(s.y.len());
+        // Sample-order scan for nearest X (or 2D for non-monotonic XY)
+        let monotonic = n >= 2 && s.x[1] > s.x[0] && s.x[n - 1] > s.x[0];
+        if monotonic {
+            let idx = s.x.partition_point(|&v| v < x_target);
+            for cand in [idx.saturating_sub(1), idx.min(n - 1)] {
+                let xv = s.x[cand];
+                let yv = s.y[cand];
+                if xv.is_finite() && yv.is_finite() {
+                    let dist = (xv - x_target).hypot(yv - y_target);
+                    if best.map_or(true, |(d, _)| dist < d) {
+                        best = Some((dist, [xv, yv]));
+                    }
+                }
+            }
+        } else {
+            let stride = (n / 2000).max(1);
+            for i in (0..n).step_by(stride) {
+                let xv = s.x[i];
+                let yv = s.y[i];
+                if xv.is_finite() && yv.is_finite() {
+                    let dist = (xv - x_target).hypot(yv - y_target);
+                    if best.map_or(true, |(d, _)| dist < d) {
+                        best = Some((dist, [xv, yv]));
+                    }
+                }
+            }
+        }
+    }
+    best.map_or([x_target, y_target], |(_, pt)| pt)
+}
+
 pub fn render_plot_panel(
     ui: &mut egui::Ui,
     panel: &mut PlotPanelState,
@@ -657,12 +805,13 @@ pub fn render_plot_panel(
     visible_channels: &[bool],
     p: Palette,
     height: f32,
+    link_x_group: Option<egui::Id>,
     status_toast: &mut Option<String>,
 ) {
-    let (series, x_label, y_label) = collect_series(snapshot, panel, slot, visible_channels, p.dark);
+    let (series, x_label, y_label, available_channels) = collect_series(snapshot, panel, slot, visible_channels, p.dark);
 
     theme::card_frame(p).show(ui, |ui| {
-        // Compact header toolbar for this plot
+        // Primary toolbar
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(panel.title).strong().color(p.accent));
             ui.separator();
@@ -673,7 +822,7 @@ pub fn render_plot_panel(
                 .map_or("时域波形", |(_, l)| *l);
             egui::ComboBox::from_id_source((panel.id, "trace"))
                 .selected_text(trace_name)
-                .width(126.0)
+                .width(124.0)
                 .show_ui(ui, |ui| {
                     for &(kind, label) in ALL_TRACES {
                         if ui.selectable_value(&mut panel.trace, kind, label).changed() {
@@ -683,10 +832,24 @@ pub fn render_plot_panel(
                                 TraceKind::Psd | TraceKind::Autospectrum => ValueMode::Power,
                                 _ => ValueMode::Linear,
                             };
+                            panel.marker_a = None;
+                            panel.marker_b = None;
                             panel.reset_view_once = true;
                         }
                     }
                 });
+
+            if panel.trace == TraceKind::Xy && !available_channels.is_empty() {
+                let x_idx = panel.xy_channel.min(available_channels.len() - 1);
+                egui::ComboBox::from_id_source((panel.id, "xy_ch"))
+                    .selected_text(format!("X: {}", available_channels[x_idx]))
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        for (idx, name) in available_channels.iter().enumerate() {
+                            ui.selectable_value(&mut panel.xy_channel, idx, name);
+                        }
+                    });
+            }
 
             let mode_name = VALUE_MODES
                 .iter()
@@ -694,7 +857,7 @@ pub fn render_plot_panel(
                 .map_or("线性", |(_, l)| *l);
             egui::ComboBox::from_id_source((panel.id, "mode"))
                 .selected_text(mode_name)
-                .width(86.0)
+                .width(84.0)
                 .show_ui(ui, |ui| {
                     for &(m, label) in VALUE_MODES {
                         if ui.selectable_value(&mut panel.value_mode, m, label).changed() {
@@ -709,7 +872,7 @@ pub fn render_plot_panel(
                 let cur_label = choices.iter().find(|(u, _)| *u == effective).map_or("s", |(_, l)| *l);
                 egui::ComboBox::from_id_source((panel.id, "xunit"))
                     .selected_text(cur_label)
-                    .width(56.0)
+                    .width(52.0)
                     .show_ui(ui, |ui| {
                         for &(u, label) in choices {
                             if ui.selectable_value(&mut panel.x_unit, u, label).changed() {
@@ -726,7 +889,7 @@ pub fn render_plot_panel(
                     .unwrap_or("原始");
                 egui::ComboBox::from_id_source((panel.id, "integ"))
                     .selected_text(cur)
-                    .width(74.0)
+                    .width(70.0)
                     .show_ui(ui, |ui| {
                         for (idx, &label) in INTEGRATION_LABELS.iter().enumerate() {
                             ui.selectable_value(&mut panel.integration_index, idx + 1, label);
@@ -743,23 +906,118 @@ pub fn render_plot_panel(
                 panel.reset_view_once = true;
             }
 
+            // A/B marker buttons
+            ui.separator();
+            let pick_a = panel.marker_pick == MarkerPickMode::PickA;
+            if ui.selectable_label(pick_a, "标 A").on_hover_text("激活后单击图窗放置 A 标记").clicked() {
+                panel.marker_pick = if pick_a { MarkerPickMode::None } else { MarkerPickMode::PickA };
+            }
+            let pick_b = panel.marker_pick == MarkerPickMode::PickB;
+            if ui.selectable_label(pick_b, "标 B").on_hover_text("激活后单击图窗放置 B 标记").clicked() {
+                panel.marker_pick = if pick_b { MarkerPickMode::None } else { MarkerPickMode::PickB };
+            }
+            if panel.marker_a.is_some() || panel.marker_b.is_some() {
+                if ui.small_button("清标记").clicked() {
+                    panel.marker_a = None;
+                    panel.marker_b = None;
+                    panel.marker_pick = MarkerPickMode::None;
+                }
+            }
+
             if panel.trace == TraceKind::ThirdOctave {
-                ui.menu_button("VC 参考线", |ui| {
+                ui.menu_button("VC 参考", |ui| {
                     for (idx, level) in vc::LEVELS.iter().enumerate() {
                         ui.checkbox(&mut panel.show_vc[idx], level.name());
                     }
                 });
             }
 
+            // Axis range menu
+            ui.menu_button("范围", |ui| {
+                ui.checkbox(&mut panel.manual_x, "手动横轴范围");
+                ui.horizontal(|ui| {
+                    ui.add_enabled(panel.manual_x, egui::DragValue::new(&mut panel.manual_x_min).prefix("X起 "));
+                    ui.add_enabled(panel.manual_x, egui::DragValue::new(&mut panel.manual_x_max).prefix("X止 "));
+                });
+                ui.checkbox(&mut panel.manual_y, "手动纵轴范围");
+                ui.horizontal(|ui| {
+                    ui.add_enabled(panel.manual_y, egui::DragValue::new(&mut panel.manual_y_min).prefix("Y起 "));
+                    ui.add_enabled(panel.manual_y, egui::DragValue::new(&mut panel.manual_y_max).prefix("Y止 "));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("应用范围").clicked() {
+                        panel.apply_bounds_once = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("恢复自动").clicked() {
+                        panel.manual_x = false;
+                        panel.manual_y = false;
+                        panel.reset_view_once = true;
+                        ui.close_menu();
+                    }
+                });
+            });
+
+            // Per-curve style manager
+            if !series.is_empty() {
+                ui.menu_button("曲线样式", |ui| {
+                    ui.set_min_width(340.0);
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        for s in &series {
+                            let entry = panel.styles.entry(s.key.clone()).or_insert_with(|| CurveStyleOverride {
+                                alias: String::new(),
+                                hidden: false,
+                                color: Some(s.color),
+                                width: s.width,
+                                stroke: s.stroke,
+                            });
+                            ui.horizontal(|ui| {
+                                let mut visible = !entry.hidden;
+                                if ui.checkbox(&mut visible, "").changed() {
+                                    entry.hidden = !visible;
+                                }
+                                let mut c = entry.color.unwrap_or(s.color);
+                                if ui.color_edit_button_srgba(&mut c).changed() {
+                                    entry.color = Some(c);
+                                }
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut entry.alias)
+                                        .desired_width(120.0)
+                                        .hint_text(&s.label),
+                                );
+                                ui.add(egui::DragValue::new(&mut entry.width).speed(0.1).clamp_range(0.5..=5.0).suffix("px"));
+                                egui::ComboBox::from_id_source((panel.id, "st", &s.key))
+                                    .width(56.0)
+                                    .selected_text(match entry.stroke {
+                                        StrokeKind::Solid => "实线",
+                                        StrokeKind::Dashed => "虚线",
+                                        StrokeKind::Dotted => "点线",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut entry.stroke, StrokeKind::Solid, "实线");
+                                        ui.selectable_value(&mut entry.stroke, StrokeKind::Dashed, "虚线");
+                                        ui.selectable_value(&mut entry.stroke, StrokeKind::Dotted, "点线");
+                                    });
+                            });
+                        }
+                    });
+                    if ui.small_button("重置全部样式").clicked() {
+                        panel.styles.clear();
+                    }
+                });
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("导出 CSV").clicked() {
-                    match export_series_csv(&series, &x_label) {
+                    match export_series_csv(&series, &panel.styles, &x_label) {
                         Ok(Some(path)) => *status_toast = Some(format!("已导出曲线 CSV：{}", path.display())),
                         Ok(None) => {}
                         Err(e) => *status_toast = Some(format!("导出失败：{e}")),
                     }
                 }
                 if ui.small_button("自适应").on_hover_text("双击图窗也可重置坐标范围").clicked() {
+                    panel.manual_x = false;
+                    panel.manual_y = false;
                     panel.reset_view_once = true;
                 }
                 if !panel.overlays.is_empty() {
@@ -770,7 +1028,7 @@ pub fn render_plot_panel(
                 }
                 if ui.small_button("捕获叠加").on_hover_text("将当前图窗曲线固定为虚线参考对比").clicked() {
                     for s in &series {
-                        if !s.dashed {
+                        if !s.is_reference && !panel.styles.get(&s.key).map_or(false, |st| st.hidden) {
                             if panel.overlays.len() >= 6 {
                                 panel.overlays.remove(0);
                             }
@@ -785,6 +1043,58 @@ pub fn render_plot_panel(
             });
         });
 
+        // A/B marker readout strip (only consumes space when markers exist or picking active)
+        let mut extra_bar = 0.0;
+        if panel.marker_a.is_some() || panel.marker_b.is_some() || panel.marker_pick != MarkerPickMode::None {
+            extra_bar = 22.0;
+            ui.horizontal_wrapped(|ui| {
+                if panel.marker_pick != MarkerPickMode::None {
+                    let msg = if panel.marker_pick == MarkerPickMode::PickA {
+                        "单击图窗放置标记 A"
+                    } else {
+                        "单击图窗放置标记 B"
+                    };
+                    theme::pill_badge(ui, msg, p.warning, Color32::WHITE);
+                }
+                if let Some(a) = panel.marker_a {
+                    theme::pill_badge(
+                        ui,
+                        &format!("A: ({}, {})", format_eng(a[0]), format_eng(a[1])),
+                        Color32::from_rgb(0xC9, 0x85, 0x1F),
+                        Color32::WHITE,
+                    );
+                }
+                if let Some(b) = panel.marker_b {
+                    theme::pill_badge(
+                        ui,
+                        &format!("B: ({}, {})", format_eng(b[0]), format_eng(b[1])),
+                        p.accent,
+                        Color32::WHITE,
+                    );
+                }
+                if let (Some(a), Some(b)) = (panel.marker_a, panel.marker_b) {
+                    let dx = b[0] - a[0];
+                    let dy = b[1] - a[1];
+                    let ratio_str = if a[1].abs() > 1e-30 {
+                        format!(" · B/A={:.3}", b[1] / a[1])
+                    } else {
+                        String::new()
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "B−A: ΔX={} · ΔY={}{}",
+                            format_eng(dx),
+                            format_eng(dy),
+                            ratio_str
+                        ))
+                        .strong()
+                        .size(11.5)
+                        .color(p.text),
+                    );
+                }
+            });
+        }
+
         ui.add_space(4.0);
 
         let log_x = panel.log_x;
@@ -792,7 +1102,7 @@ pub fn render_plot_panel(
         let xl = x_label.clone();
         let yl = y_label.clone();
 
-        let plot_height = (height - 46.0).max(150.0);
+        let plot_height = (height - 46.0 - extra_bar).max(145.0);
         let mut plot = Plot::new(panel.id)
             .height(plot_height)
             .legend(Legend::default().position(Corner::RightTop))
@@ -822,26 +1132,100 @@ pub fn render_plot_panel(
                 }
             });
 
+        if let Some(group) = link_x_group {
+            plot = plot.link_axis(group, true, false).link_cursor(group, true, false);
+        }
         if panel.reset_view_once {
             plot = plot.reset();
             panel.reset_view_once = false;
         }
 
+        let mut clicked_coord: Option<[f64; 2]> = None;
+
         plot.show(ui, |plot_ui| {
+            if panel.apply_bounds_once {
+                let cur = plot_ui.plot_bounds();
+                let mut min = cur.min();
+                let mut max = cur.max();
+                if panel.manual_x && panel.manual_x_max > panel.manual_x_min {
+                    min[0] = if log_x && panel.manual_x_min > 0.0 { panel.manual_x_min.log10() } else { panel.manual_x_min };
+                    max[0] = if log_x && panel.manual_x_max > 0.0 { panel.manual_x_max.log10() } else { panel.manual_x_max };
+                }
+                if panel.manual_y && panel.manual_y_max > panel.manual_y_min {
+                    min[1] = if log_y && panel.manual_y_min > 0.0 { panel.manual_y_min.log10() } else { panel.manual_y_min };
+                    max[1] = if log_y && panel.manual_y_max > 0.0 { panel.manual_y_max.log10() } else { panel.manual_y_max };
+                }
+                plot_ui.set_plot_bounds(PlotBounds::from_min_max(min, max));
+                panel.apply_bounds_once = false;
+            }
+
             for s in &series {
+                let style_override = panel.styles.get(&s.key);
+                if style_override.map_or(false, |st| st.hidden) {
+                    continue;
+                }
                 let pts = decimate_preserve_peaks(&s.x, &s.y, log_x, log_y, 6000);
                 if pts.is_empty() {
                     continue;
                 }
+                let name = style_override
+                    .filter(|st| !st.alias.trim().is_empty())
+                    .map_or(s.label.as_str(), |st| st.alias.trim());
+                let color = style_override.and_then(|st| st.color).unwrap_or(s.color);
+                let width = style_override.map_or(s.width, |st| st.width);
+                let stroke = style_override.map_or(s.stroke, |st| st.stroke);
+
                 let mut line = Line::new(PlotPoints::new(pts))
-                    .name(&s.label)
-                    .color(s.color)
-                    .width(s.width);
-                if s.dashed {
-                    line = line.style(LineStyle::Dashed { length: 8.0 });
-                }
+                    .name(name)
+                    .color(color)
+                    .width(width);
+                line = match stroke {
+                    StrokeKind::Solid => line,
+                    StrokeKind::Dashed => line.style(LineStyle::Dashed { length: 8.0 }),
+                    StrokeKind::Dotted => line.style(LineStyle::Dotted { spacing: 5.0 }),
+                };
                 plot_ui.line(line);
             }
+
+            // Render A/B markers
+            let to_plot = |pt: [f64; 2]| -> Option<[f64; 2]> {
+                let tx = if log_x { if pt[0] > 0.0 { pt[0].log10() } else { return None } } else { pt[0] };
+                let ty = if log_y { if pt[1] > 0.0 { pt[1].log10() } else { return None } } else { pt[1] };
+                Some([tx, ty])
+            };
+            if let Some(a) = panel.marker_a.and_then(to_plot) {
+                let col = Color32::from_rgb(0xC9, 0x85, 0x1F);
+                plot_ui.vline(VLine::new(a[0]).color(Color32::from_rgba_unmultiplied(201, 133, 31, 130)).style(LineStyle::Dashed { length: 5.0 }));
+                plot_ui.points(Points::new(vec![a]).name("标记 A").radius(6.0).color(col));
+            }
+            if let Some(b) = panel.marker_b.and_then(to_plot) {
+                let col = p.accent;
+                plot_ui.vline(VLine::new(b[0]).color(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 130)).style(LineStyle::Dashed { length: 5.0 }));
+                plot_ui.points(Points::new(vec![b]).name("标记 B").radius(6.0).color(col));
+            }
+
+            if panel.marker_pick != MarkerPickMode::None && plot_ui.response().clicked() {
+                if let Some(pos) = plot_ui.pointer_coordinate() {
+                    let rx = if log_x { 10.0_f64.powf(pos.x) } else { pos.x };
+                    let ry = if log_y { 10.0_f64.powf(pos.y) } else { pos.y };
+                    clicked_coord = Some([rx, ry]);
+                }
+            }
         });
+
+        if let Some([rx, ry]) = clicked_coord {
+            let snapped = nearest_point_on_series(&series, &panel.styles, rx, ry);
+            match panel.marker_pick {
+                MarkerPickMode::PickA => {
+                    panel.marker_a = Some(snapped);
+                    panel.marker_pick = MarkerPickMode::None;
+                }
+                MarkerPickMode::PickB => {
+                    panel.marker_b = Some(snapped);
+                    panel.marker_pick = MarkerPickMode::None;
+                }
+                MarkerPickMode::None => {}
+            }
+        }
     });
 }
