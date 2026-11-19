@@ -75,7 +75,7 @@ pub struct VnaEguiApp {
     first_frame_ms: Option<f64>,
     frames_painted: u64,
     closing: bool,
-    layout_fits: bool,
+    content_rect: egui::Rect,
 }
 
 const BACKENDS: &[(&str, &str)] = &[
@@ -138,8 +138,8 @@ impl VnaEguiApp {
             single_plot: false,
             link_x_axes: false,
             show_inspector: true,
-            upper: PlotPanelState::new("upper_plot", "上图 · 时域 / 主曲线", TraceKind::Time),
-            lower: PlotPanelState::new("lower_plot", "下图 · 频谱 / 传递特性", TraceKind::Psd),
+            upper: PlotPanelState::new("upper_plot", "上图", TraceKind::Time),
+            lower: PlotPanelState::new("lower_plot", "下图", TraceKind::Psd),
             visible_channels: vec![true; 64],
             analysis_opts: AnalysisOptions::default(),
             last_analysis_ptr: 0,
@@ -167,7 +167,7 @@ impl VnaEguiApp {
             first_frame_ms: None,
             frames_painted: 0,
             closing: false,
-            layout_fits: false,
+            content_rect: egui::Rect::NOTHING,
         }
     }
 
@@ -305,7 +305,8 @@ impl VnaEguiApp {
             "frontend": "egui",
             "first_paint_after_entry_ms": self.first_frame_ms,
             "frames_painted": self.frames_painted,
-            "main_layout_fits": self.layout_fits,
+            "main_layout_fits": ctx.screen_rect().expand(1.0).contains_rect(self.content_rect),
+            "content_rect": [self.content_rect.left(), self.content_rect.top(), self.content_rect.right(), self.content_rect.bottom()],
             "client_size_dip": [size.x, size.y],
             "dpi": ctx.pixels_per_point() * 96.0,
             "error": view.error,
@@ -1220,7 +1221,7 @@ impl eframe::App for VnaEguiApp {
         let first_frame = self.frames_painted == 0;
         self.frames_painted += 1;
         self.first_frame_ms.get_or_insert_with(|| self.entered.elapsed().as_secs_f64() * 1000.0);
-        self.layout_fits = ctx.screen_rect().expand(1.0).contains_rect(panel.inner);
+        self.content_rect = panel.inner;
         if self.startup_default_pending {
             self.startup_default_pending = false;
             if let Ok(directory) = acquisition_defaults::directory() {

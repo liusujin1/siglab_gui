@@ -813,6 +813,7 @@ pub fn render_plot_panel(
     let frame = theme::card_frame(p);
     let plot_bottom = ui.next_widget_position().y + height - frame.inner_margin.bottom - frame.stroke.width;
     frame.show(ui, |ui| {
+        let plot_width = ui.available_width().max(64.0);
         // Primary toolbar
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(panel.title).strong().color(p.accent));
@@ -840,18 +841,6 @@ pub fn render_plot_panel(
                         }
                     }
                 });
-
-            if panel.trace == TraceKind::Xy && !available_channels.is_empty() {
-                let x_idx = panel.xy_channel.min(available_channels.len() - 1);
-                egui::ComboBox::from_id_source((panel.id, "xy_ch"))
-                    .selected_text(format!("X: {}", available_channels[x_idx]))
-                    .width(96.0)
-                    .show_ui(ui, |ui| {
-                        for (idx, name) in available_channels.iter().enumerate() {
-                            ui.selectable_value(&mut panel.xy_channel, idx, name);
-                        }
-                    });
-            }
 
             let mode_name = VALUE_MODES
                 .iter()
@@ -884,6 +873,24 @@ pub fn render_plot_panel(
                     });
             }
 
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            if panel.trace == TraceKind::Xy && !available_channels.is_empty() {
+                let x_idx = panel.xy_channel.min(available_channels.len() - 1);
+                let name = &available_channels[x_idx];
+                let label: String = name.chars().take(12).collect();
+                let label = if label.len() < name.len() { format!("{label}…") } else { label };
+                let combo = egui::ComboBox::from_id_source((panel.id, "xy_ch"))
+                    .selected_text(format!("X: {label}"))
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        for (idx, name) in available_channels.iter().enumerate() {
+                            ui.selectable_value(&mut panel.xy_channel, idx, name);
+                        }
+                    });
+                combo.response.on_hover_text(name);
+            }
             if matches!(panel.trace, TraceKind::Fft | TraceKind::Frf | TraceKind::CrossSpectrum) {
                 let cur = INTEGRATION_LABELS
                     .get(panel.integration_index.saturating_sub(1))
@@ -1104,6 +1111,7 @@ pub fn render_plot_panel(
 
         let plot_height = (plot_bottom - ui.next_widget_position().y).max(64.0);
         let mut plot = Plot::new(panel.id)
+            .width(plot_width)
             .height(plot_height)
             .x_axis_label(if log_x { format!("{xl} (log10)") } else { xl.clone() })
             .y_axis_label(if log_y { format!("{yl} (log10)") } else { yl.clone() })
@@ -1130,7 +1138,7 @@ pub fn render_plot_panel(
                     format!("{name}\n{xl}: {}\n{yl}: {}", format_eng(real_x), format_eng(real_y))
                 }
             });
-        if ui.available_width() >= 560.0 && plot_height >= 180.0 {
+        if plot_width >= 560.0 && plot_height >= 180.0 {
             plot = plot.legend(Legend::default().position(Corner::RightTop));
         }
 
