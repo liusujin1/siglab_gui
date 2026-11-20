@@ -279,6 +279,11 @@ fn execute(product: vna_ui::Product, launch: fn(vna_ui::Options) -> Result<()>) 
         let request = serde_json::from_reader(std::fs::File::open(path)?)?;
         return emit(output, &serde_json::to_value(vna_core::curves::execute(&request)?)?);
     }
+    if let Some(path) = arg(&args, "--plot-interpolation") {
+        let (data, grid, log_y) = serde_json::from_reader(std::fs::File::open(path)?)?;
+        let curve = vna_core::resample::interpolate_plot(&data, grid, log_y)?;
+        return emit(output, &serde_json::json!({ "curve": curve }));
+    }
     if let Some(path) = arg(&args, "--workspace-batch") {
         let request = serde_json::from_reader(std::fs::File::open(path)?)?;
         return emit(output, &serde_json::to_value(vna_core::workspace::execute_batch(request)?)?);

@@ -1,6 +1,6 @@
 use crate::{
     acquisition_view::{self, AcquisitionViewState},
-    analysis_view::{self, IdeCalibrationDraft},
+    analysis_view::{self, ChannelEdit, IdeCalibrationDraft},
     dialogs,
     foundation_view,
     mimo_view::{self, MimoViewState},
@@ -73,8 +73,7 @@ pub struct VnaEguiApp {
     show_readme_panel: bool,
     test_selected_channel: usize,
     show_device_dialog: bool,
-    analysis_rename_edit: String,
-    analysis_factor_edit: String,
+    channel_edit: ChannelEdit,
     analysis_psd_source: usize,
     analysis_hold_plots: bool,
     single_plot: bool,
@@ -187,8 +186,7 @@ impl VnaEguiApp {
             show_readme_panel: false,
             test_selected_channel: 0,
             show_device_dialog: false,
-            analysis_rename_edit: String::new(),
-            analysis_factor_edit: "1".into(),
+            channel_edit: ChannelEdit::default(),
             analysis_psd_source: 0,
             analysis_hold_plots: false,
             single_plot: false,
@@ -235,9 +233,19 @@ impl VnaEguiApp {
         let mut previous_session = self.snapshot.session.clone();
         let previous_dataset = self.snapshot.dataset.clone();
         let previous_import = self.snapshot.imported.clone();
+        let previous_analysis = self.snapshot.analysis.clone();
         let previous_logs = [self.snapshot.log_upper.clone(), self.snapshot.log_lower.clone()];
         let previous_notes = std::mem::take(&mut self.snapshot.notes);
         self.snapshot = self.runtime.snapshot();
+        let new_source = match (&previous_dataset, &self.snapshot.dataset) {
+            (Some(previous), Some(current)) => !Arc::ptr_eq(previous, current),
+            (None, None) => match (&previous_import, &self.snapshot.imported) {
+                (Some(previous), Some(current)) => !Arc::ptr_eq(previous, current),
+                (None, None) => false,
+                _ => true,
+            },
+            _ => true,
+        };
         previous_session.notes.clone_from(&self.snapshot.session.notes);
         if self.snapshot.session != previous_session || self.frames_painted == 0 {
             self.session_draft = self.snapshot.session.clone();
@@ -282,14 +290,32 @@ impl VnaEguiApp {
                 if let Some(idx) = BACKENDS.iter().position(|(id, _)| *id == def.backend) {
                     self.backend_index = idx;
                 }
-                self.apply_display(&def.display);
+                self.apply_display(&def.display, true);
             }
+        }
+        let restored_project = self.snapshot.project_display.as_ref().is_some_and(|display| {
+            !self.project_display.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, display))
+        });
+        if self.product == Product::Analysis && !restored_project {
+            let new_analysis = self.snapshot.analysis.as_ref().is_some_and(|analysis| {
+                !previous_analysis.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, analysis))
+            });
+            let current_logs = [&self.snapshot.log_upper, &self.snapshot.log_lower];
+            let workspace_plots = [&self.snapshot.workspace_upper, &self.snapshot.workspace_lower];
+            let changed = std::array::from_fn(|slot| {
+                let new_log = current_logs[slot].as_ref().is_some_and(|current| {
+                    !previous_logs[slot].as_ref().is_some_and(|previous| Arc::ptr_eq(previous, current))
+                });
+                new_source || new_analysis || new_log || previous_session.ai_channels != self.snapshot.session.ai_channels
+                    || workspace_plots[slot] != &self.workspace_plots[slot]
+            });
+            self.prepare_replot(changed, previous_logs.each_ref().map(Option::is_some));
         }
         sync_workspace_plot(&mut self.upper, &self.snapshot.workspace_upper, &mut self.workspace_plots[0], &self.snapshot);
         sync_workspace_plot(&mut self.lower, &self.snapshot.workspace_lower, &mut self.workspace_plots[1], &self.snapshot);
         if let Some(display) = self.snapshot.project_display.clone() {
-            if !self.project_display.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, &display)) {
-                self.apply_display(&display);
+            if restored_project {
+                self.apply_display(&display, true);
                 self.modal_state.restore_project(self.snapshot.project_modal_draft.as_deref(), &self.snapshot);
                 self.foundation_state.restore(self.snapshot.foundation_report.as_deref());
                 self.workspace_state = WorkspaceViewState::default();
@@ -316,7 +342,7 @@ impl VnaEguiApp {
                         if let Some(trace) = self.snapshot.workspace_lower.first().and_then(|id| {
                             self.snapshot.workspace.curves.iter().find(|curve| curve.id == *id).map(|curve| curve.trace)
                         }) {
-                            self.lower = PlotPanelState::new(self.lower.id, self.lower.title, trace);
+                            self.lower.replace_trace(trace);
                             self.lower.show_vna_spectra = true;
                         }
                     }
@@ -326,19 +352,15 @@ impl VnaEguiApp {
                 }
             }
         }
-        for ((panel, previous), current) in [&mut self.upper, &mut self.lower].into_iter().zip(previous_logs)
-            .zip([self.snapshot.log_upper.as_ref(), self.snapshot.log_lower.as_ref()]) {
-            sync_log_plot(panel, previous.as_deref(), current.map(Arc::as_ref));
+        if !restored_project {
+            for ((panel, previous), current) in [&mut self.upper, &mut self.lower].into_iter().zip(previous_logs)
+                .zip([self.snapshot.log_upper.as_ref(), self.snapshot.log_lower.as_ref()]) {
+                if new_source {
+                    panel.cleared = false;
+                }
+                sync_log_plot(panel, previous.as_deref(), current.map(Arc::as_ref));
+            }
         }
-        let new_source = match (&previous_dataset, &self.snapshot.dataset) {
-            (Some(previous), Some(current)) => !Arc::ptr_eq(previous, current),
-            (None, None) => match (&previous_import, &self.snapshot.imported) {
-                (Some(previous), Some(current)) => !Arc::ptr_eq(previous, current),
-                (None, None) => false,
-                _ => true,
-            },
-            _ => true,
-        };
         if self.snapshot.notes != previous_notes || new_source {
             self.notes_draft = self.snapshot.notes.clone();
         }
@@ -347,9 +369,20 @@ impl VnaEguiApp {
         }
     }
 
-    fn apply_display(&mut self, display: &vna_formats::project::Display) {
+    fn prepare_replot(&mut self, changed: [bool; 2], was_log: [bool; 2]) {
+        for (slot, panel) in [&mut self.upper, &mut self.lower].into_iter().enumerate() {
+            if changed[slot] {
+                if let Err(error) = panel.before_replot(self.analysis_hold_plots, was_log[slot]) {
+                    self.status_toast = Some(error.to_string());
+                }
+            }
+        }
+    }
+
+    fn apply_display(&mut self, display: &vna_formats::project::Display, restore_hold: bool) {
         self.single_plot = display.single_plot;
         self.link_x_axes = display.link_x_axes;
+        if restore_hold { self.analysis_hold_plots = display.hold_plots; }
         self.dark = display.dark;
         let channels = if self.snapshot.channels.is_empty() {
             self.session_draft.ai_channels.iter().map(|channel| channel.name.clone()).collect()
@@ -368,7 +401,11 @@ impl VnaEguiApp {
         }
         for (slot, (panel, trace)) in [(&mut self.upper, display.top), (&mut self.lower, display.bottom)].into_iter().enumerate() {
             let view = &display.views[slot];
-            *panel = PlotPanelState::new(panel.id, panel.title, trace);
+            panel.replace_trace(trace);
+            if restore_hold {
+                panel.held_curves.clone_from(&view.held_curves);
+                panel.styles.clear();
+            }
             panel.value_mode = view.value_mode.or(display.value_mode).unwrap_or(panel.value_mode);
             [panel.log_x, panel.log_y] = view.log_axes;
             panel.x_unit = view.x_unit;
@@ -395,6 +432,8 @@ impl VnaEguiApp {
             panel.marker_b = view.markers[1].as_ref().map(|marker| [x_unit.display(marker.x), marker.y]);
             panel.annotations.clone_from(&view.annotations);
             panel.restore_ranges([view.x, view.y]);
+            panel.cleared = view.cleared;
+            panel.interpolation = view.interpolation;
             let levels = display.vc_levels_for_plot(view);
             for (enabled, level) in panel.show_vc.iter_mut().zip(vna_core::vc::LEVELS) {
                 *enabled = levels.contains(&level);
@@ -416,6 +455,7 @@ impl VnaEguiApp {
         display.dark = self.dark;
         display.single_plot = self.single_plot;
         display.link_x_axes = self.link_x_axes;
+        display.hold_plots = self.analysis_hold_plots;
         let channels: Vec<_> = if self.snapshot.channels.is_empty() {
             self.session_draft.ai_channels.iter().map(|channel| &channel.name).collect()
         } else {
@@ -452,8 +492,11 @@ impl VnaEguiApp {
             view.appearance = panel.appearance;
             view.cursor = panel.cursor;
             view.annotations.clone_from(&panel.annotations);
+            view.cleared = panel.cleared;
+            view.interpolation = panel.interpolation;
+            view.held_curves.clone_from(&panel.held_curves);
             view.markers = [panel.marker_a, panel.marker_b].map(|marker| marker.map(|[x, y]| {
-                vna_formats::project::Annotation { name: String::new(), x: panel.axis_unit().canonical(x), y }
+                vna_formats::project::Annotation { x: panel.axis_unit().canonical(x), y, ..Default::default() }
             }));
         }
         display.vc_levels = vna_core::vc::LEVELS.into_iter().zip(self.upper.show_vc.iter().zip(&self.lower.show_vc))
@@ -487,7 +530,7 @@ impl VnaEguiApp {
             vna_core::Error::Invalid("当前数据未保存 VNA 图形设置".into())
         })?;
         let profile = serde_json::from_value(value.clone())?;
-        self.apply_display(&display_from_legacy(profile, self.dark));
+        self.apply_display(&display_from_legacy(profile, self.dark), false);
         Ok(())
     }
 
@@ -570,6 +613,7 @@ impl VnaEguiApp {
             "bottom_trace": self.lower.trace,
             "single_plot": self.single_plot,
             "link_x_axes": self.link_x_axes,
+            "hold_plots": self.analysis_hold_plots,
             "visible_channels": view.channels.iter().enumerate()
                 .filter_map(|(index, name)| self.channel_visible(index, name).then_some(name)).collect::<Vec<_>>(),
             "plots": ([&self.upper, &self.lower].map(|panel| panel.smoke_report(plot::channels_for_plot(view, panel)))),
@@ -1308,14 +1352,16 @@ impl VnaEguiApp {
                         ui.horizontal(|ui| {
                             let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(9.0), egui::Sense::hover());
                             ui.painter().circle_filled(dot_rect.center(), 4.0, color);
-                            ui.checkbox(&mut self.visible_channels[i], format!("{} [{}]", ch.name, ch.unit));
+                            ui.checkbox(&mut self.visible_channels[i], format!("{} [{}]",
+                                plot::channel_label(&self.snapshot, &ch.name), ch.unit)).on_hover_text(&ch.name);
                         });
                     }
                 } else if let Some(dataset) = &self.snapshot.dataset {
                     ui.separator();
                     for (index, name) in dataset.channel_names.iter().enumerate() {
                         let unit = dataset.units.get(index).map_or("V", String::as_str);
-                        ui.checkbox(&mut self.visible_channels[index], format!("{name} [{unit}]"));
+                        ui.checkbox(&mut self.visible_channels[index], format!("{} [{unit}]",
+                            plot::channel_label(&self.snapshot, name))).on_hover_text(name);
                     }
                 }
             });
@@ -1346,12 +1392,8 @@ impl VnaEguiApp {
                 }
             }
 
-            ui.horizontal(|ui| {
-                ui.label("重命名");
-                ui.add(egui::TextEdit::singleline(&mut self.analysis_rename_edit).desired_width(84.0).hint_text("通道别名"));
-                ui.label("系数");
-                ui.add(egui::TextEdit::singleline(&mut self.analysis_factor_edit).desired_width(42.0));
-            });
+            self.channel_edit.render(ui, &self.snapshot, &self.visible_channels, &self.analysis_opts,
+                &self.runtime, &mut self.status_toast);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("全选").clicked() {
                     self.visible_channels.fill(true);
@@ -1444,20 +1486,33 @@ impl VnaEguiApp {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 let has_data = self.snapshot.analysis.is_some();
-                ui.add_enabled_ui(has_data && !self.snapshot.busy, |ui| {
+                let can_redraw = self.upper.cleared || self.lower.cleared;
+                ui.add_enabled_ui((has_data || can_redraw) && !self.snapshot.busy, |ui| {
                     if theme::primary_button(ui, "绘图", p).clicked() {
-                        self.runtime.request(Request::Analyze { options: self.analysis_opts.clone() });
-                        self.status_toast = Some("已提交后台重新计算并绘图…".into());
+                        self.upper.cleared = false;
+                        self.lower.cleared = false;
+                        if has_data {
+                            self.runtime.request(Request::Analyze { options: self.analysis_opts.clone() });
+                            self.status_toast = Some("已提交后台重新计算并绘图…".into());
+                        } else {
+                            self.prepare_replot([true; 2], [
+                                self.snapshot.log_upper.is_some(), self.snapshot.log_lower.is_some(),
+                            ]);
+                        }
                     }
                 });
                 let hold_txt = if self.analysis_hold_plots { "保持:开" } else { "保持:关" };
-                if ui.selectable_label(self.analysis_hold_plots, hold_txt).clicked() {
+                if ui.add_enabled(!self.snapshot.busy, egui::SelectableLabel::new(self.analysis_hold_plots, hold_txt)).clicked() {
                     self.analysis_hold_plots = !self.analysis_hold_plots;
+                    self.status_toast = Some(if self.analysis_hold_plots {
+                        "下一次绘图将保留当前曲线".into()
+                    } else {
+                        "下一次绘图将替换当前曲线".into()
+                    });
                 }
                 if ui.button("清空图像").clicked() {
-                    for slot in [PlotSlot::Upper, PlotSlot::Lower] {
-                        self.runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot }));
-                    }
+                    self.upper.clear_curves();
+                    self.lower.clear_curves();
                 }
                 if ui.add_enabled(self.snapshot.dataset.is_some(), egui::Button::new("导出数据")).clicked() {
                     let filters = if self.snapshot.analysis.is_none() {
@@ -2063,7 +2118,7 @@ fn sync_workspace_plot(panel: &mut PlotPanelState, ids: &[u64], previous: &mut V
     previous.clear();
     previous.extend_from_slice(ids);
     if let Some(curve) = ids.first().and_then(|id| state.workspace.curves.iter().find(|curve| curve.id == *id)) {
-        *panel = PlotPanelState::new(panel.id, panel.title, curve.trace);
+        panel.replace_trace(curve.trace);
         panel.reset_view_once = true;
     }
 }
@@ -2071,14 +2126,11 @@ fn sync_workspace_plot(panel: &mut PlotPanelState, ids: &[u64], previous: &mut V
 fn sync_log_plot(panel: &mut PlotPanelState, previous: Option<&LogPlot>, current: Option<&LogPlot>) {
     let Some(current) = current else { return };
     if panel.trace != TraceKind::Time {
-        *panel = PlotPanelState::new(panel.id, panel.title, TraceKind::Time);
-    } else if previous.is_some_and(|previous| previous.source != current.source) {
-        panel.marker_a = None;
-        panel.marker_b = None;
-        panel.cursor = None;
-        panel.annotations.clear();
-        panel.history = Default::default();
-        panel.restore_ranges([None, None]);
+        panel.replace_trace(TraceKind::Time);
+    } else if previous.map_or(true, |previous| previous.source != current.source
+        || (panel.cleared && !std::ptr::eq(previous, current))) {
+        panel.cleared = false;
+        panel.reset_curve_view();
     }
 }
 
@@ -2156,6 +2208,73 @@ mod tests {
         let new_log = LogPlot { source: "second-log".into(), ..log.clone() };
         sync_log_plot(&mut panel, Some(&log), Some(&new_log));
         assert_eq!(panel.ranges(), [None, None]);
+    }
+
+    #[test]
+    fn hold_accumulates_only_successful_replots_and_off_replaces_history() {
+        let ctx = egui::Context::default();
+        let startup = Options {
+            product: Product::Analysis, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+            report: None, window_size: None,
+        };
+        let mut app = VnaEguiApp::new_with_context(&ctx, startup, Instant::now());
+        let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("vna-hold-{}-{id}.json", std::process::id()));
+        let values: Vec<_> = (0..256).map(|i| ((i as f64) / 10.).sin()).collect();
+        let dataset = serde_json::json!({
+            "title": "Hold test", "sample_rate": 1024., "channel_names": ["ai0"], "values": [values], "units": ["V"],
+        });
+        std::fs::write(&path, serde_json::to_vec(&dataset).unwrap()).unwrap();
+        app.runtime.request(Request::Load { path: path.clone() });
+
+        fn wait_for(app: &mut VnaEguiApp, done: impl Fn(&Snapshot) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                app.sync_snapshot();
+                if !app.snapshot.busy && done(&app.snapshot) { return; }
+                assert!(Instant::now() < deadline, "{}: {:?}", app.snapshot.status, app.snapshot.error);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let paint = |app: &mut VnaEguiApp| {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    plot::render_plot_panel_analysis_style(ui, &mut app.upper, &app.snapshot, PlotSlot::Upper,
+                        &app.visible_channels, Palette::of(false), 300., None, &mut None);
+                });
+            });
+        };
+        wait_for(&mut app, |snapshot| snapshot.analysis.is_some());
+        std::fs::remove_file(path).unwrap();
+        paint(&mut app);
+        app.analysis_hold_plots = true;
+        let mut options = app.analysis_opts.clone();
+        options.sample_start = usize::MAX;
+        app.runtime.request(Request::Analyze { options: options.clone() });
+        wait_for(&mut app, |snapshot| snapshot.error.is_some());
+        assert!(app.upper.held_curves.is_empty());
+        assert_eq!(app.upper.smoke_report(&[])["series_points"], serde_json::json!([256]));
+
+        options.sample_start = 32;
+        app.runtime.request(Request::Analyze { options: options.clone() });
+        wait_for(&mut app, |snapshot| snapshot.analysis.as_ref().is_some_and(|result| result.start_sample == 32));
+        paint(&mut app);
+        assert_eq!(app.upper.held_curves.len(), 1);
+        assert_eq!(app.upper.smoke_report(&[])["series_points"], serde_json::json!([256, 224]));
+        assert_eq!(app.current_display().views[0].held_curves[0].y[1], Some(values[1]));
+
+        app.analysis_hold_plots = false;
+        assert_eq!(app.upper.held_curves.len(), 1);
+        options.sample_start = 64;
+        app.runtime.request(Request::Analyze { options });
+        wait_for(&mut app, |snapshot| snapshot.analysis.as_ref().is_some_and(|result| result.start_sample == 64));
+        paint(&mut app);
+        assert!(app.upper.held_curves.is_empty());
+        assert_eq!(app.upper.smoke_report(&[])["series_points"], serde_json::json!([192]));
     }
 
     #[test]
@@ -2259,7 +2378,11 @@ impl eframe::App for VnaEguiApp {
         self.render_nav_rail(ctx, p);
         self.render_top_bar(ctx, p);
         self.render_bottom_bar(ctx, p);
+        let previous_visibility = (self.product == Product::Analysis).then(|| self.visible_channels.clone());
         self.render_inspector(ctx, p);
+        if previous_visibility.is_some_and(|previous| previous != self.visible_channels) {
+            self.prepare_replot([true; 2], [self.snapshot.log_upper.is_some(), self.snapshot.log_lower.is_some()]);
+        }
 
         let panel = egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(p.window_bg).inner_margin(Margin::same(8.0)))

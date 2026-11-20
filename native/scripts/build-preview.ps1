@@ -32,12 +32,17 @@ $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 if ((Split-Path -Leaf $OutputDirectory) -notlike 'PythonVNA_Native_Extended_Preview_v*') {
     throw 'Use a PythonVNA_Native_Extended_Preview_v* directory separate from existing releases.'
 }
+$evidence = Join-Path $nativeRoot ('target\candidate-verification\' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $evidence -Force | Out-Null
+Write-Host "Candidate verification: $evidence"
+$testLog = Join-Path $evidence 'cargo-test.log'
 Push-Location $nativeRoot
 try {
     & (Join-Path $PSScriptRoot 'build-format-deps.ps1')
     if (-not $SkipTests) {
-        & $cargo +1.77.2 test --locked --workspace --target x86_64-pc-windows-msvc
-        if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed.' }
+        & $cargo +1.77.2 test --locked --workspace --target x86_64-pc-windows-msvc |
+            Tee-Object -FilePath $testLog
+        if ($LASTEXITCODE -ne 0) { throw "Rust tests failed. See $testLog" }
     }
     & $cargo +1.77.2 build --locked --release --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Rust release build failed.' }
@@ -54,7 +59,8 @@ try {
     Copy-Item -LiteralPath (Join-Path $nativeRoot 'README.md') -Destination $OutputDirectory -Force
     $previewDocs = Join-Path $OutputDirectory 'docs'
     New-Item -ItemType Directory -Path $previewDocs -Force | Out-Null
-    foreach ($name in @('migration-roadmap.md', 'offline-development.md')) {
+    foreach ($name in @('migration-roadmap.md', 'offline-development.md', 'validation-usb2404-2026-11-20.md',
+        'stage-d-preview-checklist.md')) {
         Copy-Item -LiteralPath (Join-Path $nativeRoot "docs\$name") -Destination $previewDocs -Force
     }
     New-Item -ItemType Directory -Path (Join-Path $OutputDirectory 'profiles') -Force | Out-Null
@@ -98,7 +104,11 @@ try {
     $utf8 = New-Object Text.UTF8Encoding($false)
     [IO.File]::WriteAllText((Join-Path $OutputDirectory 'THIRD_PARTY_NOTICES.txt'), $notices.ToString(), $utf8)
     & (Join-Path $PSScriptRoot 'verify-preview.ps1') -PreviewDirectory $OutputDirectory `
-        -ReportRoot (Join-Path $cargoTarget 'preview-verification') -SkipWindowSmoke:$SkipWindowSmoke
+        -ReportRoot $evidence -SkipWindowSmoke:$SkipWindowSmoke
+    $runtimeInputs = @(Get-Item -LiteralPath (Join-Path $nativeRoot 'target\format-bridge\Release\vna_formats.dll'),
+        (Join-Path $repository 'profiles\USB2404_DASP_modes.json') | ForEach-Object {
+            [ordered]@{name=$_.Name; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
+        })
     $files = @(Get-ChildItem -LiteralPath $OutputDirectory -File -Recurse |
         Where-Object Name -ne 'preview-build.json' | ForEach-Object {
             [ordered]@{name=$_.FullName.Substring($OutputDirectory.Length+1).Replace('\','/');
@@ -121,7 +131,12 @@ try {
         win7_current_build_tested=$false; real_acquisition_tested=$false
         full_feature_migration_complete=$false
         window_smoke_tested=(-not $SkipWindowSmoke)
+        rust_workspace_tested=(-not $SkipTests)
+        rust_workspace_test_log_sha256=$(if (-not $SkipTests) {
+            (Get-FileHash -LiteralPath $testLog -Algorithm SHA256).Hash
+        })
         cargo_lock_sha256=(Get-FileHash -LiteralPath (Join-Path $nativeRoot 'Cargo.lock') -Algorithm SHA256).Hash
+        runtime_inputs=$runtimeInputs
         source_files=$sourceFiles
         files=$files
     }

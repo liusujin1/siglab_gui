@@ -1,6 +1,70 @@
 use vna_core::{ground::RealCurve, traces::{self, PowerDisplay, TraceKind, ValueMode},
     workspace::{CurveData, WorkspaceCurve}};
 
+/// Ratios relative to the calibration already applied when importing the stored spectra.
+pub struct ArchivedGains<'a> {
+    entry: &'a crate::runtime::DatasetEntry,
+    ratios: Vec<f64>,
+}
+
+impl<'a> ArchivedGains<'a> {
+    pub fn new(entry: &'a crate::runtime::DatasetEntry) -> Self {
+        let ratios = if entry.options.calibrations.is_empty() {
+            Vec::new()
+        } else {
+            vna_core::analysis::AnalysisOptions::default().editable_calibrations(&entry.dataset)
+                .map(|source| source.iter().zip(&entry.options.calibrations).map(|(original, updated)| {
+                    if original.factor == updated.factor { 1. } else { updated.factor / original.factor }
+                }).collect()).unwrap_or_default()
+        };
+        Self { entry, ratios }
+    }
+
+    pub fn channel(&self, name: &str) -> f64 {
+        self.entry.dataset.channel_names.iter().position(|channel| channel == name)
+            .and_then(|index| self.ratios.get(index)).copied().unwrap_or(1.)
+    }
+
+    pub fn curve(&self, curve: &WorkspaceCurve) -> f64 {
+        let metadata = &curve.provenance.metadata;
+        let gain = |name_key, number_key| {
+            let name = metadata.get(name_key).and_then(serde_json::Value::as_str).or_else(|| {
+                let number = usize::try_from(metadata.get(number_key)?.as_u64()?).ok()?;
+                self.entry.archived_channels().iter().enumerate()
+                    .find(|(index, _)| self.entry.archived_channel_number(*index) == Some(number))
+                    .map(|(_, name)| name.as_str())
+            });
+            name.map_or(1., |name| self.channel(name))
+        };
+        let response = gain("vna_channel", "source_response_number");
+        let reference = gain("vna_reference", "source_reference_number");
+        let value = match curve.trace {
+            TraceKind::Psd | TraceKind::Autospectrum | TraceKind::AutoCorrelation => response.powi(2),
+            TraceKind::CrossSpectrum | TraceKind::CrossCorrelation => response * reference,
+            TraceKind::Frf | TraceKind::ImpulseResponse => response / reference,
+            TraceKind::Fft => response,
+            _ => 1.,
+        };
+        if value.is_finite() { value } else { f64::NAN }
+    }
+
+    pub(crate) fn apply(&self, curve: &mut WorkspaceCurve) -> vna_core::Result<()> {
+        let gain = self.curve(curve);
+        if !gain.is_finite() {
+            return Err(vna_core::Error::Invalid("无法按当前通道系数换算存档谱".into()));
+        }
+        if gain != 1. {
+            match &mut curve.data {
+                CurveData::Real { y, .. } => y.iter_mut().flatten().for_each(|value| *value *= gain),
+                CurveData::Complex { y, .. } => y.iter_mut().flatten().for_each(|value| *value *= gain),
+            }
+            curve.data.validate()?;
+        }
+        curve.provenance.metadata.insert("archive_calibration_gain".into(), gain.into());
+        Ok(())
+    }
+}
+
 pub fn live_curve(snapshot: &crate::runtime::Snapshot, channel: usize, kind: TraceKind, display: &PowerDisplay) -> RealCurve {
     let empty = || RealCurve { x: vec![], y: vec![] };
     let channel_config = |index| snapshot.session.ai_channels.iter()
@@ -114,11 +178,20 @@ pub fn archived_fft_gain(curve: &WorkspaceCurve, window_correction: bool) -> f64
 }
 
 pub fn workspace_curve(curve: &WorkspaceCurve, display: &PowerDisplay) -> RealCurve {
-    render_curve(curve, display, None, 1.)
+    workspace_curve_scaled(curve, display, 1.)
+}
+
+pub fn workspace_curve_scaled(curve: &WorkspaceCurve, display: &PowerDisplay, gain: f64) -> RealCurve {
+    render_curve(curve, display, None, gain, 1.)
 }
 
 pub fn stored_curve(curve: &WorkspaceCurve, display: &PowerDisplay, window_correction: Option<bool>,
     original_units: bool) -> RealCurve {
+    stored_curve_scaled(curve, display, window_correction, original_units, 1.)
+}
+
+pub fn stored_curve_scaled(curve: &WorkspaceCurve, display: &PowerDisplay, window_correction: Option<bool>,
+    original_units: bool, gain: f64) -> RealCurve {
     let mut config = display.clone();
     if let Some(factor) = curve.provenance.metadata.get("legacy_units_value")
         .and_then(serde_json::Value::as_f64).filter(|factor| factor.is_finite()) {
@@ -128,10 +201,11 @@ pub fn stored_curve(curve: &WorkspaceCurve, display: &PowerDisplay, window_corre
     if curve.trace == TraceKind::Fft {
         scale *= archived_fft_gain(curve, window_correction.unwrap_or(false));
     }
-    render_curve(curve, &config, window_correction, scale)
+    render_curve(curve, &config, window_correction, scale * gain, scale)
 }
 
-fn render_curve(curve: &WorkspaceCurve, display: &PowerDisplay, window_correction: Option<bool>, scale: f64) -> RealCurve {
+fn render_curve(curve: &WorkspaceCurve, display: &PowerDisplay, window_correction: Option<bool>,
+    scale: f64, reference_scale: f64) -> RealCurve {
     if curve.trace == TraceKind::Frf && !curve.has_transfer_phase()
         && matches!(display.mode, ValueMode::Phase | ValueMode::PhaseU | ValueMode::Real | ValueMode::Imag | ValueMode::Raw | ValueMode::Nyquist) {
         if display.mode == ValueMode::Nyquist {
@@ -154,7 +228,7 @@ fn render_curve(curve: &WorkspaceCurve, display: &PowerDisplay, window_correctio
                 let mut config = display.clone();
                 if let Some(reference) = curve.provenance.metadata.get("display_db_reference")
                     .and_then(serde_json::Value::as_f64).filter(|reference| reference.is_finite() && *reference > 0.) {
-                    config.db_reference = reference * scale.sqrt();
+                    config.db_reference = reference * reference_scale.sqrt();
                 }
                 config.rbw_hz = 1.0;
                 if curve.trace == TraceKind::Psd {
@@ -324,6 +398,8 @@ mod tests {
         let db = PowerDisplay { mode: ValueMode::Db, ..Default::default() };
         assert_eq!(stored_curve(&source, &linear, None, true).y[0], 1.);
         assert_eq!(stored_curve(&source, &db, None, true).y[0], 0.);
+        let rescaled = stored_curve_scaled(&source, &db, None, true, 4.);
+        assert!((rescaled.y[0] - 20. * 2_f64.log10()).abs() < 1e-12);
         assert_eq!(workspace_curve(&source, &linear).y[0], 10.);
     }
 

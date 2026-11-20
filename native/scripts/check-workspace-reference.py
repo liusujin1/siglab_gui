@@ -163,6 +163,21 @@ def main():
         np.testing.assert_equal(interpolated_f["provenance"]["parent_ids"], [1])
         compare({"curve": interpolated_f["data"]}, *_interpolate_frequency_curve(f, p, .5, log_y=True))
         compare({"curve": interpolated_t["data"]}, *_interpolate_linear_x_curve(tx, ty, .1))
+        for log_y in (False, True):
+            compare(
+                invoke([power["data"], {"frequency": {"step_hz": 0.75}}, log_y], "--plot-interpolation"),
+                *_interpolate_frequency_curve(f, p, 0.75, log_y=log_y),
+            )
+        shifted = tx + 0.15
+        shifted_data = {"kind": "real", **real(shifted, ty)}
+        for grid, points in (
+            ({"time_step": {"step_s": 0.1, "duration_s": 2.0}}, None),
+            ({"time_points": {"count": 9, "duration_s": 2.0}}, 9),
+        ):
+            compare(
+                invoke([shifted_data, grid, False], "--plot-interpolation"),
+                *_interpolate_linear_x_curve(shifted, ty, 0.1, duration_s=2.0, point_count=points),
+            )
         expected_t, expected_y, fs = synthesize_time_from_psd(f, p, 64., sample_count=256, seed=11)
         assert fs == 64. and synthetic["unit"] == "m" and synthetic["provenance"]["metadata"]["synthetic"]
         np.testing.assert_allclose(synthetic["data"]["x"], expected_t, rtol=1e-6, atol=1e-10)

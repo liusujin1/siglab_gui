@@ -15,7 +15,7 @@ use vna_core::{
         BatchDerivation, Command as WsCommand, CurveData, Provenance, PsdResult, WorkspaceCurve,
     },
 };
-use vna_ui::runtime::{PlotSlot, Request, Runtime, Snapshot, WorkspaceRequest};
+use vna_ui::runtime::{DatasetCurveSource, PlotSlot, Request, Runtime, Snapshot, WorkspaceRequest};
 use vna_formats::workspace::{CurveReference, DerivationRecipe};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +30,9 @@ pub struct WorkspaceViewState {
     pub right_tab: WsRightTab,
     pub add_channel: usize,
     pub add_trace: TraceKind,
+    add_dataset: Option<u64>,
+    add_archive: Option<u64>,
+    add_use_archive: bool,
     pub op_name: String,
     pub op_unit: String,
     pub left_id: Option<u64>,
@@ -73,6 +76,9 @@ impl Default for WorkspaceViewState {
             right_tab: WsRightTab::Operations,
             add_channel: 0,
             add_trace: TraceKind::Psd,
+            add_dataset: None,
+            add_archive: None,
+            add_use_archive: false,
             op_name: "派生曲线".into(),
             op_unit: "(m/s^2)^2/Hz".into(),
             left_id: None,
@@ -180,6 +186,81 @@ impl WorkspaceViewState {
     }
 }
 
+const CURVE_FILTERS: &[(&str, &str)] = &[
+    ("CSV 曲线 (*.csv)", "*.csv"),
+    ("Excel 曲线 (*.xlsx)", "*.xlsx"),
+];
+
+fn render_dataset_curve_picker(ui: &mut egui::Ui, state: &mut WorkspaceViewState, snapshot: &Snapshot, runtime: &Runtime) {
+    if snapshot.datasets.is_empty() { return; }
+    if state.add_dataset.is_some_and(|id| !snapshot.datasets.iter().any(|entry| entry.id == id)) {
+        state.add_dataset = None;
+    }
+    let label = |id: u64| snapshot.datasets.iter().find(|entry| entry.id == id)
+        .map(|entry| format!("#{} {}", entry.id, entry.dataset.title));
+    ui.add_enabled_ui(!snapshot.busy, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("数据源");
+            egui::ComboBox::from_id_source("ws_add_dataset").width(148.)
+                .selected_text(state.add_dataset.and_then(label).unwrap_or_else(|| "当前数据源".into()))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.add_dataset, None, "当前数据源");
+                    for entry in &snapshot.datasets {
+                        ui.selectable_value(&mut state.add_dataset, Some(entry.id), format!("#{} {}", entry.id, entry.dataset.title))
+                            .on_hover_text(entry.source.display().to_string());
+                    }
+                });
+        });
+        let target = state.add_dataset.or(snapshot.active_dataset);
+        let entry = snapshot.datasets.iter().find(|entry| Some(entry.id) == target)
+            .unwrap_or(&snapshot.datasets[0]);
+        let archives: Vec<_> = snapshot.workspace.curves.iter().filter(|curve| entry.owns_archive_curve(curve)).collect();
+        if entry.analysis.is_some() && !archives.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut state.add_use_archive, false, "分析重算");
+                ui.selectable_value(&mut state.add_use_archive, true, "存档谱");
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            let source = if !archives.is_empty() && (entry.analysis.is_none() || state.add_use_archive) {
+                let selected = archives.iter().find(|curve| Some(curve.id) == state.add_archive).copied().unwrap_or(archives[0]);
+                state.add_archive = Some(selected.id);
+                egui::ComboBox::from_id_source("ws_add_archive").width(150.).selected_text(&selected.name).show_ui(ui, |ui| {
+                    for curve in &archives {
+                        ui.selectable_value(&mut state.add_archive, Some(curve.id), &curve.name);
+                    }
+                });
+                state.add_archive.map(|id| DatasetCurveSource::Archived { id })
+            } else if let Some(analysis) = entry.analysis.as_ref().filter(|analysis| !analysis.channels.is_empty()) {
+                state.add_channel = state.add_channel.min(analysis.channels.len() - 1);
+                let ch_name = entry.channel_label(&analysis.channels[state.add_channel].name);
+                egui::ComboBox::from_id_source("ws_add_ch").selected_text(ch_name).width(78.).show_ui(ui, |ui| {
+                    for (index, channel) in analysis.channels.iter().enumerate() {
+                        ui.selectable_value(&mut state.add_channel, index, entry.channel_label(&channel.name));
+                    }
+                });
+                let trace_label = crate::plot::ALL_TRACES.iter().find(|(trace, _)| *trace == state.add_trace)
+                    .map_or("", |&(_, label)| label);
+                egui::ComboBox::from_id_source("ws_add_tr").selected_text(trace_label).width(74.).show_ui(ui, |ui| {
+                    for &(trace, label) in crate::plot::ALL_TRACES.iter().filter(|(trace, _)| *trace != TraceKind::Xy) {
+                        ui.selectable_value(&mut state.add_trace, trace, label);
+                    }
+                });
+                Some(DatasetCurveSource::Analyzed { channel: state.add_channel, trace: state.add_trace })
+            } else {
+                ui.label("该数据源没有可加入的曲线");
+                None
+            };
+            if let Some(source) = source {
+                if ui.small_button("加入工作区").clicked() {
+                    runtime.request(Request::Workspace(WorkspaceRequest::AddDatasetCurve { dataset: entry.id, source }));
+                }
+            }
+        });
+    });
+    ui.separator();
+}
+
 pub fn render_workspace_page(
     ui: &mut egui::Ui,
     state: &mut WorkspaceViewState,
@@ -220,8 +301,8 @@ pub fn render_workspace_page(
                         runtime.request(Request::Workspace(WorkspaceRequest::Save { path }));
                     }
                 }
-                if ui.button("导入 CSV").clicked() {
-                    if let Some(path) = dialogs::open_file("导入曲线", dialogs::CSV_FILTERS) {
+                if ui.button("导入曲线").clicked() {
+                    if let Some(path) = dialogs::open_file("导入曲线", CURVE_FILTERS) {
                         runtime.request(Request::Workspace(WorkspaceRequest::ImportCurve { path }));
                     }
                 }
@@ -298,30 +379,7 @@ pub fn render_workspace_page(
         theme::card_frame(p).show(ui, |ui| {
             theme::section_title(ui, "3. 工作区曲线", None, p);
             ui.add_space(4.0);
-            if let Some(analysis) = &snapshot.analysis {
-                ui.horizontal_wrapped(|ui| {
-                    let ch_name = analysis.channels.get(state.add_channel).map_or("通道", |c| c.name.as_str());
-                    egui::ComboBox::from_id_source("ws_add_ch").selected_text(ch_name).width(78.0).show_ui(ui, |ui| {
-                        for (idx, ch) in analysis.channels.iter().enumerate() {
-                            ui.selectable_value(&mut state.add_channel, idx, &ch.name);
-                        }
-                    });
-                    egui::ComboBox::from_id_source("ws_add_tr").selected_text(format!("{:?}", state.add_trace)).width(74.0).show_ui(ui, |ui| {
-                        for &(kind, label) in crate::plot::ALL_TRACES {
-                            if kind != TraceKind::Xy {
-                                ui.selectable_value(&mut state.add_trace, kind, label);
-                            }
-                        }
-                    });
-                    if ui.small_button("+ 加入").clicked() {
-                        runtime.request(Request::Workspace(WorkspaceRequest::AddAnalysis {
-                            channel: state.add_channel.min(analysis.channels.len().saturating_sub(1)),
-                            trace: state.add_trace,
-                        }));
-                    }
-                });
-                ui.separator();
-            }
+            render_dataset_curve_picker(ui, state, snapshot, runtime);
             egui::ScrollArea::vertical().id_source("ws_curve_list").max_height(180.0).show(ui, |ui| {
                 if curves.is_empty() {
                     ui.label(egui::RichText::new("工作区为空，可从分析加入或打开文件。").size(11.0).color(p.muted_text));
@@ -403,6 +461,21 @@ pub fn render_workspace_page(
                             directory: dir,
                         }));
                     }
+                }
+                if let Some(&id) = state.selected_ids.iter().next().filter(|_| state.selected_ids.len() == 1 && !snapshot.busy) {
+                    ui.menu_button("导出单条", |ui| {
+                        for (label, extension, name, filter) in [
+                            ("CSV", "csv", "curve.csv", CURVE_FILTERS[0]),
+                            ("Excel", "xlsx", "curve.xlsx", CURVE_FILTERS[1]),
+                        ] {
+                            if ui.button(label).clicked() {
+                                if let Some(path) = dialogs::save_file("导出单条曲线", name, extension, &[filter]) {
+                                    runtime.request(Request::Workspace(WorkspaceRequest::ExportCurve { id, path }));
+                                }
+                                ui.close_menu();
+                            }
+                        }
+                    });
                 }
                 if !snapshot.last_derivation_ids.is_empty()
                     && ui.add_enabled(!snapshot.busy, egui::Button::new("导出最近派生")).clicked()

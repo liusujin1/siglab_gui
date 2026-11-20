@@ -1,13 +1,15 @@
 use crate::{acquisition_view::UsbAxisRange, theme::{self, Palette}};
 use egui::Color32;
-use egui_plot::{Corner, Legend, Line, LineStyle, Plot, PlotBounds, PlotPoint, PlotPoints, PlotTransform, Points, Text, VLine};
-use std::{collections::BTreeMap, path::PathBuf, sync::{Arc, Mutex}};
+use egui_plot::{Line, LineStyle, Plot, PlotBounds, PlotPoint, PlotPoints, PlotTransform, Points, VLine};
+use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf, sync::{Arc, Mutex}};
 use vna_core::{
+    overlays::Capture,
+    resample::{self, PlotGrid},
     traces::{self, PowerDisplay, TraceKind, ValueMode, XAxisUnit},
     vc,
     workspace::{CurveData, WorkspaceCurve},
 };
-use vna_formats::project::{LegendSize, PlotAppearance};
+use vna_formats::project::{Annotation, LegendSize, PlotAppearance};
 use vna_ui::runtime::{PlotSlot, Snapshot};
 
 pub const ALL_TRACES: &[(TraceKind, &str)] = &[
@@ -89,6 +91,13 @@ enum ImageAction {
 }
 
 #[derive(Clone)]
+struct CurveRename {
+    key: String,
+    draft: String,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
 pub struct PlotPanelState {
     pub id: &'static str,
     pub title: &'static str,
@@ -119,7 +128,7 @@ pub struct PlotPanelState {
     pub marker_a: Option<[f64; 2]>,
     pub marker_b: Option<[f64; 2]>,
     pub marker_pick: MarkerPickMode,
-    pub annotations: Vec<vna_formats::project::Annotation>,
+    pub annotations: Vec<Annotation>,
     annotation_pick: bool,
     // Manual axis bounds
     pub manual_x: bool,
@@ -132,6 +141,15 @@ pub struct PlotPanelState {
     usb_axis_range: Option<UsbAxisRange>,
     // Per-curve visual customization
     pub styles: BTreeMap<String, CurveStyleOverride>,
+    removed_curves: BTreeSet<String>,
+    allow_curve_removal: bool,
+    selected_curve: Option<String>,
+    curve_manager_open: bool,
+    curve_rename: Option<CurveRename>,
+    pub cleared: bool,
+    pub interpolation: Option<PlotGrid>,
+    pub held_curves: Vec<Arc<Capture>>,
+    interpolation_draft: Option<PlotGrid>,
     range_draft: Option<(bool, [f64; 2], bool, [f64; 2])>,
     cache: Option<(PlotKey, Arc<PlotSeries>)>,
     draw_cache: Option<(Arc<PlotSeries>, [bool; 2], usize, DrawPoints)>,
@@ -170,6 +188,9 @@ struct PlotKey {
     correction: Option<bool>,
     original_units: bool,
     vc: [bool; 6],
+    cleared: bool,
+    interpolation: Option<PlotGrid>,
+    interpolation_log_y: bool,
     dark: bool,
 }
 
@@ -220,6 +241,15 @@ impl PlotPanelState {
             apply_bounds_once: false,
             usb_axis_range: None,
             styles: BTreeMap::new(),
+            removed_curves: BTreeSet::new(),
+            allow_curve_removal: false,
+            selected_curve: None,
+            curve_manager_open: false,
+            curve_rename: None,
+            cleared: false,
+            interpolation: None,
+            held_curves: Vec::new(),
+            interpolation_draft: None,
             range_draft: None,
             cache: None,
             draw_cache: None,
@@ -389,13 +419,319 @@ impl PlotPanelState {
             x_mode: self.xy_x_mode, fft_plane: self.fft_channel_plane, stored: self.show_vna_spectra,
             reference: self.vna_reference.clone(), correction: self.legacy_window_correction,
             original_units: self.legacy_display_units, vc: self.show_vc, dark,
+            cleared: self.cleared, interpolation: self.interpolation,
+            interpolation_log_y: self.interpolation.is_some() && self.log_axes()[1],
         };
         if let Some((cached, series)) = &self.cache {
             if *cached == key { return Arc::clone(series); }
         }
-        let series = Arc::new(collect_series(snapshot, self, slot, channels, dark));
+        let mut series = if self.cleared {
+            (Vec::new(), String::new(), String::new(), Vec::new())
+        } else {
+            self.series_with_held(snapshot, slot, channels, dark)
+        };
+        series.0.retain(|item| item.is_reference || !self.removed_curves.contains(&item.key));
+        if let Some(grid) = self.interpolation.filter(|_| !self.cleared) {
+            for item in series.0.iter_mut().filter(|item| !item.is_reference && !item.key.starts_with("held/")) {
+                if let Ok((x, y)) = self.interpolate_curve(item, grid) {
+                    (item.x, item.y) = (x, y);
+                }
+            }
+        }
+        let series = Arc::new(series);
         self.cache = Some((key, Arc::clone(&series)));
         series
+    }
+
+    pub fn clear_curves(&mut self) {
+        self.cleared = true;
+        self.overlays.clear();
+        self.discard_held_curves();
+        self.styles.clear();
+        self.removed_curves.clear();
+        self.cache = None;
+        self.reset_curve_view();
+    }
+
+    fn discard_held_curves(&mut self) {
+        if self.held_curves.is_empty() { return; }
+        self.held_curves.clear();
+        self.styles.retain(|key, _| !key.starts_with("held/"));
+        self.removed_curves.retain(|key| !key.starts_with("held/"));
+        self.cache = None;
+    }
+
+    pub fn replace_trace(&mut self, trace: TraceKind) {
+        let mut replacement = Self::new(self.id, self.title, trace);
+        replacement.held_curves = std::mem::take(&mut self.held_curves);
+        replacement.styles = std::mem::take(&mut self.styles);
+        replacement.styles.retain(|key, _| key.starts_with("held/"));
+        replacement.removed_curves = std::mem::take(&mut self.removed_curves);
+        replacement.removed_curves.retain(|key| key.starts_with("held/"));
+        replacement.allow_curve_removal = self.allow_curve_removal;
+        *self = replacement;
+    }
+
+    pub fn before_replot(&mut self, keep_existing: bool, was_log: bool) -> vna_core::Result<()> {
+        use vna_formats::project::{HELD_CURVES_LIMIT, HELD_POINTS_LIMIT};
+
+        let removed_count = self.removed_curves.len();
+        self.removed_curves.retain(|key| key.starts_with("held/"));
+        if !keep_existing {
+            self.discard_held_curves();
+            if removed_count != 0 { self.cache = None; }
+            return Ok(());
+        }
+        if self.cleared || was_log {
+            if self.removed_curves.len() != removed_count { self.cache = None; }
+            return Ok(());
+        }
+        let Some((key, series)) = self.cache.take() else { return Ok(()); };
+        let display = PowerDisplay { mode: key.mode, integration_index: if matches!(key.trace,
+            TraceKind::Fft | TraceKind::Frf | TraceKind::CrossSpectrum) { key.integration } else { 1 }, ..Default::default() };
+        let xy_axis = if key.trace == TraceKind::Xy || (key.trace == TraceKind::Fft && key.fft_plane) {
+            series.3.get(key.x_channel).map(|name| (name.clone(), key.x_mode))
+        } else {
+            None
+        };
+        let incoming: Vec<_> = series.0.iter().filter(|curve| !curve.is_reference && !curve.key.starts_with("held/")
+            && curve.x.len() >= 2 && !self.styles.get(&curve.key).is_some_and(|style| style.hidden)
+            && curve.x.iter().zip(&curve.y).any(|(x, y)| x.is_finite() && y.is_finite())).collect();
+        if self.held_curves.len() + incoming.len() > HELD_CURVES_LIMIT
+            || self.held_curves.iter().map(|curve| curve.x.len()).sum::<usize>()
+                + incoming.iter().map(|curve| curve.x.len()).sum::<usize>() > HELD_POINTS_LIMIT {
+            return Err(vna_core::Error::Invalid("保持曲线已达上限，请关闭保持后重新绘图".into()));
+        }
+        let visible_held = series.0.iter().filter(|curve| curve.key.starts_with("held/")).count();
+        let captures = incoming.into_iter().enumerate().map(|(offset, curve)| {
+            let index = self.held_curves.len() + offset;
+            let style = self.styles.get(&curve.key);
+            let label = style.map(|style| style.alias.trim()).filter(|alias| !alias.is_empty()).unwrap_or(&curve.label);
+            let name = format!("{label} [保持 {}]", index + 1);
+            let capture = Capture::from_display(key.trace, &display, name, visible_held + offset,
+                curve.x.iter().map(|&x| key.unit.canonical(x)).collect(), &curve.y, xy_axis.clone())?;
+            let style = style.cloned().map(|mut style| { style.alias.clear(); style });
+            Ok((Arc::new(capture), style))
+        }).collect::<vna_core::Result<Vec<_>>>()?;
+        for (capture, style) in captures {
+            if let Some(style) = style { self.styles.insert(format!("held/{}", self.held_curves.len()), style); }
+            self.held_curves.push(capture);
+        }
+        Ok(())
+    }
+
+    fn series_with_held(&self, snapshot: &Snapshot, slot: PlotSlot, channels: &[bool], dark: bool) -> PlotSeries {
+        let (mut current, x_label, y_label, names) = collect_series(snapshot, self, slot, channels, dark);
+        let log = match slot { PlotSlot::Upper => &snapshot.log_upper, PlotSlot::Lower => &snapshot.log_lower };
+        if self.held_curves.is_empty() || log.is_some() { return (current, x_label, y_label, names); }
+        let unit = self.axis_unit();
+        let xy_axis = self.overlay_axis(&names);
+        let mut held: Vec<_> = self.held_curves.iter().enumerate().filter(|(_, curve)| {
+            curve.trace == self.trace && curve.mode == self.value_mode
+                && curve.integration_index == self.effective_integration() && curve.xy_axis == xy_axis
+        }).map(|(index, capture)| {
+            let mut curve = capture.curve();
+            curve.x.iter_mut().for_each(|x| *x = unit.display(*x));
+            DisplaySeries { key: format!("held/{index}"), label: capture.name.clone(), x: curve.x, y: curve.y,
+                color: theme::trace_color(capture.color, dark), stroke: StrokeKind::Solid, width: 1.7, is_reference: false }
+        }).collect();
+        if !held.is_empty() {
+            for (index, curve) in current.iter_mut().filter(|curve| !curve.is_reference).enumerate() {
+                curve.color = theme::trace_color(held.len() + index, dark);
+            }
+        }
+        held.extend(current);
+        (held, x_label, y_label, names)
+    }
+
+    pub fn reset_curve_view(&mut self) {
+        self.interpolation = None;
+        self.interpolation_draft = None;
+        self.annotations.clear();
+        self.annotation_pick = false;
+        self.selected_curve = None;
+        self.curve_rename = None;
+        self.cursor = None;
+        self.clear_markers();
+        self.history = Default::default();
+        self.restore_ranges([None, None]);
+    }
+
+    fn style_for(&mut self, curve: &DisplaySeries) -> &mut CurveStyleOverride {
+        self.styles.entry(curve.key.clone()).or_insert_with(|| CurveStyleOverride {
+            color: Some(curve.color),
+            width: curve.width,
+            stroke: curve.stroke,
+            ..Default::default()
+        })
+    }
+
+    fn selected_curve<'a>(&self, series: &'a [DisplaySeries]) -> Option<&'a DisplaySeries> {
+        let mut visible = series.iter().filter(|curve| !curve.is_reference && !self.curve_hidden(curve)
+            && !self.removed_curves.contains(&curve.key));
+        visible.clone().find(|curve| self.selected_curve.as_deref() == Some(curve.key.as_str()))
+            .or_else(|| visible.next())
+    }
+
+    fn curve_hidden(&self, curve: &DisplaySeries) -> bool {
+        self.styles.get(&curve.key).is_some_and(|style| style.hidden)
+    }
+
+    fn remove_curve(&mut self, curve: &DisplaySeries, series: &[DisplaySeries]) {
+        if curve.is_reference || self.removed_curves.len() >= 1024 {
+            return;
+        }
+        self.removed_curves.insert(curve.key.clone());
+        self.styles.remove(&curve.key);
+        self.annotations.retain(|annotation| annotation.curve_key.as_deref() != Some(curve.key.as_str()));
+        self.skip_unusable_selection(series);
+        self.cache = None;
+    }
+
+    fn curve_label<'a>(&'a self, curve: &'a DisplaySeries) -> &'a str {
+        self.styles.get(&curve.key).map(|style| style.alias.trim())
+            .filter(|label| !label.is_empty()).unwrap_or(&curve.label)
+    }
+
+    fn rename_curve(&mut self, curve: &DisplaySeries, name: &str, series: &[DisplaySeries]) -> vna_core::Result<()> {
+        let name = name.trim();
+        if !vna_formats::project::valid_curve_label(name) {
+            return Err(vna_core::Error::Invalid("请输入有效的非空图例名称".into()));
+        }
+        if name == self.curve_label(curve) {
+            return Ok(());
+        }
+        if series.iter().any(|other| other.key != curve.key && self.curve_label(other) == name)
+            || self.styles.iter().any(|(key, style)| *key != curve.key && style.alias == name) {
+            return Err(vna_core::Error::Invalid(format!("图例名称“{name}”已存在")));
+        }
+        let style = self.style_for(curve);
+        style.alias = if name == curve.label { String::new() } else { name.to_owned() };
+        Ok(())
+    }
+
+    fn skip_unusable_selection(&mut self, series: &[DisplaySeries]) {
+        self.selected_curve = self.selected_curve(series).map(|curve| curve.key.clone());
+    }
+
+    fn start_curve_rename(&mut self, curve: &DisplaySeries) {
+        self.curve_rename = Some(CurveRename {
+            key: curve.key.clone(), draft: self.curve_label(curve).to_owned(), error: None,
+        });
+    }
+
+    fn interpolation_is_time(&self) -> bool {
+        matches!(self.trace, TraceKind::Time | TraceKind::ImpulseResponse |
+            TraceKind::AutoCorrelation | TraceKind::CrossCorrelation)
+    }
+
+    fn interpolate_curve(&self, curve: &DisplaySeries, grid: PlotGrid) -> vna_core::Result<(Vec<f64>, Vec<f64>)> {
+        let frequency = matches!(grid, PlotGrid::Frequency { .. });
+        if self.channel_plane() || traces::is_nyquist(self.trace, self.value_mode)
+            || frequency == self.interpolation_is_time() {
+            return Err(vna_core::Error::Invalid("当前横轴与插值方式不匹配".into()));
+        }
+        let unit = self.axis_unit();
+        let data = CurveData::Real {
+            x: curve.x.iter().map(|&value| unit.canonical(value)).collect(),
+            y: curve.y.iter().map(|&value| value.is_finite().then_some(value)).collect(),
+        };
+        let CurveData::Real { x, y } = resample::interpolate_plot(&data, grid, self.log_axes()[1])? else {
+            unreachable!("real display data has a real interpolation result")
+        };
+        Ok((
+            x.into_iter().map(|value| unit.display(value)).collect(),
+            y.into_iter().map(|value| value.unwrap_or(f64::NAN)).collect(),
+        ))
+    }
+
+    fn apply_interpolation(&mut self, series: &[DisplaySeries], grid: PlotGrid) -> vna_core::Result<usize> {
+        grid.validate()?;
+        let mut count = 0;
+        let mut first_error = None;
+        for item in series.iter().filter(|item| !item.is_reference && !item.key.starts_with("held/")
+            && !self.styles.get(&item.key).is_some_and(|style| style.hidden)) {
+            match self.interpolate_curve(item, grid) {
+                Ok(_) => count += 1,
+                Err(error) if first_error.is_none() => first_error = Some(error),
+                Err(_) => {}
+            }
+        }
+        if count == 0 {
+            return Err(first_error.unwrap_or_else(|| vna_core::Error::Invalid("当前图窗没有可插值曲线".into())));
+        }
+        self.reset_curve_view();
+        self.interpolation = Some(grid);
+        Ok(count)
+    }
+
+    fn render_interpolation(&mut self, ui: &mut egui::Ui, series: &[DisplaySeries]) -> Option<PlotGrid> {
+        let time = self.interpolation_is_time();
+        let unit = self.axis_unit();
+        let (mut step, mut duration) = (None, 0.0_f64);
+        let original = series.iter().filter(|item| !item.is_reference && !item.key.starts_with("held/")
+            && !self.styles.get(&item.key).is_some_and(|style| style.hidden));
+        for curve in original {
+            if let (Some(&first), Some(&last)) = (curve.x.first(), curve.x.last()) {
+                let span = unit.canonical(last - first);
+                if span.is_finite() && span > 0. {
+                    duration = duration.max(span);
+                    step.get_or_insert(span / (curve.x.len() - 1) as f64);
+                }
+            }
+        }
+        let step = step.unwrap_or(if time { 0.001 } else { 1. });
+        let duration = if duration > 0. { duration } else { 1. };
+        let mut grid = self.interpolation_draft.or(self.interpolation).unwrap_or_else(|| {
+            if time { PlotGrid::TimeStep { step_s: step, duration_s: duration } }
+            else { PlotGrid::Frequency { step_hz: step } }
+        });
+        if time {
+            let mut by_points = matches!(grid, PlotGrid::TimePoints { .. });
+            let old_mode = by_points;
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut by_points, false, "按步长");
+                ui.selectable_value(&mut by_points, true, "按点数");
+            });
+            if old_mode != by_points {
+                grid = match grid {
+                    PlotGrid::TimeStep { step_s, duration_s } => PlotGrid::TimePoints {
+                        count: ((duration_s / step_s).round() as usize).saturating_add(1).clamp(2, resample::MAX_POINTS),
+                        duration_s,
+                    },
+                    PlotGrid::TimePoints { count, duration_s } => PlotGrid::TimeStep {
+                        step_s: duration_s / (count - 1) as f64, duration_s,
+                    },
+                    PlotGrid::Frequency { .. } => grid,
+                };
+            }
+        }
+        match &mut grid {
+            PlotGrid::Frequency { step_hz } => {
+                ui.add(egui::DragValue::new(step_hz).prefix("频率分辨率 ").suffix(" Hz").max_decimals(12));
+            }
+            PlotGrid::TimeStep { step_s, duration_s } => {
+                ui.add(egui::DragValue::new(step_s).prefix("时间步长 ").suffix(" s").max_decimals(12).speed(0.001));
+                ui.add(egui::DragValue::new(duration_s).prefix("总时间 ").suffix(" s").max_decimals(12));
+            }
+            PlotGrid::TimePoints { count, duration_s } => {
+                ui.add(egui::DragValue::new(count).prefix("数据点数 ").clamp_range(2..=resample::MAX_POINTS));
+                ui.add(egui::DragValue::new(duration_s).prefix("总时间 ").suffix(" s").max_decimals(12));
+            }
+        }
+        self.interpolation_draft = Some(grid);
+        let mut apply = None;
+        ui.horizontal(|ui| {
+            if ui.button("应用插值").clicked() {
+                apply = Some(grid);
+                ui.close_menu();
+            }
+            if ui.add_enabled(self.interpolation.is_some(), egui::Button::new("恢复原曲线")).clicked() {
+                self.reset_curve_view();
+                ui.close_menu();
+            }
+        });
+        apply
     }
 
     fn draw_points(&mut self, series: &Arc<PlotSeries>, logs: [bool; 2], limit: usize) -> DrawPoints {
@@ -425,7 +761,7 @@ impl PlotPanelState {
 
     fn visible_overlays<'a>(&'a self, channels: &[String]) -> impl Iterator<Item = &'a vna_core::overlays::Capture> {
         let axis = self.overlay_axis(channels);
-        self.overlays.iter().filter(move |item| self.show_overlays && item.trace == self.trace
+        self.overlays.iter().filter(move |item| !self.cleared && self.show_overlays && item.trace == self.trace
             && item.mode == self.value_mode && item.integration_index == self.effective_integration()
             && item.xy_axis == axis)
     }
@@ -459,17 +795,23 @@ impl PlotPanelState {
             "vna_reference": self.vna_reference,
             "window_correction": self.legacy_window_correction,
             "curve_styles": self.styles.len(),
+            "cleared": self.cleared,
+            "interpolation": self.interpolation,
+            "held_curves": self.held_curves.len(),
             "overlays": self.overlays.len(),
             "visible_overlays": self.visible_overlays(channels).count(),
             "vc": vna_core::vc::LEVELS.into_iter().zip(self.show_vc)
                 .filter_map(|(level, enabled)| enabled.then_some(level)).collect::<Vec<_>>(),
             "annotation_count": self.annotations.len(),
+            "series_labels": visible.clone().map(|item| self.curve_label(item)).collect::<Vec<_>>(),
             "series_points": visible.map(|item| item.x.len()).collect::<Vec<_>>(),
         })
     }
 
     pub fn restore_styles(&mut self, view: &vna_formats::project::PlotView, dark: bool) {
         use vna_formats::project::StrokePattern;
+        self.removed_curves.clone_from(&view.removed_curves);
+        self.cache = None;
         for (key, style) in &view.curve_styles {
             let entry = self.styles.entry(key.clone()).or_default();
             entry.color = Some(style.color_rgba.map_or_else(
@@ -494,6 +836,7 @@ impl PlotPanelState {
         use vna_formats::project::{CurvePresentation, CurveStyle, StrokePattern};
         view.curve_styles.clear();
         view.curve_presentation.clear();
+        view.removed_curves.clone_from(&self.removed_curves);
         for (key, style) in &self.styles {
             let label = style.alias.trim();
             let pattern = match style.stroke {
@@ -652,6 +995,10 @@ pub fn draw_segments(x: &[f64], y: &[f64], [log_x, log_y]: [bool; 2], limit: usi
 }
 
 fn workspace_curve_series(curve: &WorkspaceCurve, panel: &PlotPanelState, color: Color32) -> DisplaySeries {
+    workspace_series_scaled(curve, panel, color, 1.)
+}
+
+fn workspace_series_scaled(curve: &WorkspaceCurve, panel: &PlotPanelState, color: Color32, gain: f64) -> DisplaySeries {
     let display = PowerDisplay {
         mode: panel.value_mode,
         integration_index: panel.integration_index,
@@ -661,11 +1008,11 @@ fn workspace_curve_series(curve: &WorkspaceCurve, panel: &PlotPanelState, color:
     let key = format!("ws#{}", curve.id);
     let (mut data, unit) = if panel.show_vna_spectra {
         (
-            vna_ui::plot_data::stored_curve(curve, &display, panel.legacy_window_correction, panel.legacy_display_units),
+            vna_ui::plot_data::stored_curve_scaled(curve, &display, panel.legacy_window_correction, panel.legacy_display_units, gain),
             vna_ui::plot_data::archived_unit(curve, panel.legacy_display_units),
         )
     } else {
-        (vna_ui::plot_data::workspace_curve(curve, &display), curve.unit.as_str())
+        (vna_ui::plot_data::workspace_curve_scaled(curve, &display, gain), curve.unit.as_str())
     };
     if !traces::is_xy_plane(curve.trace, panel.value_mode) {
         data.x.iter_mut().for_each(|x| *x = x_unit.display(*x));
@@ -706,6 +1053,11 @@ fn archived_trace(trace: TraceKind) -> bool {
         | TraceKind::CrossCorrelation | TraceKind::ImpulseResponse)
 }
 
+pub(crate) fn channel_label<'a>(snapshot: &'a Snapshot, name: &'a str) -> &'a str {
+    snapshot.session.ai_channels.iter().find(|channel| channel.name == name)
+        .map_or(name, vna_core::ChannelConfig::display_name)
+}
+
 pub fn collect_series(
     snapshot: &Snapshot,
     panel: &PlotPanelState,
@@ -718,7 +1070,7 @@ pub fn collect_series(
     let x_unit = panel.axis_unit();
     let plot_channels = channels_for_plot(snapshot, panel);
     let mut x_label = if panel.channel_plane() {
-        plot_channels.get(panel.xy_channel).cloned().unwrap_or_else(|| "X 通道".into())
+        plot_channels.get(panel.xy_channel).map_or_else(|| "X 通道".into(), |name| channel_label(snapshot, name).to_owned())
     } else if traces::is_nyquist(panel.trace, panel.value_mode) {
         "实部 (Real)".to_string()
     } else if let Some(sym) = x_unit.symbol() {
@@ -755,9 +1107,26 @@ pub fn collect_series(
         PlotSlot::Upper => &snapshot.workspace_upper,
         PlotSlot::Lower => &snapshot.workspace_lower,
     };
-    let archived = panel.show_vna_spectra && archived_trace(panel.trace) && has_vna_spectra(snapshot);
-    if archived {
-        let entry = snapshot.datasets.iter().find(|entry| Some(entry.id) == snapshot.active_dataset).unwrap();
+    let entry = snapshot.datasets.iter().find(|entry| Some(entry.id) == snapshot.active_dataset);
+    let gains = entry.filter(|entry| !entry.vna_curves.is_empty()).map(vna_ui::plot_data::ArchivedGains::new);
+    let gain = |curve: &WorkspaceCurve| gains.as_ref().map_or(1., |gains| gains.curve(curve));
+    let archived_series = |curve: &WorkspaceCurve, color| {
+        let mut item = workspace_series_scaled(curve, panel, color, gain(curve));
+        let metadata = &curve.provenance.metadata;
+        if let Some(response) = metadata.get("vna_channel").and_then(serde_json::Value::as_str) {
+            let reference = metadata.get("vna_reference").and_then(serde_json::Value::as_str);
+            let response_label = channel_label(snapshot, response);
+            let reference_label = reference.map(|name| channel_label(snapshot, name));
+            if response_label != response || reference_label != reference {
+                let label = reference_label.map_or_else(|| response_label.to_owned(), |name| format!("{name} → {response_label}"));
+                let trace = ALL_TRACES.iter().find(|(kind, _)| *kind == curve.trace).map_or("", |(_, label)| *label);
+                let unit = vna_ui::plot_data::archived_unit(curve, panel.show_vna_spectra && panel.legacy_display_units);
+                item.label = if unit.is_empty() { format!("{label} · {trace}") } else { format!("{label} · {trace} [{unit}]") };
+            }
+        }
+        item
+    };
+    if let Some(entry) = entry.filter(|entry| panel.show_vna_spectra && archived_trace(panel.trace) && !entry.vna_curves.is_empty()) {
         let archive = |kind| snapshot.workspace.curves.iter()
             .filter(move |curve| curve.trace == kind && entry.vna_curves.contains(&curve.id));
         let x_fft = if panel.channel_plane() {
@@ -777,7 +1146,7 @@ pub fn collect_series(
             if !shown || reference.is_some_and(|name| {
                 panel.vna_reference.as_deref().is_some_and(|expected| name != expected)
             }) { continue; }
-            let mut item = workspace_curve_series(curve, panel, theme::trace_color(index, dark));
+            let mut item = archived_series(curve, theme::trace_color(index, dark));
             if panel.channel_plane() {
                 let Some(x_curve) = x_fft else { continue };
                 let (CurveData::Complex { x: frequencies, y: samples }, CurveData::Complex { x: x_axis, y: x_samples }) =
@@ -787,9 +1156,11 @@ pub fn collect_series(
                 let bins = |samples: &[Option<num_complex::Complex64>]| samples.iter().map(|sample| {
                     sample.unwrap_or(num_complex::Complex64::new(f64::NAN, f64::NAN))
                 }).collect::<Vec<_>>();
-                let x_factor = vna_ui::plot_data::archived_scale(x_curve, panel.legacy_display_units);
+                let x_factor = vna_ui::plot_data::archived_scale(x_curve, panel.legacy_display_units)
+                    * gain(x_curve);
                 let y_factor = vna_ui::plot_data::archived_scale(curve, panel.legacy_display_units)
-                    * vna_ui::plot_data::archived_fft_gain(curve, panel.legacy_window_correction.unwrap_or(false));
+                    * vna_ui::plot_data::archived_fft_gain(curve, panel.legacy_window_correction.unwrap_or(false))
+                    * gain(curve);
                 let projected = traces::paired_fft_curve(&bins(x_samples), &bins(samples), &frequencies[..count],
                     x_factor, y_factor, panel.xy_x_mode, &display);
                 (item.x, item.y) = (projected.x, projected.y);
@@ -803,7 +1174,12 @@ pub fn collect_series(
     if !ws_ids.is_empty() && !panel.show_vna_spectra {
         for (idx, id) in ws_ids.iter().enumerate() {
             if let Some(curve) = snapshot.workspace.curves.iter().find(|c| c.id == *id && c.trace == panel.trace) {
-                series.push(workspace_curve_series(curve, panel, theme::trace_color(idx, dark)));
+                let color = theme::trace_color(idx, dark);
+                series.push(if entry.is_some_and(|entry| entry.vna_curves.contains(id)) {
+                    archived_series(curve, color)
+                } else {
+                    workspace_curve_series(curve, panel, color)
+                });
             }
         }
         if !series.is_empty() {
@@ -835,7 +1211,7 @@ pub fn collect_series(
         if panel.channel_plane() {
             let x_ch = panel.xy_channel.min(analysis.channels.len().saturating_sub(1));
             if let Some(base) = analysis.channels.get(x_ch) {
-                x_label = format!("{} [{}]", base.name, base.unit);
+                x_label = format!("{} [{}]", channel_label(snapshot, &base.name), base.unit);
                 for (i, ch) in analysis.channels.iter().enumerate() {
                     if (panel.trace == TraceKind::Xy && i == x_ch) || !visible(i, &ch.name) {
                         continue;
@@ -848,7 +1224,7 @@ pub fn collect_series(
                     };
                     series.push(DisplaySeries {
                         key: format!("xy_{i}"),
-                        label: format!("{} vs {}", ch.name, base.name),
+                        label: format!("{} vs {}", channel_label(snapshot, &ch.name), channel_label(snapshot, &base.name)),
                         x: curve.x,
                         y: curve.y,
                         color: theme::trace_color(i, dark),
@@ -876,6 +1252,7 @@ pub fn collect_series(
                 if !visible(i, &ch.name) {
                     continue;
                 }
+                let label = channel_label(snapshot, &ch.name);
                 if traces::is_nyquist(panel.trace, panel.value_mode) {
                     let complex = match panel.trace {
                         TraceKind::Frf => &ch.frf,
@@ -885,7 +1262,7 @@ pub fn collect_series(
                     let curve = traces::spectral_curve(panel.trace, &analysis.frequencies, complex, &display);
                     series.push(DisplaySeries {
                         key: format!("ch_{i}"),
-                        label: format!("{} (Nyquist)", ch.name),
+                        label: format!("{label} (Nyquist)"),
                         x: curve.x,
                         y: curve.y,
                         color: theme::trace_color(i, dark),
@@ -898,9 +1275,9 @@ pub fn collect_series(
                     series.push(DisplaySeries {
                         key: format!("ch_{i}"),
                         label: if ch.unit.is_empty() {
-                            ch.name.clone()
+                            label.to_owned()
                         } else {
-                            format!("{} [{}]", ch.name, ch.unit)
+                            format!("{label} [{}]", ch.unit)
                         },
                         x: xs,
                         y: curve.y,
@@ -1015,7 +1392,7 @@ fn write_series_csv(
     let overlays: Vec<_> = overlays.collect();
     let visible: Vec<_> = series.iter().filter_map(|curve| {
         let style = styles.get(&curve.key);
-        if style.is_some_and(|style| style.hidden) || curve.x.is_empty() || curve.y.is_empty() {
+        if curve.is_reference || style.is_some_and(|style| style.hidden) || curve.x.is_empty() || curve.y.is_empty() {
             return None;
         }
         let name = style.map(|style| style.alias.trim()).filter(|alias| !alias.is_empty()).unwrap_or(&curve.label);
@@ -1077,24 +1454,24 @@ fn export_plot_csv(
     Ok(Some(path))
 }
 
-fn nearest_point_on_series(
-    series: &[DisplaySeries],
+fn nearest_point_on_series<'a>(
+    series: &'a [DisplaySeries],
     styles: &BTreeMap<String, CurveStyleOverride>,
     pointer: egui::Pos2,
     transform: &PlotTransform,
     log_axes: [bool; 2],
-) -> Option<[f64; 2]> {
+) -> Option<(&'a DisplaySeries, [f64; 2])> {
     let target = transform.value_from_position(pointer);
     let scale = transform.dpos_dvalue();
     let bounds = transform.bounds();
     let lower = bounds.min();
     let upper = bounds.max();
-    let mut best: Option<(f64, [f64; 2])> = None;
+    let mut best = None;
     for curve in series {
-        if styles.get(&curve.key).is_some_and(|style| style.hidden) {
+        if curve.is_reference || styles.get(&curve.key).is_some_and(|style| style.hidden) {
             continue;
         }
-        // Picking runs only on click and uses the original points behind the drawn curve.
+        // Selection and data tips use original points, including points omitted by display decimation.
         for (&x, &y) in curve.x.iter().zip(&curve.y) {
             let plotted_x = if log_axes[0] { x.log10() } else { x };
             let plotted_y = if log_axes[1] { y.log10() } else { y };
@@ -1106,12 +1483,12 @@ fn nearest_point_on_series(
             let dx = (plotted_x - target.x) * scale[0];
             let dy = (plotted_y - target.y) * scale[1];
             let distance_squared = dx * dx + dy * dy;
-            if best.map_or(true, |(previous, _)| distance_squared < previous) {
-                best = Some((distance_squared, [x, y]));
+            if best.map_or(true, |(previous, _, _)| distance_squared < previous) {
+                best = Some((distance_squared, curve, [x, y]));
             }
         }
     }
-    best.map(|(_, point)| point)
+    best.map(|(_, curve, point)| (curve, point))
 }
 
 impl PlotPanelState {
@@ -1125,6 +1502,8 @@ impl PlotPanelState {
         panel.pending_image = None;
         panel.marker_pick = MarkerPickMode::None;
         panel.annotation_pick = false;
+        panel.curve_manager_open = false;
+        panel.curve_rename = None;
         panel.drag_origin = None;
         if let Some(ranges) = self.last_bounds {
             panel.restore_ranges(ranges);
@@ -1279,12 +1658,9 @@ fn render_trace_combo(ui: &mut egui::Ui, panel: &mut PlotPanelState, snapshot: &
                             TraceKind::Psd | TraceKind::Autospectrum => ValueMode::Power,
                             _ => ValueMode::Linear,
                         };
-                        panel.marker_a = None;
-                        panel.marker_b = None;
-                        panel.cursor = None;
-                        panel.annotations.clear();
-                        panel.history = Default::default();
-                        panel.restore_ranges([None, None]);
+                        panel.styles.retain(|key, _| key.starts_with("held/"));
+                        panel.removed_curves.retain(|key| key.starts_with("held/"));
+                        panel.reset_curve_view();
                     }
                 }
             });
@@ -1428,11 +1804,49 @@ fn render_plot_data_source_menu(
     }
 }
 
+fn render_range_controls(ui: &mut egui::Ui, panel: &mut PlotPanelState, status_toast: &mut Option<String>) {
+    let mut draft = panel.range_draft.unwrap_or((
+        panel.manual_x, [panel.manual_x_min, panel.manual_x_max],
+        panel.manual_y, [panel.manual_y_min, panel.manual_y_max],
+    ));
+    ui.checkbox(&mut draft.0, "手动横轴范围");
+    ui.horizontal(|ui| {
+        ui.add_enabled(draft.0, egui::DragValue::new(&mut draft.1[0]).prefix("X起 "));
+        ui.add_enabled(draft.0, egui::DragValue::new(&mut draft.1[1]).prefix("X止 "));
+    });
+    ui.checkbox(&mut draft.2, "手动纵轴范围");
+    ui.horizontal(|ui| {
+        ui.add_enabled(draft.2, egui::DragValue::new(&mut draft.3[0]).prefix("Y起 "));
+        ui.add_enabled(draft.2, egui::DragValue::new(&mut draft.3[1]).prefix("Y止 "));
+    });
+    panel.range_draft = Some(draft);
+    ui.horizontal(|ui| {
+        if ui.button("应用范围").clicked() {
+            let unit = panel.axis_unit();
+            let ranges = [draft.0.then_some(draft.1.map(|x| unit.canonical(x))), draft.2.then_some(draft.3)];
+            if let Some(ranges) = transform_ranges(ranges, panel.log_axes(), true) {
+                panel.change_view(ranges);
+                ui.close_menu();
+            } else {
+                *status_toast = Some("轴范围必须递增，对数轴仅接受正值。".into());
+            }
+        }
+        if ui.button("恢复自动").clicked() {
+            panel.change_view([None, None]);
+            ui.close_menu();
+        }
+        panel.render_view_history(ui);
+    });
+}
+
 fn render_plot(
     ui: &mut egui::Ui, panel: &mut PlotPanelState, snapshot: &Snapshot, slot: PlotSlot,
     visible_channels: &[bool], p: Palette, height: f32, link_x_group: Option<egui::Id>,
     status_toast: &mut Option<String>, allow_detach: bool, chrome: PlotChrome,
 ) {
+    if chrome == PlotChrome::AnalysisHeaderBar {
+        panel.allow_curve_removal = true;
+    }
     if let Some((action, frames)) = panel.pending_image.take() {
         if frames > 1 {
             panel.pending_image = Some((action, frames - 1));
@@ -1463,6 +1877,19 @@ fn render_plot(
         let mut draw_canvas_area = |ui: &mut egui::Ui, panel: &mut PlotPanelState, plot_width: f32| {
         let cached = panel.series(snapshot, slot, visible_channels, p.dark);
         let (series, x_label, y_label, available_channels) = cached.as_ref();
+        let can_interpolate = log_plot.is_none() && !panel.channel_plane()
+            && !traces::is_nyquist(panel.trace, panel.value_mode)
+            && (panel.interpolation.is_some() || series.iter().any(|item| !item.is_reference && !item.key.starts_with("held/")
+                && !panel.styles.get(&item.key).is_some_and(|style| style.hidden)));
+        let edit_interpolation = |ui: &mut egui::Ui, panel: &mut PlotPanelState, status: &mut Option<String>| {
+            if let Some(grid) = panel.render_interpolation(ui, series) {
+                let (original, _, _, _) = collect_series(snapshot, panel, slot, visible_channels, p.dark);
+                *status = Some(match panel.apply_interpolation(&original, grid) {
+                    Ok(count) => format!("已插值 {count} 条曲线"),
+                    Err(error) => error.to_string(),
+                });
+            }
+        };
 
         if chrome == PlotChrome::AnalysisHeaderBar {
             let slot_name = match slot { PlotSlot::Upper => "图窗 1:", PlotSlot::Lower => "图窗 2:" };
@@ -1472,40 +1899,13 @@ fn render_plot(
                 if allow_detach && ui.button("图窗").clicked() {
                     open_detached = true;
                 }
-                ui.menu_button("插值", |ui| {
-                    let mut draft = panel.range_draft.unwrap_or((
-                        panel.manual_x, [panel.manual_x_min, panel.manual_x_max],
-                        panel.manual_y, [panel.manual_y_min, panel.manual_y_max],
-                    ));
-                    ui.checkbox(&mut draft.0, "手动横轴范围");
-                    ui.horizontal(|ui| {
-                        ui.add_enabled(draft.0, egui::DragValue::new(&mut draft.1[0]).prefix("X起 "));
-                        ui.add_enabled(draft.0, egui::DragValue::new(&mut draft.1[1]).prefix("X止 "));
-                    });
-                    ui.checkbox(&mut draft.2, "手动纵轴范围");
-                    ui.horizontal(|ui| {
-                        ui.add_enabled(draft.2, egui::DragValue::new(&mut draft.3[0]).prefix("Y起 "));
-                        ui.add_enabled(draft.2, egui::DragValue::new(&mut draft.3[1]).prefix("Y止 "));
-                    });
-                    panel.range_draft = Some(draft);
-                    ui.horizontal(|ui| {
-                        if ui.button("应用范围").clicked() {
-                            let unit = panel.axis_unit();
-                            let ranges = [draft.0.then_some(draft.1.map(|x| unit.canonical(x))), draft.2.then_some(draft.3)];
-                            if let Some(ranges) = transform_ranges(ranges, panel.log_axes(), true) {
-                                panel.change_view(ranges);
-                                ui.close_menu();
-                            } else {
-                                *status_toast = Some("轴范围必须递增，对数轴仅接受正值。".into());
-                            }
-                        }
-                        if ui.button("恢复自动").clicked() {
-                            panel.change_view([None, None]);
-                            ui.close_menu();
-                        }
-                    });
+                ui.add_enabled_ui(can_interpolate, |ui| ui.menu_button("插值", |ui| {
+                    edit_interpolation(ui, panel, status_toast);
+                }));
+                ui.add_enabled_ui(!panel.cleared, |ui| {
+                    ui.menu_button("坐标范围", |ui| render_range_controls(ui, panel, status_toast));
                 });
-                if ui.button("导出数据").clicked() {
+                if ui.add_enabled(!panel.cleared, egui::Button::new("导出数据")).clicked() {
                     export_csv = true;
                 }
                 ui.menu_button("显示参数 ▾", |ui| {
@@ -1641,93 +2041,14 @@ fn render_plot(
                 });
             }
 
-            // Axis range menu
-            ui.menu_button("范围", |ui| {
-                let mut draft = panel.range_draft.unwrap_or((
-                    panel.manual_x, [panel.manual_x_min, panel.manual_x_max],
-                    panel.manual_y, [panel.manual_y_min, panel.manual_y_max],
-                ));
-                ui.checkbox(&mut draft.0, "手动横轴范围");
-                ui.horizontal(|ui| {
-                    ui.add_enabled(draft.0, egui::DragValue::new(&mut draft.1[0]).prefix("X起 "));
-                    ui.add_enabled(draft.0, egui::DragValue::new(&mut draft.1[1]).prefix("X止 "));
-                });
-                ui.checkbox(&mut draft.2, "手动纵轴范围");
-                ui.horizontal(|ui| {
-                    ui.add_enabled(draft.2, egui::DragValue::new(&mut draft.3[0]).prefix("Y起 "));
-                    ui.add_enabled(draft.2, egui::DragValue::new(&mut draft.3[1]).prefix("Y止 "));
-                });
-                panel.range_draft = Some(draft);
-                ui.horizontal(|ui| {
-                    if ui.button("应用范围").clicked() {
-                        let unit = panel.axis_unit();
-                        let ranges = [draft.0.then_some(draft.1.map(|x| unit.canonical(x))), draft.2.then_some(draft.3)];
-                        if let Some(ranges) = transform_ranges(ranges, panel.log_axes(), true) {
-                            panel.change_view(ranges);
-                            ui.close_menu();
-                        } else {
-                            *status_toast = Some("轴范围必须递增，对数轴仅接受正值。".into());
-                        }
-                    }
-                    if ui.button("恢复自动").clicked() {
-                        panel.change_view([None, None]);
-                        ui.close_menu();
-                    }
-                    panel.render_view_history(ui);
-                });
-            });
+            ui.menu_button("范围", |ui| render_range_controls(ui, panel, status_toast));
 
-            // Per-curve style manager
-            if !series.is_empty() {
-                ui.menu_button("曲线样式", |ui| {
-                    ui.set_min_width(340.0);
-                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                        for s in series {
-                            let entry = panel.styles.entry(s.key.clone()).or_insert_with(|| CurveStyleOverride {
-                                alias: String::new(),
-                                hidden: false,
-                                color: Some(s.color),
-                                width: s.width,
-                                stroke: s.stroke,
-                            });
-                            ui.horizontal(|ui| {
-                                let mut visible = !entry.hidden;
-                                if ui.checkbox(&mut visible, "").changed() {
-                                    entry.hidden = !visible;
-                                }
-                                let mut c = entry.color.unwrap_or(s.color);
-                                if ui.color_edit_button_srgba(&mut c).changed() {
-                                    entry.color = Some(c);
-                                }
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut entry.alias)
-                                        .desired_width(120.0)
-                                        .hint_text(&s.label),
-                                );
-                                ui.add(egui::DragValue::new(&mut entry.width).speed(0.1).clamp_range(0.5..=5.0).suffix("px"));
-                                egui::ComboBox::from_id_source((panel.id, "st", &s.key))
-                                    .width(56.0)
-                                    .selected_text(match entry.stroke {
-                                        StrokeKind::Solid => "实线",
-                                        StrokeKind::Dashed => "虚线",
-                                        StrokeKind::Dotted => "点线",
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut entry.stroke, StrokeKind::Solid, "实线");
-                                        ui.selectable_value(&mut entry.stroke, StrokeKind::Dashed, "虚线");
-                                        ui.selectable_value(&mut entry.stroke, StrokeKind::Dotted, "点线");
-                                    });
-                            });
-                        }
-                    });
-                    if ui.small_button("重置全部样式").clicked() {
-                        panel.styles.clear();
-                    }
-                });
+            if ui.add_enabled(series.iter().any(|curve| !curve.is_reference), egui::Button::new("曲线样式").small()).clicked() {
+                panel.curve_manager_open = true;
             }
 
             {
-                if ui.small_button("导出 CSV").clicked() {
+                if ui.add_enabled(!panel.cleared, egui::Button::new("导出 CSV").small()).clicked() {
                     export_csv = true;
                 }
                 ui.menu_button("图窗", |ui| {
@@ -1867,10 +2188,6 @@ fn render_plot(
                 .x_axis_label(if log_x { format!("{x_label} (log10)") } else { x_label.clone() })
                 .y_axis_label(if log_y { format!("{y_label} (log10)") } else { y_label.clone() });
         }
-        if let Some(style) = legend_text_style(panel.appearance.legend_size, plot_width, plot_height) {
-            plot = plot.legend(Legend::default().position(Corner::RightTop).text_style(style));
-        }
-
         if let Some(group) = link_x_group {
             plot = plot.link_axis(group, true, false);
             if panel.tracking { plot = plot.link_cursor(group, true, false); }
@@ -1922,7 +2239,8 @@ fn render_plot(
                     .filter(|st| !st.alias.trim().is_empty())
                     .map_or(s.label.as_str(), |st| st.alias.trim());
                 let color = style_override.and_then(|st| st.color).unwrap_or(s.color);
-                let width = style_override.map_or(s.width, |st| st.width);
+                let width = style_override.map_or(s.width, |st| st.width)
+                    + if panel.selected_curve.as_deref() == Some(s.key.as_str()) { 0.65 } else { 0. };
                 let stroke = style_override.map_or(s.stroke, |st| st.stroke);
 
                 for segment in segments {
@@ -1970,12 +2288,6 @@ fn render_plot(
                 plot_ui.points(Points::new(vec![b]).name("标记 B").radius(6.0).color(col));
             }
 
-            for annotation in &panel.annotations {
-                let value = [panel.axis_unit().display(annotation.x), annotation.y];
-                if let Some([x, y]) = to_plot(value) {
-                    plot_ui.text(Text::new(PlotPoint::new(x, y), annotation.name.as_str()).color(p.accent));
-                }
-            }
         });
 
         panel.painted_plot = Some((plot_rect.intersect(ui.clip_rect()), ui.ctx().pixels_per_point()));
@@ -2026,29 +2338,35 @@ fn render_plot(
             }
         }
 
+        render_annotations(ui, panel, series, &response.transform, axis_unit, [log_x, log_y], p);
+        if let Some(style) = legend_text_style(panel.appearance.legend_size, plot_width, plot_height) {
+            render_plot_legend(ui, panel, series, available_channels, *response.transform.frame(), style, p);
+        }
+
         let picking = panel.marker_pick != MarkerPickMode::None || panel.annotation_pick;
         let clicked_point = response.response.interact_pointer_pos()
-            .filter(|_| (picking || panel.tracking) && response.response.clicked() && !response.response.double_clicked())
+            .filter(|pointer| response.transform.frame().contains(*pointer)
+                && ((response.response.clicked() && !response.response.double_clicked()) || response.response.secondary_clicked()))
             .and_then(|pointer| nearest_point_on_series(series, &panel.styles, pointer, &response.transform, [log_x, log_y]));
-        if let Some(snapped) = clicked_point {
-            if !picking { panel.cursor = Some(axis_unit.canonical(snapped[0])); }
-            if panel.annotation_pick && panel.annotations.len() < 1024 {
-                panel.annotation_pick = false;
-                panel.annotations.push(vna_formats::project::Annotation {
-                    name: format!("{}, {}", format_eng(snapped[0]), format_eng(snapped[1])),
-                    x: panel.axis_unit().canonical(snapped[0]), y: snapped[1],
-                });
+        if let Some((curve, snapped)) = clicked_point {
+            panel.selected_curve = Some(curve.key.clone());
+            if !picking && panel.tracking && response.response.clicked() {
+                panel.cursor = Some(axis_unit.canonical(snapped[0]));
             }
-            match panel.marker_pick {
-                MarkerPickMode::PickA => {
-                    panel.marker_a = Some(snapped);
-                    panel.marker_pick = MarkerPickMode::None;
+            if response.response.clicked() {
+                if panel.annotation_pick && panel.annotations.len() < 1024 {
+                    panel.annotation_pick = false;
+                    panel.annotations.push(Annotation {
+                        x: axis_unit.canonical(snapped[0]), y: snapped[1],
+                        curve_key: Some(curve.key.clone()), ..Default::default()
+                    });
                 }
-                MarkerPickMode::PickB => {
-                    panel.marker_b = Some(snapped);
-                    panel.marker_pick = MarkerPickMode::None;
+                match panel.marker_pick {
+                    MarkerPickMode::PickA => panel.marker_a = Some(snapped),
+                    MarkerPickMode::PickB => panel.marker_b = Some(snapped),
+                    MarkerPickMode::None => {}
                 }
-                MarkerPickMode::None => {}
+                panel.marker_pick = MarkerPickMode::None;
             }
         }
         response.response.context_menu(|ui| {
@@ -2088,8 +2406,19 @@ fn render_plot(
                 ui.close_menu();
             }
             ui.separator();
+            curve_commands(ui, panel, series);
+            ui.menu_button("导出", |ui| {
+                if ui.add_enabled(!panel.cleared, egui::Button::new("导出 CSV")).clicked() {
+                    export_csv = true;
+                    ui.close_menu();
+                }
+                image_actions(ui, panel);
+            });
             ui.menu_button("数据源与通道平面", |ui| render_plot_data_source_menu(ui, panel, snapshot, visible_channels));
             ui.menu_button("显示选项", |ui| render_appearance_menu(ui, &mut panel.appearance));
+            if can_interpolate && (chrome == PlotChrome::AnalysisHeaderBar || !allow_detach) {
+                ui.menu_button("插值", |ui| edit_interpolation(ui, panel, status_toast));
+            }
             if ui.button("捕获叠加").clicked() {
                 let mut store = vna_core::overlays::Store::default();
                 store.slots[0] = std::mem::take(&mut panel.overlays);
@@ -2124,12 +2453,8 @@ fn render_plot(
                 open_detached = true;
                 ui.close_menu();
             }
-            if ui.button("导出 CSV").clicked() {
-                export_csv = true;
-                ui.close_menu();
-            }
-            image_actions(ui, panel);
         });
+        render_curve_dialogs(ui, panel, series);
         if let Some(x) = panel.cursor.filter(|_| panel.tracking).map(|x| axis_unit.display(x)) {
             let coordinate = if log_x { x.log10() } else { x };
             let frame = *response.transform.frame();
@@ -2268,6 +2593,265 @@ fn legend_text_style(size: LegendSize, width: f32, height: f32) -> Option<egui::
     }
 }
 
+fn curve_commands(ui: &mut egui::Ui, panel: &mut PlotPanelState, series: &[DisplaySeries]) {
+    let selected = panel.selected_curve(series);
+    if ui.add_enabled(selected.is_some(), egui::Button::new("重命名图例")).clicked() {
+        if let Some(curve) = selected {
+            panel.start_curve_rename(curve);
+        }
+        ui.close_menu();
+    }
+    if ui.add_enabled(selected.is_some(), egui::Button::new("隐藏当前曲线")).clicked() {
+        if let Some(curve) = selected {
+            panel.style_for(curve).hidden = true;
+            panel.skip_unusable_selection(series);
+        }
+        ui.close_menu();
+    }
+    if panel.allow_curve_removal && ui.add_enabled(selected.is_some() && panel.removed_curves.len() < 1024,
+        egui::Button::new("删除当前曲线")).clicked() {
+        if let Some(curve) = selected {
+            panel.remove_curve(curve, series);
+        }
+        ui.close_menu();
+        ui.ctx().request_repaint();
+    }
+    let manageable = series.iter().any(|curve| !curve.is_reference);
+    if ui.add_enabled(manageable, egui::Button::new("管理当前图窗曲线")).clicked() {
+        panel.curve_manager_open = true;
+        ui.close_menu();
+    }
+}
+
+fn render_curve_dialogs(ui: &egui::Ui, panel: &mut PlotPanelState, series: &[DisplaySeries]) {
+    if panel.curve_manager_open {
+        let id = ui.id().with((panel.id, "curve-manager"));
+        let mut open = true;
+        let close = egui::Window::new("当前图窗曲线").id(id).open(&mut open)
+            .default_width(430.).show(ui.ctx(), |ui| {
+                let mut close = false;
+                ui.horizontal_wrapped(|ui| {
+                    let show_all = ui.button("恢复全部").clicked();
+                    let hide_all = ui.button("隐藏全部").clicked();
+                    if show_all || hide_all {
+                        for curve in series.iter().filter(|curve| !curve.is_reference) {
+                            if panel.curve_hidden(curve) != hide_all {
+                                panel.style_for(curve).hidden = hide_all;
+                            }
+                        }
+                    }
+                    if ui.button("重置样式").clicked() {
+                        panel.styles.clear();
+                    }
+                    close = ui.button("关闭").clicked();
+                });
+                egui::ScrollArea::vertical().max_height(246.).show(ui, |ui| {
+                    for curve in series.iter().filter(|curve| !curve.is_reference) {
+                        ui.push_id(&curve.key, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let mut visible = !panel.curve_hidden(curve);
+                                if ui.checkbox(&mut visible, "").on_hover_text("显示曲线").changed() {
+                                    panel.style_for(curve).hidden = !visible;
+                                }
+                                let mut color = panel.styles.get(&curve.key).and_then(|style| style.color).unwrap_or(curve.color);
+                                if ui.color_edit_button_srgba(&mut color).changed() {
+                                    panel.style_for(curve).color = Some(color);
+                                }
+                                let mut width = panel.styles.get(&curve.key).map_or(curve.width, |style| style.width);
+                                if ui.add(egui::DragValue::new(&mut width).speed(0.1).clamp_range(0.5..=5.0).suffix("px")).changed() {
+                                    panel.style_for(curve).width = width;
+                                }
+                                let mut stroke = panel.styles.get(&curve.key).map_or(curve.stroke, |style| style.stroke);
+                                let label = match stroke { StrokeKind::Solid => "实线", StrokeKind::Dashed => "虚线", StrokeKind::Dotted => "点线" };
+                                egui::ComboBox::from_id_source("stroke").width(56.).selected_text(label).show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut stroke, StrokeKind::Solid, "实线");
+                                    ui.selectable_value(&mut stroke, StrokeKind::Dashed, "虚线");
+                                    ui.selectable_value(&mut stroke, StrokeKind::Dotted, "点线");
+                                });
+                                if stroke != panel.styles.get(&curve.key).map_or(curve.stroke, |style| style.stroke) {
+                                    panel.style_for(curve).stroke = stroke;
+                                }
+                                let response = ui.add(egui::Label::new(panel.curve_label(curve)).sense(egui::Sense::click()));
+                                if response.clicked() {
+                                    panel.selected_curve = Some(curve.key.clone());
+                                }
+                                if response.double_clicked() || ui.small_button("重命名").clicked() {
+                                    panel.start_curve_rename(curve);
+                                }
+                            });
+                        });
+                    }
+                });
+                close
+            }).and_then(|result| result.inner).unwrap_or(false);
+        panel.curve_manager_open = open && !close;
+        panel.skip_unusable_selection(series);
+    }
+    if let Some(mut rename) = panel.curve_rename.take() {
+        let Some(curve) = series.iter().find(|curve| curve.key == rename.key) else { return; };
+        let mut open = true;
+        let mut finished = false;
+        egui::Window::new("重命名图例").id(ui.id().with((panel.id, "curve-rename")))
+            .open(&mut open).collapsible(false).resizable(false).show(ui.ctx(), |ui| {
+                let field = ui.add(egui::TextEdit::singleline(&mut rename.draft).desired_width(230.).char_limit(512));
+                if !field.has_focus() && ui.memory(|memory| memory.focused().is_none()) { field.request_focus(); }
+                if field.changed() { rename.error = None; }
+                ui.horizontal(|ui| {
+                    let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if ui.button("确定").clicked() || enter {
+                        match panel.rename_curve(curve, &rename.draft, series) {
+                            Ok(()) => finished = true,
+                            Err(error) => {
+                                rename.error = Some(error.to_string());
+                                field.request_focus();
+                            }
+                        }
+                    }
+                    finished |= ui.button("取消").clicked() || ui.input(|input| input.key_pressed(egui::Key::Escape));
+                });
+                if let Some(error) = &rename.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+            });
+        if open && !finished {
+            panel.curve_rename = Some(rename);
+        }
+    }
+}
+
+fn render_plot_legend(
+    ui: &mut egui::Ui, panel: &mut PlotPanelState, series: &[DisplaySeries], channels: &[String],
+    frame: egui::Rect, style: egui::TextStyle, p: Palette,
+) {
+    let data = series.iter().filter(|curve| !panel.curve_hidden(curve)).map(|curve| {
+        let color = panel.styles.get(&curve.key).and_then(|style| style.color).unwrap_or(curve.color);
+        ((!curve.is_reference).then_some(curve), panel.curve_label(curve).to_owned(), color)
+    });
+    let overlays = panel.visible_overlays(channels).map(|overlay| {
+        (None, format!("[叠加] {}", overlay.name), theme::trace_color(overlay.color, p.dark))
+    });
+    let markers = [(panel.marker_a, "标记 A", Color32::from_rgb(201, 133, 31)), (panel.marker_b, "标记 B", p.accent)]
+        .into_iter().filter_map(|(value, label, color)| value.map(|_| (None, label.to_owned(), color)));
+    let rows: Vec<_> = data.chain(overlays).chain(markers).collect();
+    if rows.is_empty() || frame.width() < 90. || frame.height() < 42. { return; }
+    let font = style.resolve(ui.style());
+    let width = rows.iter().map(|(_, label, _)| ui.painter().layout_no_wrap(label.clone(), font.clone(), p.text).size().x)
+        .fold(0., f32::max).min((frame.width() * 0.48).max(65.)) + 27.;
+    let height = (frame.height() * 0.53).max(30.);
+    let area = egui::Rect::from_min_size(frame.right_top() + egui::vec2(-width - 6., 6.), egui::vec2(width, height));
+    let mut legend = ui.child_ui_with_id_source(area, egui::Layout::top_down(egui::Align::Min), (panel.id, "legend"));
+    legend.set_clip_rect(frame.intersect(ui.clip_rect()));
+    let background = legend.painter().add(egui::Shape::Noop);
+    let response = egui::ScrollArea::vertical().max_height(height).show(&mut legend, |ui| {
+        ui.set_width(width);
+        for (curve, label, color) in rows {
+            ui.push_id(curve.map_or(label.as_str(), |item| item.key.as_str()), |ui| {
+                ui.horizontal(|ui| {
+                    let (swatch, _) = ui.allocate_exact_size(egui::vec2(10., 10.), egui::Sense::hover());
+                    ui.painter().line_segment([swatch.left_center(), swatch.right_center()], egui::Stroke::new(2., color));
+                    let selected = curve.is_some_and(|item| panel.selected_curve.as_deref() == Some(item.key.as_str()));
+                    let text = egui::RichText::new(&label).text_style(style.clone()).color(if selected { p.accent } else { p.text });
+                    let response = ui.add(egui::Label::new(text).truncate(true).sense(egui::Sense::click()))
+                        .on_hover_text(&label);
+                    if let Some(curve) = curve {
+                        if response.clicked() || response.secondary_clicked() {
+                            panel.selected_curve = Some(curve.key.clone());
+                        }
+                        if response.double_clicked() {
+                            panel.start_curve_rename(curve);
+                        }
+                        response.context_menu(|ui| curve_commands(ui, panel, series));
+                    }
+                });
+            });
+        }
+    });
+    legend.painter().set(background, egui::Shape::rect_filled(response.inner_rect.expand(3.), 4., p.panel_bg));
+}
+
+fn annotation_text(annotation: &Annotation, axis_unit: XAxisUnit) -> String {
+    if annotation.name.trim().is_empty() {
+        format!("X {}\nY {}", format_eng(axis_unit.display(annotation.x)), format_eng(annotation.y))
+    } else {
+        annotation.name.clone()
+    }
+}
+
+fn render_annotations(
+    ui: &egui::Ui, panel: &mut PlotPanelState, series: &[DisplaySeries], transform: &PlotTransform,
+    axis_unit: XAxisUnit, log_axes: [bool; 2], p: Palette,
+) {
+    let frame = *transform.frame();
+    let clipped = frame.intersect(ui.clip_rect());
+    let painter = ui.painter().with_clip_rect(clipped);
+    let mut remove = None;
+    let primary = egui::PointerButton::Primary;
+    for (index, annotation) in panel.annotations.iter_mut().enumerate() {
+        let values = [axis_unit.display(annotation.x), annotation.y];
+        let [x, y] = std::array::from_fn(|i| if log_axes[i] { values[i].log10() } else { values[i] });
+        let mut anchor = transform.position_from_point(&PlotPoint::new(x, y));
+        if !frame.contains(anchor) { continue; }
+        let id = ui.id().with((panel.id, "annotation", index));
+        let point = egui::Rect::from_center_size(anchor, egui::Vec2::splat(14.));
+        let point_response = ui.interact(point.intersect(clipped), id, egui::Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::Grab);
+        if point_response.dragged_by(primary) {
+            if let Some(pointer) = point_response.interact_pointer_pos() {
+                anchor = frame.clamp(pointer);
+            }
+        } else if point_response.drag_stopped_by(primary) {
+            let pointer = ui.input(|input| input.pointer.latest_pos());
+            if let Some((curve, [x, y])) = pointer.and_then(|pointer| {
+                nearest_point_on_series(series, &panel.styles, frame.clamp(pointer), transform, log_axes)
+            }) {
+                annotation.x = axis_unit.canonical(x);
+                annotation.y = y;
+                annotation.curve_key = Some(curve.key.clone());
+                panel.selected_curve = Some(curve.key.clone());
+                ui.ctx().request_repaint();
+            }
+        }
+        let text = annotation_text(annotation, axis_unit);
+        let galley = painter.layout(text, egui::TextStyle::Small.resolve(ui.style()), p.text, (frame.width() * 0.55).max(20.));
+        let label_size = galley.size() + egui::vec2(10., 6.);
+        let offset = annotation.label_offset.map_or_else(|| {
+            let dx = if anchor.x + label_size.x + 9. > frame.right() { -label_size.x - 9. } else { 9. };
+            let dy = if anchor.y - label_size.y - 7. < frame.top() { 7. } else { -label_size.y - 7. };
+            egui::vec2(dx, dy)
+        }, |[x, y]| egui::vec2(x, y));
+        let label_bounds = egui::Rect::from_min_max(frame.min, (frame.max - label_size).max(frame.min));
+        let mut label_position = label_bounds.clamp(anchor + offset);
+        let label_response = ui.interact(egui::Rect::from_min_size(label_position, label_size).intersect(clipped),
+            id.with("label"), egui::Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Move);
+        if label_response.dragged_by(primary) {
+            label_position = label_bounds.clamp(label_position + label_response.drag_delta());
+            let offset = label_position - anchor;
+            let limit = vna_formats::project::ANNOTATION_OFFSET_LIMIT;
+            annotation.label_offset = Some([offset.x.clamp(-limit, limit), offset.y.clamp(-limit, limit)]);
+        }
+        let label = egui::Rect::from_min_size(label_position, label_size);
+        painter.line_segment([anchor, label.clamp(anchor)], egui::Stroke::new(1., p.accent));
+        painter.rect(label, 3., p.panel_bg, egui::Stroke::new(1., p.accent));
+        painter.galley(label.min + egui::vec2(5., 3.), galley, p.text);
+        painter.circle_filled(anchor, 4., p.accent);
+        (point_response | label_response).context_menu(|ui| {
+            if ui.button("删除此数据标注").clicked() {
+                remove = Some(Some(index));
+                ui.close_menu();
+            }
+            if ui.button("删除全部数据标注").clicked() {
+                remove = Some(None);
+                ui.close_menu();
+            }
+        });
+    }
+    match remove {
+        Some(Some(index)) => { panel.annotations.remove(index); }
+        Some(None) => panel.annotations.clear(),
+        None => {}
+    }
+}
+
 fn render_appearance_menu(ui: &mut egui::Ui, appearance: &mut PlotAppearance) {
     ui.checkbox(&mut appearance.show_grid, "显示网格");
     ui.checkbox(&mut appearance.show_axis_labels, "显示轴标题");
@@ -2294,7 +2878,7 @@ fn annotation_editor(ui: &mut egui::Ui, panel: &mut PlotPanelState) {
             ui.push_id(index, |ui| {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut annotation.name)
-                        .desired_width(132.0).char_limit(256))
+                        .desired_width(132.0).char_limit(256).hint_text("使用坐标标签"))
                         .on_hover_text(format!("({}, {})",
                             format_eng(axis_unit.display(annotation.x)), format_eng(annotation.y)));
                     if ui.small_button("删除").clicked() {
@@ -2315,6 +2899,231 @@ fn annotation_editor(ui: &mut egui::Ui, panel: &mut PlotPanelState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn interaction_snapshot() -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        for (id, name, y) in [(1, "Reference", [0., 1., 0.]), (2, "Response", [2., 3., 2.])] {
+            Arc::make_mut(&mut snapshot.workspace).curves.push(WorkspaceCurve {
+                id, name: name.into(), trace: TraceKind::Time, unit: "V".into(),
+                data: CurveData::Real { x: vec![0., 1., 2.], y: y.into_iter().map(Some).collect() },
+                provenance: Default::default(), nonpositive_clipped: false,
+            });
+            snapshot.workspace_upper.push(id);
+        }
+        snapshot
+    }
+
+    fn pointer_button(pos: egui::Pos2, pressed: bool, button: egui::PointerButton) -> egui::Event {
+        egui::Event::PointerButton { pos, pressed, button, modifiers: egui::Modifiers::NONE }
+    }
+
+    fn shape_label(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<egui::Pos2> {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|shape| find(&shape.shape, label))
+    }
+
+    #[test]
+    fn plot_context_and_legend_use_the_same_selection_and_visibility() {
+        let snapshot = interaction_snapshot();
+        let primary = egui::PointerButton::Primary;
+        let secondary = egui::PointerButton::Secondary;
+        for chrome in [PlotChrome::AnalysisHeaderBar, PlotChrome::LeftAxisSidebar, PlotChrome::Standard] {
+            let ctx = egui::Context::default();
+            let mut panel = PlotPanelState::new("curve_interactions", "Time", TraceKind::Time);
+            panel.appearance.legend_size = LegendSize::Small;
+            let paint = |panel: &mut PlotPanelState, events| {
+                ctx.run(egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.))),
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_plot(ui, panel, &snapshot, PlotSlot::Upper, &[], Palette::of(false), 350.,
+                            None, &mut None, chrome != PlotChrome::Standard, chrome);
+                    });
+                }).shapes
+            };
+            let first = paint(&mut panel, vec![]);
+            let label = shape_label(&first, "Response [V]").unwrap();
+            let bounds = panel.last_bounds.unwrap();
+            for _ in 0..2 {
+                paint(&mut panel, vec![egui::Event::PointerMoved(label), pointer_button(label, true, primary)]);
+                paint(&mut panel, vec![pointer_button(label, false, primary)]);
+            }
+            assert_eq!(panel.selected_curve.as_deref(), Some("ws#2"));
+            assert_eq!(panel.curve_rename.take().unwrap().key, "ws#2");
+            assert_eq!(panel.last_bounds.unwrap(), bounds);
+
+            paint(&mut panel, vec![egui::Event::PointerMoved(label), pointer_button(label, true, secondary)]);
+            paint(&mut panel, vec![pointer_button(label, false, secondary)]);
+            let popup = paint(&mut panel, vec![]);
+            assert_eq!(shape_label(&popup, "删除当前曲线").is_some(), chrome == PlotChrome::AnalysisHeaderBar);
+            let hide = shape_label(&popup, "隐藏当前曲线").unwrap();
+            paint(&mut panel, vec![egui::Event::PointerMoved(hide), pointer_button(hide, true, primary)]);
+            paint(&mut panel, vec![pointer_button(hide, false, primary)]);
+            assert!(panel.styles["ws#2"].hidden);
+            assert_eq!(panel.selected_curve.as_deref(), Some("ws#1"));
+
+            let mut csv = Vec::new();
+            let series = panel.series(&snapshot, PlotSlot::Upper, &[], false);
+            write_series_csv(&mut csv, &series.0, &panel.styles, "s", None, std::iter::empty()).unwrap();
+            let csv = String::from_utf8(csv).unwrap();
+            assert!(csv.contains("Reference [V]_y") && !csv.contains("Response"));
+            assert!(panel.rename_curve(&series.0[0], "Response [V]", &series.0).is_err());
+            assert!(panel.rename_curve(&series.0[0], "  ", &series.0).is_err());
+            panel.rename_curve(&series.0[0], "  测点一  ", &series.0).unwrap();
+            assert_eq!(panel.curve_label(&series.0[0]), "测点一");
+            panel.style_for(&series.0[0]).hidden = true;
+            let range = panel.painted_plot.unwrap().0;
+            let point = range.center();
+            paint(&mut panel, vec![egui::Event::PointerMoved(point), pointer_button(point, true, secondary)]);
+            paint(&mut panel, vec![pointer_button(point, false, secondary)]);
+            let popup = paint(&mut panel, vec![]);
+            let manage = shape_label(&popup, "管理当前图窗曲线").unwrap();
+            paint(&mut panel, vec![egui::Event::PointerMoved(manage), pointer_button(manage, true, primary)]);
+            paint(&mut panel, vec![pointer_button(manage, false, primary)]);
+            assert!(panel.curve_manager_open);
+            paint(&mut panel, vec![]);
+            let manager = paint(&mut panel, vec![]);
+            let restore = shape_label(&manager, "恢复全部").unwrap();
+            paint(&mut panel, vec![egui::Event::PointerMoved(restore), pointer_button(restore, true, primary)]);
+            paint(&mut panel, vec![pointer_button(restore, false, primary)]);
+            assert!(series.0.iter().all(|item| !panel.curve_hidden(item)));
+        }
+    }
+
+    #[test]
+    fn deleting_a_plot_curve_keeps_the_source_and_drops_only_its_annotation() {
+        let snapshot = interaction_snapshot();
+        let mut panel = PlotPanelState::new("delete_curve", "Time", TraceKind::Time);
+        panel.allow_curve_removal = true;
+        panel.annotations = vec![
+            Annotation { curve_key: Some("ws#1".into()), x: 1., y: 1., ..Default::default() },
+            Annotation { curve_key: Some("ws#2".into()), x: 1., y: 3., ..Default::default() },
+            Annotation { x: 0., y: 0., ..Default::default() },
+        ];
+        panel.selected_curve = Some("ws#2".into());
+        let series = panel.series(&snapshot, PlotSlot::Upper, &[], false);
+        let selected = panel.selected_curve(&series.0).unwrap();
+        panel.remove_curve(selected, &series.0);
+        assert_eq!(panel.selected_curve.as_deref(), Some("ws#1"));
+        assert_eq!(panel.annotations.len(), 2);
+        assert_eq!(panel.annotations[0].curve_key.as_deref(), Some("ws#1"));
+        assert!(panel.annotations[1].curve_key.is_none());
+        assert_eq!(snapshot.workspace.curves.len(), 2);
+
+        panel.open_detached(&snapshot, PlotSlot::Upper, &[]);
+        let detached_handle = panel.detached.as_ref().unwrap();
+        let mut detached = detached_handle.lock().unwrap();
+        assert!(detached.panel.allow_curve_removal);
+        let visible = detached.panel.series(&snapshot, PlotSlot::Upper, &[], false);
+        detached.panel.remove_curve(&visible.0[0], &visible.0);
+        assert!(detached.panel.series(&snapshot, PlotSlot::Upper, &[], false).0.is_empty());
+        drop(detached);
+
+        let mut display = vna_formats::project::Display::default();
+        panel.save_styles(&mut display.views[0]);
+        display.views[0].annotations = panel.annotations.clone();
+        let restored: vna_formats::project::Display =
+            serde_json::from_slice(&serde_json::to_vec(&display).unwrap()).unwrap();
+        restored.validate().unwrap();
+        let mut reopened = PlotPanelState::new("reopened", "Time", TraceKind::Time);
+        reopened.restore_styles(&restored.views[0], false);
+        let visible = reopened.series(&snapshot, PlotSlot::Upper, &[], false);
+        let mut csv = Vec::new();
+        write_series_csv(&mut csv, &visible.0, &reopened.styles, "s", None, std::iter::empty()).unwrap();
+        let csv = String::from_utf8(csv).unwrap();
+        assert!(csv.contains("Reference [V]_y") && !csv.contains("Response"));
+
+        reopened.before_replot(false, false).unwrap();
+        assert_eq!(reopened.series(&snapshot, PlotSlot::Upper, &[], false).0.len(), 2);
+    }
+
+    #[test]
+    fn annotation_drag_moves_anchor_and_label_independently() {
+        let snapshot = interaction_snapshot();
+        let mut panel = PlotPanelState::new("annotation_drag", "Time", TraceKind::Time);
+        panel.x_unit = XAxisUnit::Milliseconds;
+        panel.annotations.push(Annotation { x: 1., y: 1., ..Default::default() });
+        let ctx = egui::Context::default();
+        let primary = egui::PointerButton::Primary;
+        let transform = PlotTransform::new(
+            egui::Rect::from_min_max(egui::pos2(20., 20.), egui::pos2(700., 400.)),
+            PlotBounds::from_min_max([-100., -1.], [2100., 4.]), false, false,
+        );
+        let series = panel.series(&snapshot, PlotSlot::Upper, &[], false);
+        let paint = |panel: &mut PlotPanelState, events| {
+            ctx.run(egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_annotations(ui, panel, &series.0, &transform, XAxisUnit::Milliseconds, [false, false], Palette::of(false));
+                });
+            }).shapes
+        };
+        paint(&mut panel, vec![]);
+        let original = transform.position_from_point(&PlotPoint::new(1000., 1.));
+        let target = transform.position_from_point(&PlotPoint::new(2000., 2.));
+        paint(&mut panel, vec![egui::Event::PointerMoved(original), pointer_button(original, true, primary)]);
+        paint(&mut panel, vec![egui::Event::PointerMoved(target)]);
+        paint(&mut panel, vec![pointer_button(target, false, primary)]);
+        assert_eq!((panel.annotations[0].x, panel.annotations[0].y), (2., 2.));
+        let rendered = paint(&mut panel, vec![]);
+        let text = annotation_text(&panel.annotations[0], XAxisUnit::Milliseconds);
+        let label = shape_label(&rendered, &text).unwrap();
+        let moved = label + egui::vec2(-50., -35.);
+        paint(&mut panel, vec![egui::Event::PointerMoved(label), pointer_button(label, true, primary)]);
+        paint(&mut panel, vec![egui::Event::PointerMoved(moved)]);
+        paint(&mut panel, vec![pointer_button(moved, false, primary)]);
+        assert_eq!((panel.annotations[0].x, panel.annotations[0].y), (2., 2.));
+        assert!(panel.annotations[0].label_offset.is_some());
+        let stored = serde_json::to_string(&panel.annotations[0]).unwrap();
+        let restored: Annotation = serde_json::from_str(&stored).unwrap();
+        assert_eq!(restored.label_offset, panel.annotations[0].label_offset);
+        assert_eq!(restored.curve_key.as_deref(), Some("ws#2"));
+        let legacy: Annotation = serde_json::from_str(r#"{"name":"probe","x":1,"y":6}"#).unwrap();
+        assert_eq!(legacy.label_offset, None);
+        assert_eq!(legacy.curve_key, None);
+    }
+
+    #[test]
+    fn plot_interpolation_recomputes_from_source_and_clear_keeps_workspace_data() {
+        let mut snapshot = Snapshot::default();
+        Arc::make_mut(&mut snapshot.workspace).curves.push(WorkspaceCurve {
+            id: 1, name: "Time".into(), trace: TraceKind::Time, unit: "V".into(),
+            data: CurveData::Real { x: vec![0., 1., 2.], y: vec![Some(0.), Some(1.), Some(0.)] },
+            provenance: Default::default(), nonpositive_clipped: false,
+        });
+        snapshot.workspace_upper.push(1);
+        let mut panel = PlotPanelState::new("resample_test", "Time", TraceKind::Time);
+        panel.x_unit = XAxisUnit::Milliseconds;
+        let original = panel.series(&snapshot, PlotSlot::Upper, &[], false);
+        let grid = PlotGrid::TimePoints { count: 5, duration_s: 2. };
+        assert_eq!(panel.apply_interpolation(&original.0, grid).unwrap(), 1);
+        let resampled = panel.series(&snapshot, PlotSlot::Upper, &[], false);
+        assert_eq!(resampled.0[0].x, [0., 500., 1000., 1500., 2000.]);
+        assert_eq!(resampled.0[0].y, [0., 0.5, 1., 0.5, 0.]);
+        assert_eq!(snapshot.workspace.curves[0].data.axis(), &[0., 1., 2.]);
+
+        panel.reset_curve_view();
+        assert_eq!(panel.series(&snapshot, PlotSlot::Upper, &[], false).0[0].x, original.0[0].x);
+        panel.marker_a = Some([1000., 1.]);
+        panel.clear_curves();
+        assert!(panel.series(&snapshot, PlotSlot::Upper, &[], false).0.is_empty());
+        assert!(panel.marker_a.is_none());
+        panel.cleared = false;
+        assert_eq!(panel.series(&snapshot, PlotSlot::Upper, &[], false).0[0].x, original.0[0].x);
+    }
 
     #[test]
     fn middle_pan_records_one_view_and_cursor_uses_canonical_units() {
@@ -2421,13 +3230,11 @@ mod tests {
         );
         let pointer = transform.position_from_point(&PlotPoint::new(105_f64.log10(), 0.011_f64.log10()));
         assert_eq!(
-            nearest_point_on_series(&input, &styles, pointer, &transform, [true, true]),
-            Some([100., 0.01]),
+            nearest_point_on_series(&input, &styles, pointer, &transform, [true, true])
+                .map(|(curve, point)| (curve.key.as_str(), point)),
+            Some(("xy", [100., 0.01])),
         );
-        assert_eq!(
-            nearest_point_on_series(&input[1..], &styles, pointer, &transform, [true, true]),
-            None,
-        );
+        assert!(nearest_point_on_series(&input[1..], &styles, pointer, &transform, [true, true]).is_none());
     }
 
     #[test]
@@ -2545,7 +3352,7 @@ mod tests {
         panel.appearance = PlotAppearance {
             show_grid: false, show_axis_labels: true, legend_size: LegendSize::Small,
         };
-        panel.annotations.push(vna_formats::project::Annotation { name: "标记".into(), x: 1., y: 3. });
+        panel.annotations.push(Annotation { name: "标记".into(), x: 1., y: 3., ..Default::default() });
         let mut snapshot = Snapshot::default();
         snapshot.revision = 23;
         panel.open_detached(&snapshot, PlotSlot::Upper, &[true, false]);

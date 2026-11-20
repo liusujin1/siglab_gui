@@ -380,7 +380,8 @@ fn archived_choices(snapshot: &Snapshot) -> Vec<(usize, String)> {
         .iter()
         .enumerate()
         .filter_map(|(index, name)| {
-            entry.archived_channel_number(index).map(|number| (index, format!("#{number} · {name}")))
+            let label = entry.channel_label(name);
+            entry.archived_channel_number(index).map(|number| (index, format!("#{number} · {label}")))
         })
         .collect()
 }

@@ -11,7 +11,7 @@ pub mod mimo;
 pub mod coupling;
 pub mod modal;
 pub mod curves;
-mod resample;
+pub mod resample;
 pub mod workspace;
 pub mod logs;
 pub mod units;

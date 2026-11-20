@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use vna_core::{
-    analysis::{AnalysisOptions, Calibration},
+    analysis::AnalysisOptions,
     Dataset, Error, Result,
 };
 use vna_formats::external_import::{apply_ide_factors, is_ide_trace, IDE_SUFFIXES};
@@ -33,24 +33,63 @@ fn parse_factors(factors: &[String; 4]) -> Result<[Option<f64>; 4]> {
     Ok(parsed)
 }
 
-fn editable_calibrations(dataset: &Dataset) -> Result<Vec<Calibration>> {
-    let recorded = AnalysisOptions::for_dataset(dataset)?.calibrations;
-    if !recorded.is_empty() {
-        return Ok(recorded);
+#[derive(Default)]
+pub struct ChannelEdit {
+    applied: Option<(u64, String, String, f64)>,
+    alias: String,
+    factor: String,
+}
+
+impl ChannelEdit {
+    pub fn render(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, visible: &[bool],
+        draft: &AnalysisOptions, runtime: &Runtime, message: &mut Option<String>) {
+        let mut selected = snapshot.channels.iter().enumerate()
+            .filter(|(index, _)| visible.get(*index).copied().unwrap_or(true));
+        let (Some((index, channel)), None) = (selected.next(), selected.next()) else {
+            self.applied = None;
+            return;
+        };
+        let Some(entry) = snapshot.datasets.iter().find(|entry| Some(entry.id) == snapshot.active_dataset) else { return };
+        let Some(config) = entry.session.ai_channels.iter().find(|config| &config.name == channel) else { return };
+        let factor = entry.options.calibrations.get(index).map_or(1., |calibration| calibration.factor);
+        let previous = (entry.id, channel.clone(), config.label.clone(), factor);
+        if self.applied.as_ref() != Some(&previous) {
+            self.alias.clone_from(&previous.2);
+            self.factor = factor.to_string();
+            self.applied = Some(previous);
+        }
+        ui.add_enabled_ui(!snapshot.busy, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("重命名");
+                let rename = ui.add(egui::TextEdit::singleline(&mut self.alias).desired_width(84.)
+                    .hint_text(channel).char_limit(256));
+                ui.label("系数");
+                let scale = ui.add(egui::TextEdit::singleline(&mut self.factor).desired_width(70.));
+                let enter = (rename.lost_focus() || scale.lost_focus()) && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let changed = self.alias.trim() != config.label || self.factor.trim() != factor.to_string();
+                if ui.add_enabled(changed, egui::Button::new("应用")).clicked() || (enter && changed) {
+                    let prepared = (|| -> Result<_> {
+                        let replacement = self.factor.trim().parse::<f64>().ok().filter(|value| value.is_finite())
+                            .ok_or_else(|| Error::Invalid("通道系数必须为有限数值".into()))?;
+                        let options = if replacement != factor {
+                            let mut options = if entry.analysis.is_some() { draft.clone() } else { entry.options.clone() };
+                            options.calibrations = options.editable_calibrations(&entry.dataset)?;
+                            options.calibrations.get_mut(index)
+                                .ok_or_else(|| Error::Invalid("通道标定与当前数据不匹配".into()))?.factor = replacement;
+                            Some(options)
+                        } else { None };
+                        Ok(Request::EditAnalysisChannel {
+                            id: entry.id, channel: channel.clone(), alias: self.alias.trim().to_owned(), options,
+                        })
+                    })();
+                    match prepared {
+                        Ok(request) => runtime.request(request),
+                        Err(error) => *message = Some(error.to_string()),
+                    }
+                }
+            });
+        });
     }
-    Ok(dataset
-        .channel_names
-        .iter()
-        .enumerate()
-        .map(|(index, _)| Calibration {
-            factor: 1.,
-            unit: dataset
-                .units
-                .get(index)
-                .cloned()
-                .unwrap_or_else(|| "V".into()),
-        })
-        .collect())
 }
 
 pub fn render_data_options(
@@ -108,7 +147,7 @@ pub fn render_data_options(
     }
     egui::CollapsingHeader::new("通道标定").show(ui, |ui| {
         if draft.calibrations.is_empty() || ui.button("恢复源文件标定").clicked() {
-            match editable_calibrations(dataset) {
+            match AnalysisOptions::default().editable_calibrations(dataset) {
                 Ok(calibrations) => draft.calibrations = calibrations,
                 Err(error) => *message = Some(error.to_string()),
             }

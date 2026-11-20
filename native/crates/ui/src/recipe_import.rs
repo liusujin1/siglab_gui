@@ -101,6 +101,7 @@ pub fn series(
         None
     };
     let mut curve = if let Some(mut archive) = archived {
+        crate::plot_data::ArchivedGains::new(entry).apply(&mut archive)?;
         archive.provenance.parent_ids = vec![archive.id];
         archive
     } else if matches!(trace, TraceKind::Time | TraceKind::Psd) {
@@ -151,4 +152,42 @@ pub fn series(
     curve.name = label.into();
     curve.provenance.source_files = vec![entry.source.to_string_lossy().into_owned()];
     Ok(Some(curve))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{runtime::{Request, Runtime}, Product};
+    use std::{path::Path, time::{Duration, Instant}};
+
+    #[test]
+    fn legacy_recipe_psd_scales_archived_power_once_and_keeps_its_source() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let runtime = Runtime::start(Product::Analysis);
+        runtime.request(Request::Load { path: root.join("../../../dsa/vna/sample.vna") });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut view = loop {
+            let view = runtime.snapshot();
+            assert!(view.error.is_none(), "{:?}", view.error);
+            if !view.busy && !view.datasets.is_empty() { break view; }
+            assert!(Instant::now() < deadline, "{}", view.status);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let cancel = AtomicBool::new(false);
+        let baseline = series(&view, "sample+ch1", TraceKind::Psd, &cancel).unwrap().unwrap();
+        assert_eq!(baseline.provenance.parent_ids.len(), 1);
+        let entry = &mut view.datasets[0];
+        entry.options.calibrations = entry.options.editable_calibrations(&entry.dataset).unwrap();
+        entry.options.calibrations[0].factor *= -2.;
+        let calibrated = series(&view, "sample+ch1", TraceKind::Psd, &cancel).unwrap().unwrap();
+        assert_eq!(calibrated.provenance.parent_ids, baseline.provenance.parent_ids);
+        assert_eq!(calibrated.unit, baseline.unit);
+        let original = baseline.data.as_real().unwrap();
+        let adjusted = calibrated.data.as_real().unwrap();
+        assert_eq!(original.x, adjusted.x);
+        assert!(original.y.iter().any(|&value| value > 0.));
+        for (old, new) in original.y.iter().zip(&adjusted.y) {
+            assert!((old * 4. - new).abs() <= 1e-10 + new.abs() * 1e-6);
+        }
+    }
 }

@@ -1478,7 +1478,7 @@ fn project_display(app:&App)->vna_formats::project::Display{
     vna_formats::project::Display{
         top:app.top.kind(),bottom:app.bottom.kind(),value_mode:app.display_mode,dark:app.dark,
         overlays:app.overlays.clone(),vc_levels:app.vc_levels.clone(),
-        integration_index:app.integration_index,single_plot:app.single_plot,link_x_axes:false,
+        integration_index:app.integration_index,single_plot:app.single_plot,link_x_axes:false,hold_plots:false,
         visible_channels:app.display_channels.iter().zip(&app.visible).filter(|(_,visible)|**visible).map(|(name,_)|name.clone()).collect(),
         all_channels_hidden:!app.display_channels.is_empty() && !app.visible.iter().any(|&visible| visible),
         views:std::array::from_fn(|i|{
@@ -1487,11 +1487,12 @@ fn project_display(app:&App)->vna_formats::project::Display{
                 appearance:view.appearance,x_unit:view.x_unit,history:view.history.clone(),
                 xy_channel:view.xy_channel.clone(),xy_x_mode:view.xy_x_mode,fft_channel_plane:view.fft_channel_plane,
                 curve_styles:view.curve_styles.clone(),curve_presentation:view.presentation.clone(),value_mode:view.value_mode,
+                removed_curves:Default::default(),
                 channel_selection:view.channel_selection.clone(),integration_index:view.integration_index,
                 show_vna_spectra:view.show_vna_spectra,vna_reference:view.vna_reference.clone(),
                 annotations:view.annotations.clone(),markers:view.markers.clone(),
                 legacy_window_correction:view.legacy_window_correction, legacy_display_units:view.legacy_display_units,
-                overlays_visible: None, vc_levels: None}
+                overlays_visible: None, vc_levels: None, interpolation: None, cleared: false, held_curves: Vec::new()}
         }),
     }
 }

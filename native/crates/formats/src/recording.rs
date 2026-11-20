@@ -1,4 +1,4 @@
-use crate::session::atomic_write;
+use crate::session::{atomic_write, atomic_write_cancellable};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs::{File, OpenOptions}, io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf}, sync::atomic::{AtomicBool,Ordering}};
@@ -387,13 +387,18 @@ impl RecordingReader {
     }
     pub fn seek_sample_cancellable(&mut self,position:u64,cancel:&AtomicBool)->Result<()> {
         if position>self.total_samples{return Err(Error::Invalid("Recording seek exceeds sample count".into()));}
+        if cancel.load(Ordering::Relaxed){return Err(Error::Invalid("已取消记录定位".into()));}
         let mut start=0;
-        self.reader=None;self.remaining=0;self.segment_index=self.segments.len();
         for index in 0..self.segments.len() {
             let end=start+self.segments[index].1;
-            if position<end {self.open_segment(index,position-start,cancel)?;break;}
+            if position<end {
+                self.open_segment(index,position-start,cancel)?;
+                self.position=position;self.frame_index=0;
+                return Ok(());
+            }
             start=end;
         }
+        self.reader=None;self.remaining=0;self.segment_index=self.segments.len();
         self.position=position;self.frame_index=0;Ok(())
     }
     fn metadata(&self,start:u64,count:u64)->BTreeMap<String,Value> {
@@ -521,6 +526,7 @@ fn load_range(mut reader:RecordingReader,start:u64,end:u64,cancel:&AtomicBool,
         for (row,chunk) in values.iter_mut().zip(frame.volts){row.extend(chunk);}
         progress(loaded,count);
     }
+    if cancel.load(Ordering::Relaxed){return Err(Error::Invalid("已取消记录读取".into()));}
     let mut metadata=reader.metadata(start,count);
     if timestamps.iter().any(|v|!v.is_null()){metadata.insert("sample_unix_ns".into(),json!(timestamps));}
     let path=&reader.manifest;
@@ -531,13 +537,14 @@ fn load_range(mut reader:RecordingReader,start:u64,end:u64,cancel:&AtomicBool,
 pub fn export_recording_csv(source:&Path,target:&Path,cancel:&AtomicBool,
     progress:&mut impl FnMut(u64,u64))->Result<()> {
     let mut reader=RecordingReader::open_cancellable(source,cancel)?;
-    let target_absolute=if target.exists(){target.canonicalize()?}else{target.parent().unwrap_or(Path::new(".")).canonicalize()?.join(
+    let target_absolute=if target.exists(){target.canonicalize()?}else{target.parent()
+        .filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?.join(
         target.file_name().ok_or_else(||Error::Invalid("Missing export filename".into()))?)};
     if target_absolute==reader.manifest||reader.segments.iter().any(|(path,_,_)|path.canonicalize().ok().as_ref()==Some(&target_absolute))
         || reader.dasp.as_ref().is_some_and(|dasp| dasp.is_source_file(&target_absolute)) {
         return Err(Error::Invalid("导出不能覆盖源记录或清单".into()));
     }
-    atomic_write(target,|file|{
+    atomic_write_cancellable(target,cancel,|file|{
         let mut writer=csv::Writer::from_writer(file);
         writer.write_record(std::iter::once("time_seconds").chain(reader.channels.iter().map(String::as_str))).map_err(crate::format_error)?;
         let mut position=0;
@@ -597,7 +604,7 @@ mod tests {
     #[test]
     fn binary_recording_rolls_segments_without_losing_samples() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("record");
+        let path = root.path().join("连续记录");
         let mut session = SessionConfig::default(); session.acquisition.sample_rate = 1000.0;
         let mut writer = RecordingWriter::create(&path, session, vec!["ai0".into()], 0.005).unwrap();
         let frame = Frame { sample_rate: 1000.0, channel_names: vec!["ai0".into()],
@@ -614,7 +621,10 @@ mod tests {
         assert_eq!(middle.metadata["recording_sample_start"],4);
         let mut reader=RecordingReader::open(&path).unwrap();
         reader.seek_sample(9).unwrap();
-        assert_eq!(reader.read(4).unwrap().unwrap().volts[0],vec![9.,10.,11.,12.]);
+        assert_eq!(reader.read(2).unwrap().unwrap().volts[0],vec![9.,10.]);
+        let cancelled = AtomicBool::new(true);
+        assert!(reader.seek_sample_cancellable(1, &cancelled).is_err());
+        assert_eq!(reader.read(2).unwrap().unwrap().volts[0],vec![11.,12.]);
         reader.seek_sample(2).unwrap();
         assert_eq!(reader.read(2).unwrap().unwrap().volts[0],vec![2.,3.]);
         reader.seek_sample(13).unwrap();
@@ -626,6 +636,15 @@ mod tests {
         std::fs::write(&target,b"keep").unwrap();
         assert!(export_recording_csv(&path,&target,&AtomicBool::new(true),&mut|_,_|{}).is_err());
         assert_eq!(std::fs::read(&target).unwrap(),b"keep");
+        let cancel = AtomicBool::new(false);
+        assert!(export_recording_csv(&path, &target, &cancel, &mut |_, _| {
+            cancel.store(true, Ordering::Relaxed);
+        }).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        cancel.store(false, Ordering::Relaxed);
+        assert!(load_recording_range(&path, 4, 11, &cancel, &mut |_, _| {
+            cancel.store(true, Ordering::Relaxed);
+        }).is_err());
     }
     #[test]
     fn range_beyond_million_is_seeked_without_loading_prefix_and_keeps_calibration() {

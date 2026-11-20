@@ -835,6 +835,8 @@ fn check_archived_measurement_inverse(extension: &str) {
     let bins = measured.frequencies.len();
     measured.autospectrum = vec![vec![2.; bins], vec![3.; bins]];
     measured.cross_spectrum = vec![vec![2.0.into(); bins], vec![Complex64::new(0., 1.); bins]];
+    measured.frf = vec![vec![1.0.into(); bins], vec![Complex64::new(2., 1.); bins]];
+    measured.coherence = vec![vec![1.; bins], vec![0.8; bins]];
     if extension == "vna" {
         vna_formats::legacy_vna::write(&source, &session, &frame, Some(&measured)).unwrap();
     } else {
@@ -852,8 +854,28 @@ fn check_archived_measurement_inverse(extension: &str) {
     };
     runtime.request(Request::Load { path: source.clone() });
     let loaded = wait(&|state| state.dataset.is_some());
-    let archived_ids = &loaded.datasets[0].archived_spectra;
+    let entry = &loaded.datasets[0];
+    let archived_ids = &entry.archived_spectra;
     assert!(archived_ids.len() >= 3);
+    let selection = vna_ui::foundation::Selection {
+        vibration_source: Some(vna_ui::foundation::SourceKey::Dataset(entry.id)),
+        vibration_channels: vec![1],
+        stiffness_source: Some(vna_ui::foundation::SourceKey::Dataset(entry.id)),
+        reference_channel: 0,
+        response_channels: vec![1],
+    };
+    runtime.request(Request::Foundation(selection.clone()));
+    let baseline = wait(&|state| state.foundation_report.is_some());
+    let baseline = baseline.foundation_report.unwrap();
+    let mut calibration = entry.options.clone();
+    calibration.calibrations = calibration.editable_calibrations(&entry.dataset).unwrap();
+    calibration.calibrations[0].factor *= 2.;
+    calibration.calibrations[1].factor *= -3.;
+    runtime.request(Request::EditAnalysisChannel {
+        id: entry.id, channel: entry.dataset.channel_names[1].clone(), alias: "响应轴".into(),
+        options: Some(calibration),
+    });
+    wait(&|state| state.status == "已更新分析通道");
     let mut ids = vec![];
     for index in 0..4 {
         let gain = if matches!(index, 0 | 3) { 2. } else { 0. };
@@ -883,18 +905,54 @@ fn check_archived_measurement_inverse(extension: &str) {
     assert!(removed, "{} was still locked after import", source.display());
     runtime.request(Request::Load { path: project });
     wait(&|state| state.status == "分析工程已恢复");
+    runtime.request(Request::Foundation(selection));
+    let computed = wait(&|state| state.foundation_report.as_ref().is_some_and(|report| {
+        report.stiffness.first().is_some_and(|curve| curve.name.contains("响应轴"))
+    }));
+    let computed = computed.foundation_report.unwrap();
+    for (old, new, scale) in [
+        (&baseline.vibration[0], &computed.vibration[0], 3.),
+        (&baseline.stiffness[0], &computed.stiffness[0], 2. / 3.),
+        (&baseline.coherence[0], &computed.coherence[0], 1.),
+    ] {
+        assert_eq!(old.provenance.parent_ids.len(), 1);
+        assert_eq!(new.provenance.parent_ids, old.provenance.parent_ids);
+        let (CurveData::Real { x, y }, CurveData::Real { x: new_x, y: new_y }) = (&old.data, &new.data)
+            else { panic!("expected a real curve"); };
+        assert_eq!(x, new_x);
+        assert!(y.iter().flatten().any(|value| *value != 0.));
+        for (old, new) in y.iter().zip(new_y) {
+            match (old, new) {
+                (Some(old), Some(new)) => assert!((old * scale - new).abs() <= 1e-10 + new.abs() * 1e-6),
+                (None, None) => {}
+                _ => panic!("calibration changed missing data"),
+            }
+        }
+    }
     let request = || Request::Mimo(MimoRequest::Evaluate { target: MimoTarget::ArchivedChannels(vec![1, 0]),
         direction: Direction::Inverse, floor: 0. });
     runtime.request(request());
     let resolved = wait(&|state| state.mimo_result.is_some());
     let result = resolved.mimo_result.as_ref().unwrap();
     let names = &loaded.dataset.as_ref().unwrap().channel_names;
-    assert_eq!(result.archived_channels, Some(vec![names[1].clone(), names[0].clone()]));
+    assert_eq!(result.archived_channels, Some(vec!["响应轴".into(), names[0].clone()]));
     let target = &result.verification.as_ref().unwrap().target.values[0];
-    assert_eq!(target[0][0], 27.0.into());
-    assert_eq!(target[1][1], 8.0.into());
-    assert_eq!(target[0][1], Complex64::new(0., 6.));
-    assert!((result.spectrum.values[0][0][1] - Complex64::new(0., 1.5)).norm() < 1e-10);
+    assert_eq!(target[0][0], 243.0.into());
+    assert_eq!(target[1][1], 32.0.into());
+    assert_eq!(target[0][1], Complex64::new(0., -36.));
+    assert!((result.spectrum.values[0][0][1] - Complex64::new(0., -9.)).norm() < 1e-10);
+    if extension == "h5" {
+        let entry = &resolved.datasets[0];
+        let fft = resolved.workspace.curves.iter().find(|curve| entry.owns_archive_curve(curve)
+            && curve.trace == TraceKind::Fft && curve.provenance.metadata["source_response_number"] == 2).unwrap();
+        runtime.request(Request::Workspace(WorkspaceRequest::AddDatasetCurve {
+            dataset: entry.id, source: vna_ui::runtime::DatasetCurveSource::Archived { id: fft.id },
+        }));
+        let copied = wait(&|state| state.revision > resolved.revision && state.status == "数据源曲线已加入工作区");
+        let curve = copied.workspace.curves.last().unwrap();
+        assert_eq!(curve.provenance.parent_ids, [fft.id]);
+        assert_eq!(curve.provenance.metadata["archive_calibration_gain"], -3.);
+    }
     let cross = resolved.workspace.curves.iter().find(|curve| archived_ids.contains(&curve.id)
         && curve.trace == TraceKind::CrossSpectrum && ["vna_channel_number", "source_response_number"].into_iter()
             .any(|key| curve.provenance.metadata.get(key).and_then(serde_json::Value::as_u64) == Some(2))).unwrap().id;
@@ -955,6 +1013,33 @@ fn measured_three_channel_mimo_preserves_axis_order_and_phase_after_project_reop
         assert!(started.elapsed() < Duration::from_secs(15), "{}", view.status);
         std::thread::sleep(Duration::from_millis(10));
     }
+    let entry = &loaded.datasets[0];
+    let numbers = [5, 1, 4];
+    let calibrated_gains = [-2., 3., 0.5];
+    let labels = ["竖向", "纵向", "横向"];
+    let mut options = entry.options.clone();
+    options.calibrations = options.editable_calibrations(&entry.dataset).unwrap();
+    for (&number, (&gain, label)) in numbers.iter().zip(calibrated_gains.iter().zip(labels)) {
+        let archived_index = (0..entry.archived_channels().len())
+            .find(|&index| entry.archived_channel_number(index) == Some(number)).unwrap();
+        let channel = &entry.archived_channels()[archived_index];
+        let sampled_index = entry.dataset.channel_names.iter().position(|name| name == channel).unwrap();
+        options.calibrations[sampled_index].factor *= gain;
+        for _ in 0..2 {
+            let revision = runtime.snapshot().revision;
+            runtime.request(Request::EditAnalysisChannel {
+                id: entry.id, channel: channel.clone(), alias: label.into(), options: Some(options.clone()),
+            });
+            let started = Instant::now();
+            loop {
+                let view = runtime.snapshot();
+                assert!(view.error.is_none(), "{:?}", view.error);
+                if !view.busy && view.revision > revision && view.status == "已更新分析通道" { break; }
+                assert!(started.elapsed() < Duration::from_secs(15), "{}", view.status);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
     let project = directory.path().join("三轴工程.vnaproject");
     runtime.request(Request::SaveProject { path: project.clone(), display: Default::default(), modal_draft: None });
     wait("分析工程已保存");
@@ -962,7 +1047,6 @@ fn measured_three_channel_mimo_preserves_axis_order_and_phase_after_project_reop
     runtime.request(Request::Load { path: project });
     let restored = wait("分析工程已恢复");
     let entry = &restored.datasets[0];
-    let numbers = [5, 1, 4];
     let indices = numbers.iter().map(|&number| {
         (0..entry.archived_channels().len()).find(|&index| entry.archived_channel_number(index) == Some(number)).unwrap()
     }).collect::<Vec<_>>();
@@ -971,7 +1055,7 @@ fn measured_three_channel_mimo_preserves_axis_order_and_phase_after_project_reop
     }));
     let calculated = wait("实测互谱反推及校核");
     let result = calculated.mimo_result.as_ref().unwrap();
-    assert_eq!(result.archived_channels.as_deref().unwrap(), ["Channel 5", "Channel 1", "Channel 4"]);
+    assert_eq!(result.archived_channels.as_deref().unwrap(), labels);
     let verified = result.verification.as_ref().unwrap();
     let archive = &loaded.workspace.curves;
     let mut exact_bins = 0;
@@ -1006,7 +1090,7 @@ fn measured_three_channel_mimo_preserves_axis_order_and_phase_after_project_reop
                     CurveData::Real { y, .. } => Complex64::from(y[index].unwrap()),
                     CurveData::Complex { y, .. } if left > right => y[index].unwrap(),
                     CurveData::Complex { y, .. } => y[index].unwrap().conj(),
-                };
+                } * (calibrated_gains[row] * calibrated_gains[column]);
                 let tolerance = 1e-10 + expected.norm() * 1e-6;
                 assert!((measured[row][column] - expected).norm() <= tolerance);
                 if physical {
@@ -1034,7 +1118,7 @@ fn measured_three_channel_mimo_preserves_axis_order_and_phase_after_project_reop
     runtime.request(Request::Mimo(MimoRequest::SaveResult { path: matrix.clone() }));
     wait("完整复数 PSD 矩阵已导出");
     let exported: serde_json::Value = serde_json::from_reader(std::fs::File::open(matrix).unwrap()).unwrap();
-    assert_eq!(exported["archived_channels"], serde_json::json!(["Channel 5", "Channel 1", "Channel 4"]));
+    assert_eq!(exported["archived_channels"], serde_json::json!(labels));
     assert_eq!(exported["verification"], serde_json::to_value(verified).unwrap());
     let mut previous_export = exported;
     previous_export["verification"].as_object_mut().unwrap().remove("target_psd_adjusted_bins");
@@ -1046,6 +1130,7 @@ fn measured_three_channel_mimo_preserves_axis_order_and_phase_after_project_reop
 fn modal_runtime_preserves_results_on_failure_and_suppresses_stale_pole_mass() {
     use vna_ui::runtime::{Request,Runtime};
     use vna_core::modal::{Measurement,Settings};
+    use vna_formats::{modal::ReferenceGroup, project::ModalDraft};
     use num_complex::Complex64;
     let f:Vec<_>=(0..400).map(|i|0.5+39.5*i as f64/399.).collect();
     let measurements:Vec<_>=[1.,0.5,-0.3].iter().enumerate().map(|(i,shape)|Measurement {
@@ -1067,8 +1152,26 @@ fn modal_runtime_preserves_results_on_failure_and_suppresses_stale_pole_mass() {
         }
     };
     let settings=Settings{maximum_order:10,..Default::default()};
-    runtime.request(Request::Modal{request:vna_core::modal::Request{measurements:measurements.clone(),
-        driving_index:0,settings:settings.clone(),selected_poles:None}});
+    let mut draft = ModalDraft {
+        measurements: measurements.clone(),
+        included: vec![true; measurements.len() + 1],
+        reference_axis: Some(0),
+        settings: settings.clone(),
+        ..Default::default()
+    };
+    let mut other_direction = measurements[0].clone();
+    other_direction.label = "独立 Y 敲击".into();
+    other_direction.force_axis = Some(1);
+    other_direction.axis = 1;
+    draft.measurements.insert(0, other_direction);
+    draft.driving = 1;
+    let group = ReferenceGroup::new(draft.measurements.iter().zip(draft.included.iter().copied()),
+        draft.driving, draft.reference_axis);
+    runtime.request(Request::ModalCandidates { request: group.candidate_request(&settings, &draft.candidate_settings) });
+    let searched = wait(&|s| s.modal_candidates.is_some() && !s.busy);
+    assert_eq!(searched.modal_candidates.as_ref().unwrap().labels,
+        measurements.iter().map(|measurement| measurement.label.clone()).collect::<Vec<_>>());
+    runtime.request(Request::Modal { request: group.identification_request(&settings).unwrap() });
     let identified=wait(&|s|s.modal_result.is_some()&&!s.busy);
     let result=identified.modal_result.as_ref().unwrap();
     assert_eq!(result.modes.len(),1);
@@ -1107,34 +1210,47 @@ fn modal_runtime_preserves_results_on_failure_and_suppresses_stale_pole_mass() {
     runtime.request(Request::SaveProject {
         path: project.clone(),
         display: Default::default(),
-        modal_draft: Some(std::sync::Arc::new(vna_formats::project::ModalDraft {
-            measurements: measurements.clone(),
-            included: vec![true; measurements.len()],
-            settings: settings.clone(),
-            ..Default::default()
-        })),
+        modal_draft: Some(std::sync::Arc::new(draft.clone())),
     });
     wait(&|snapshot| !snapshot.busy && snapshot.status == "分析工程已保存");
     let document = vna_formats::project::load(&project,
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
-    let cached = document.modal_results.identified.unwrap();
+    assert_eq!(document.modal_draft.as_ref().unwrap().included, [true; 4]);
+    assert_eq!(document.modal_draft.as_ref().unwrap().measurements[0].force_axis, Some(1));
+    assert_eq!(document.modal_draft.as_ref().unwrap().reference_axis, Some(0));
+    assert!(!document.modal_results.candidates.as_ref().unwrap().stale);
+    let cached = document.modal_results.identified.as_ref().unwrap();
     assert_eq!(cached.result.fingerprint, result.fingerprint);
     assert_eq!(cached.result.modes[0].mass_kg, result.modes[0].mass_kg);
     assert_eq!(cached.result.reconstructed, result.reconstructed);
+    let legacy_candidates = ReferenceGroup::new(draft.measurements.iter().zip(draft.included.iter().copied()), usize::MAX, None)
+        .candidate_request(&settings, &draft.candidate_settings);
+    let legacy_candidates = vna_core::modal::candidates::execute(
+        &legacy_candidates, &std::sync::atomic::AtomicBool::new(false), &mut |_, _| {}).unwrap();
+    let legacy_project = directory.path().join("ungrouped-candidates.vnaproject");
+    let mut legacy_document = document;
+    legacy_document.modal_results.candidates = Some(legacy_candidates);
+    vna_formats::project::save(&legacy_project, &legacy_document,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+    let legacy_document = vna_formats::project::load(&legacy_project,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+    assert!(legacy_document.modal_results.candidates.unwrap().stale);
     let session = directory.path().join("通过质量校核.vnamodal");
     runtime.request(Request::SaveModalSession {
         path: session.clone(), lines: vec![["P0".into(), "P1".into()], ["P1".into(), "P2".into()]],
         draft: vna_formats::project::ModalDraft {
-            measurements: measurements.clone(), included: vec![true; measurements.len()], settings: settings.clone(),
             preview_views: vna_formats::modal::PreviewViews {
                 mode_selected: true,
                 result_selection: Some(vna_formats::modal::PreviewResult::Fitted(0)),
                 ..Default::default()
             },
-            ..Default::default()
+            ..draft
         },
     });
     wait(&|snapshot| !snapshot.busy && snapshot.status == "模态会话已保存");
+    let saved_session = vna_formats::modal::load(&session).unwrap();
+    assert_eq!(saved_session.reference_axis, Some(0));
+    assert!(!saved_session.candidates.unwrap().stale);
     let report = directory.path().join("通过质量校核.json");
     let mut preview = Process(std::process::Command::new(env!("CARGO_BIN_EXE_VIanalysis"))
         .arg("--open").arg(&session).args(["--size", "960x600", "--smoke-ms", "2000", "--report"])
@@ -1376,7 +1492,8 @@ fn measured_vna_modal_candidates_and_operating_shape_keep_phase_without_assuming
     }).collect();
     let settings = modal::Settings { minimum_hz: 5., maximum_hz: 160., maximum_order: 10, ..Default::default() };
     let candidate_settings = candidates::Settings { minimum_hz: settings.minimum_hz, maximum_hz: settings.maximum_hz, ..Default::default() };
-    runtime.request(Request::ModalCandidates { request: candidates::Request { curves, settings: candidate_settings.clone() } });
+    let request = candidates::Request { curves, settings: candidate_settings.clone() };
+    runtime.request(Request::ModalCandidates { request: request.clone() });
     let searched = wait(loaded.revision, &|view| view.modal_candidates.is_some());
     let candidates = searched.modal_candidates.as_ref().unwrap();
     assert!(!candidates.candidates.is_empty());
@@ -1414,6 +1531,24 @@ fn measured_vna_modal_candidates_and_operating_shape_keep_phase_without_assuming
     assert_eq!(restored.modal_document.as_ref().unwrap().measurements.len(), 3);
     assert_eq!(restored.modal_document.as_ref().unwrap().preview_views.single_frequency.as_ref().unwrap().requested_frequency_hz, frequency);
     assert_eq!(restored.modal_candidates.as_ref().unwrap().fingerprint, candidates.fingerprint);
+
+    let output = root.path().join("候选及来源.csv");
+    runtime.request(Request::ExportModalCandidates { path: output.clone(), request: request.clone() });
+    let exported = wait(restored.revision, &|view| view.status == "模态候选已导出");
+    let bytes = std::fs::read(&output).unwrap();
+    assert_eq!(&bytes[..3], b"\xEF\xBB\xBF");
+    let mut reader = csv::ReaderBuilder::new().has_headers(false).flexible(true).from_reader(&bytes[3..]);
+    let rows: Vec<_> = reader.records().collect::<Result<_, _>>().unwrap();
+    assert_eq!(&rows[0][1], &candidates.fingerprint);
+    assert_eq!(&rows[0][3], "modal_candidates_not_identified_modes");
+    assert_eq!(rows.len(), candidates.candidates.len() + 2);
+    assert_eq!(rows[2][0].parse::<f64>().unwrap(), frequency);
+    let mut changed = request;
+    changed.settings.prominence_db += 1.;
+    runtime.request(Request::ExportModalCandidates { path: output.clone(), request: changed });
+    let rejected = wait(exported.revision, &|view| view.error.is_some());
+    assert!(rejected.error.as_deref().unwrap().contains("候选待更新"));
+    assert_eq!(std::fs::read(output).unwrap(), bytes);
 }
 
 #[test]

@@ -101,8 +101,17 @@ impl TableEntry {
         }
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Annotation { pub name: String, pub x: f64, pub y: f64 }
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Annotation {
+    pub name: String,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_offset: Option<[f32; 2]>,
+}
+pub const ANNOTATION_OFFSET_LIMIT: f32 = 4096.;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StrokePattern { #[default] Solid, Dash, Dot }
@@ -132,6 +141,8 @@ pub fn valid_curve_label(label: &str) -> bool {
 
 pub type AxisRanges = [Option<[f64; 2]>; 2];
 pub const VIEW_HISTORY_LIMIT: usize = 32;
+pub const HELD_CURVES_LIMIT: usize = 64;
+pub const HELD_POINTS_LIMIT: usize = 8_000_000;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -202,6 +213,8 @@ pub struct PlotView {
     pub curve_styles: std::collections::BTreeMap<String, CurveStyle>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub curve_presentation: std::collections::BTreeMap<String, CurvePresentation>,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub removed_curves: std::collections::BTreeSet<String>,
     pub value_mode: Option<ValueMode>,
     pub channel_selection: Option<Vec<String>>,
     pub integration_index: Option<usize>,
@@ -213,16 +226,23 @@ pub struct PlotView {
     pub overlays_visible: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vc_levels: Option<Vec<vna_core::vc::Level>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interpolation: Option<vna_core::resample::PlotGrid>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cleared: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub held_curves: Vec<Arc<vna_core::overlays::Capture>>,
 }
 impl Default for PlotView {
     fn default() -> Self {
         Self { x: None, y: None, cursor: None, annotations: vec![], markers: [None, None], tracking: true,
             appearance: PlotAppearance::default(), log_axes: [false; 2], x_unit: Default::default(), history: ViewHistory::default(),
             xy_channel: None, xy_x_mode: ValueMode::Real, fft_channel_plane: false,
-            curve_styles: Default::default(), curve_presentation: Default::default(), value_mode: None,
+            curve_styles: Default::default(), curve_presentation: Default::default(),
+            removed_curves: Default::default(), value_mode: None,
             channel_selection: None, integration_index: None, show_vna_spectra: false, vna_reference: None,
             legacy_window_correction: None, legacy_display_units: false, overlays_visible: None,
-            vc_levels: None }
+            vc_levels: None, interpolation: None, cleared: false, held_curves: Vec::new() }
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -242,13 +262,15 @@ pub struct Display {
     pub single_plot: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub link_x_axes: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hold_plots: bool,
 }
 impl Default for Display {
     fn default() -> Self {
         Self { top: TraceKind::Time, bottom: TraceKind::Psd, value_mode: None,
             visible_channels: vec![], all_channels_hidden: false, dark: false, views: Default::default(),
             overlays: Default::default(), vc_levels: vec![], integration_index: 1, single_plot: false,
-            link_x_axes: false }
+            link_x_axes: false, hold_plots: false }
     }
 }
 impl Display {
@@ -274,6 +296,12 @@ impl Display {
             return Err(Error::Invalid("Invalid project channel visibility".into()));
         }
         for view in &self.views {
+            if let Some(grid) = view.interpolation { grid.validate()?; }
+            if view.held_curves.len() > HELD_CURVES_LIMIT
+                || view.held_curves.iter().map(|curve| curve.x.len()).sum::<usize>() > HELD_POINTS_LIMIT {
+                return Err(Error::Invalid("工程中的保持曲线超出上限".into()));
+            }
+            for curve in &view.held_curves { curve.validate()?; }
             if view.xy_channel.as_ref().is_some_and(|name| !valid_curve_label(name))
                 || !matches!(view.xy_x_mode, ValueMode::Real | ValueMode::Mag | ValueMode::Imag) {
                 return Err(Error::Invalid("工程图形的 XY 横轴设置无效".into()));
@@ -291,10 +319,17 @@ impl Display {
                     return Err(Error::Invalid("Invalid project plot range".into()));
                 }
             }
+            let valid_curve_key = |key: &str| !key.trim().is_empty() && key.len() <= 2048;
             if view.cursor.map_or(false, |v| !v.is_finite()) || view.annotations.len() > 1024
                 || view.annotations.iter().chain(view.markers.iter().flatten())
-                    .any(|v| !v.x.is_finite() || !v.y.is_finite() || v.name.len() > 1024) {
+                    .any(|v| !v.x.is_finite() || !v.y.is_finite() || v.name.len() > 1024
+                        || v.curve_key.as_deref().is_some_and(|key| !valid_curve_key(key))
+                        || v.label_offset.is_some_and(|offset| offset.iter().any(|v| !v.is_finite()
+                            || v.abs() > ANNOTATION_OFFSET_LIMIT))) {
                 return Err(Error::Invalid("Invalid project cursor/annotation".into()));
+            }
+            if view.removed_curves.len() > 1024 || view.removed_curves.iter().any(|key| !valid_curve_key(key)) {
+                return Err(Error::Invalid("工程中的已删除图窗曲线标识无效".into()));
             }
             if view.curve_styles.len() > 1024 || view.curve_styles.iter().any(|(name, style)| {
                 name.trim().is_empty() || name.len() > 2048 || style.palette_index >= 8 || !(1..=4).contains(&style.width)
@@ -413,6 +448,8 @@ pub struct ModalDraft {
     pub measurements: Vec<vna_core::modal::Measurement>,
     pub included: Vec<bool>,
     pub driving: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_axis: Option<usize>,
     pub settings: vna_core::modal::Settings,
     pub candidate_settings: vna_core::modal::candidates::Settings,
     pub lines: String,
@@ -426,12 +463,25 @@ pub struct ModalDraft {
 }
 
 impl ModalDraft {
+    fn reference_group(&self) -> crate::modal::ReferenceGroup<'_> {
+        crate::modal::ReferenceGroup::new(self.measurements.iter().zip(self.included.iter().copied()),
+            self.driving, self.reference_axis)
+    }
+
+    fn ungrouped_candidate_fingerprint(&self) -> Option<String> {
+        let measurements = self.measurements.iter().zip(&self.included)
+            .filter_map(|(measurement, &included)| included.then_some(measurement));
+        crate::modal::candidate_fingerprint(&crate::modal::candidate_request(
+            measurements, &self.settings, &self.candidate_settings))
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.settings.validate()?;
         self.candidate_settings.validate()?;
         self.preview_views.validate()?;
-        if self.local_frequency_hz.is_some_and(|value| !crate::modal::valid_local_frequency(value)) {
-            return Err(Error::Invalid("工程模态预览频率无效".into()));
+        if self.local_frequency_hz.is_some_and(|value| !crate::modal::valid_local_frequency(value))
+            || self.reference_axis.is_some_and(|axis| axis > 2) {
+            return Err(Error::Invalid("工程模态预览频率或力参考方向无效".into()));
         }
         if self.lines.len() > 1024 * 1024 {
             return Err(Error::Invalid("工程模态骨架草稿超过 1 MiB".into()));
@@ -446,25 +496,14 @@ impl ModalDraft {
 
     pub fn fingerprints(&self, identification: bool, candidates: bool) -> (Option<String>, Option<String>) {
         use vna_core::modal;
-        let measurements: Vec<_> = self.measurements.iter().zip(&self.included)
-            .filter_map(|(measurement, &included)| included.then_some(measurement)).collect();
-        let driving = self.included.get(self.driving).filter(|&&included| included)
-            .map(|_| self.included[..self.driving].iter().filter(|&&included| included).count());
+        let group = self.reference_group();
         let identification = if identification {
-            driving.and_then(|index| modal::prepare(&measurements.iter().map(|value| (*value).clone()).collect::<Vec<_>>(),
-                index, &self.settings).ok()).map(|input| input.fingerprint)
+            group.identification_request(&self.settings).and_then(|request| {
+                modal::prepare(&request.measurements, request.driving_index, &request.settings).ok()
+            }).map(|input| input.fingerprint)
         } else { None };
         let candidates = if candidates {
-            let mut settings = self.candidate_settings.clone();
-            settings.minimum_hz = self.settings.minimum_hz;
-            settings.maximum_hz = self.settings.maximum_hz;
-            let curves: Vec<_> = measurements.into_iter().map(|measurement| modal::candidates::Curve {
-                label: measurement.label.clone(),
-                frequency_hz: measurement.frequency_hz.clone(),
-                values: measurement.values.iter().map(|value| value.map(|value|
-                    value * measurement.response_factor / measurement.force_factor)).collect(),
-            }).collect();
-            modal::candidates::prepare(&curves, &settings).ok().map(|data| data.fingerprint)
+            crate::modal::candidate_fingerprint(&group.candidate_request(&self.settings, &self.candidate_settings))
         } else { None };
         (identification, candidates)
     }
@@ -490,7 +529,10 @@ impl ModalResults {
             self.candidates.as_ref().is_some_and(|value| !value.stale));
         if self.identified.as_ref().map_or(false, |value| identification.as_ref() != Some(&value.input.fingerprint))
             || self.local.as_ref().map_or(false, |value| identification.as_ref() != Some(&value.input.fingerprint))
-            || self.candidates.as_ref().is_some_and(|value| !value.stale && candidates.as_ref() != Some(&value.fingerprint)) {
+            || self.candidates.as_ref().is_some_and(|value| {
+                !value.stale && candidates.as_ref() != Some(&value.fingerprint)
+                    && draft.ungrouped_candidate_fingerprint().as_ref() != Some(&value.fingerprint)
+            }) {
             return Err(Error::Invalid("工程模态结果与保存的测点或参数不一致".into()));
         }
         crate::modal::validate_results(self.identified.as_ref(), self.candidates.as_ref(), self.local.as_ref())
@@ -682,9 +724,16 @@ pub fn write_json(output: impl Write, document: &Document, cancel: Arc<AtomicBoo
 
 pub fn read_json(input: impl Read, cancel: Arc<AtomicBool>) -> Result<Document> {
     let input = Cancellable { inner: input, cancel: cancel.clone(), bytes: 0 };
-    let document: Document = serde_json::from_reader(BufReader::new(input))?;
+    let mut document: Document = serde_json::from_reader(BufReader::new(input))?;
     if cancel.load(Ordering::Relaxed) { return Err(Error::Invalid("Project load cancelled".into())); }
     document.validate()?;
+    if let Some((draft, result)) = document.modal_draft.as_ref().zip(document.modal_results.candidates.as_mut()) {
+        let group = draft.reference_group();
+        if !result.stale && group.excluded > 0 {
+            let request = group.candidate_request(&draft.settings, &draft.candidate_settings);
+            result.stale = crate::modal::candidate_fingerprint(&request).as_ref() != Some(&result.fingerprint);
+        }
+    }
     Ok(document)
 }
 
@@ -746,11 +795,15 @@ mod tests {
                 x: vec![1., 2., 3.], y: vec![-20., f64::NAN, 40.] }).unwrap();
         original.display.vc_levels = vec![vna_core::vc::Level::B, vna_core::vc::Level::C];
         original.display.views[0].vc_levels = Some(vec![]);
+        original.display.views[0].cleared = true;
+        original.display.views[1].interpolation = Some(vna_core::resample::PlotGrid::Frequency { step_hz: 0.5 });
         original.display.link_x_axes = true;
         original.display.all_channels_hidden = true;
         save(&path, &original, Arc::new(AtomicBool::new(false))).unwrap();
         let restored = load(&path, Arc::new(AtomicBool::new(false))).unwrap();
         assert_eq!(restored.display.vc_levels, original.display.vc_levels);
+        assert!(restored.display.views[0].cleared);
+        assert_eq!(restored.display.views[1].interpolation, original.display.views[1].interpolation);
         assert!(restored.display.vc_levels_for_plot(&restored.display.views[0]).is_empty());
         assert_eq!(restored.display.vc_levels_for_plot(&restored.display.views[1]), original.display.vc_levels);
         let capture = &restored.display.overlays.slots[1][0];
@@ -765,6 +818,7 @@ mod tests {
         assert!(old.overlays.slots.iter().all(Vec::is_empty));
         assert!(old.vc_levels.is_empty());
         assert!(!old.link_x_axes);
+        assert!(!old.views[0].cleared && old.views[1].interpolation.is_none());
         assert!(old.channel_visible("ai0"));
         original.display.visible_channels.push("ai0".into());
         assert!(original.validate().is_err());

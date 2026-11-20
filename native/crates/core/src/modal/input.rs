@@ -4,7 +4,7 @@ use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
 use std::{collections::HashSet,f64::consts::PI};
 
-#[derive(Debug,Clone,Serialize,Deserialize)]
+#[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub minimum_hz:f64,pub maximum_hz:f64,pub maximum_order:usize,

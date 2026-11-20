@@ -7,6 +7,7 @@ use std::{collections::HashSet, sync::atomic::{AtomicBool, Ordering}};
 pub struct Channel<'a> {
     pub number: usize,
     pub name: &'a str,
+    pub gain: f64,
 }
 
 pub fn evaluate_archived(
@@ -25,6 +26,9 @@ pub fn evaluate_archived(
     if channels.len() != expected.len() || channels.iter().any(|channel| !unique.insert(channel.number)) {
         return Err(Error::Invalid("请选择与模型输出轴顺序对应且互不重复的存档通道".into()));
     }
+    if channels.iter().any(|channel| !channel.gain.is_finite()) {
+        return Err(Error::Invalid("无法按当前通道系数换算存档互谱".into()));
+    }
     let transfer = model.transfer()?;
     let mut grid = transfer.frequencies.clone();
     let size = channels.len();
@@ -41,7 +45,7 @@ pub fn evaluate_archived(
             (units::squared(&expected[row]), bandwidth(diagonal)?.recip())
         };
         check_unit(diagonal, &unit)?;
-        let diagonal = samples(diagonal, scale, false, true, cancel)?;
+        let diagonal = samples(diagonal, scale * left.gain.powi(2), false, true, cancel)?;
         grid = common_grid(&grid, &diagonal.x)?;
         sources.push((row, row, diagonal, None));
         for column in 0..row {
@@ -63,7 +67,7 @@ pub fn evaluate_archived(
                 if !matches!(curve.data, CurveData::Complex { .. }) {
                     return Err(Error::Invalid(format!("{} 缺少复数互谱分量", curve.name)));
                 }
-                let values = samples(curve, scale, conjugate, false, cancel)?;
+                let values = samples(curve, scale * left.gain * right.gain, conjugate, false, cancel)?;
                 grid = common_grid(&grid, &values.x)?;
                 Ok::<_, Error>(values)
             };
@@ -186,8 +190,8 @@ mod tests {
         }
         let model = from_transfer_curves("Gain 2".into(), vec!["V".into(); 3], vec!["V".into(); 3],
             &frfs.iter().collect::<Vec<_>>(), crate::curves::Direction::BaseToTop, Default::default(), &cancel, &mut |_, _| {}).unwrap();
-        let channels = [Channel { number: 4, name: "Z" }, Channel { number: 1, name: "X" },
-            Channel { number: 7, name: "Y" }];
+        let channels = [Channel { number: 4, name: "Z", gain: 1. }, Channel { number: 1, name: "X", gain: 1. },
+            Channel { number: 7, name: "Y", gain: 1. }];
         let mut stored = vec![
             make(TraceKind::Psd, "V^2/Hz", 4, 0, 3.0.into()),
             make(TraceKind::Psd, "V^2/Hz", 1, 0, 2.0.into()),

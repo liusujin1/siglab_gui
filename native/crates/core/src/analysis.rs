@@ -85,6 +85,21 @@ impl AnalysisOptions {
         }
         Ok(options)
     }
+
+    pub fn editable_calibrations(&self, dataset: &Dataset) -> Result<Vec<Calibration>> {
+        let recorded = if self.calibrations.is_empty() {
+            Self::for_dataset(dataset)?.calibrations
+        } else {
+            self.calibrations.clone()
+        };
+        if !recorded.is_empty() {
+            return Ok(recorded);
+        }
+        Ok(dataset.channel_names.iter().enumerate().map(|(index, _)| Calibration {
+            factor: 1.,
+            unit: dataset.units.get(index).cloned().unwrap_or_else(|| "V".into()),
+        }).collect())
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Statistics {

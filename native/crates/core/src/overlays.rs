@@ -19,6 +19,25 @@ pub struct Capture {
 }
 fn no_integration() -> usize { 1 }
 impl Capture {
+    pub fn from_display(trace: TraceKind, display: &crate::traces::PowerDisplay, name: String,
+        color: usize, mut x: Vec<f64>, values: &[f64], xy_axis: Option<(String, ValueMode)>) -> Result<Self> {
+        if x.len() != values.len() {
+            return Err(Error::Invalid("Invalid overlay curve".into()));
+        }
+        let planar = crate::traces::is_xy_plane(trace, display.mode) || xy_axis.is_some();
+        let y: Vec<_> = x.iter_mut().zip(values).map(|(coordinate, &value)| {
+            let valid = value.is_finite() && (!planar || coordinate.is_finite());
+            if planar && !valid { *coordinate = 0.; }
+            valid.then_some(value)
+        }).collect();
+        let capture = Self { trace, mode: display.mode, integration_index: display.integration_index, xy_axis, name, color, x, y };
+        capture.validate()?;
+        if capture.y.iter().all(Option::is_none) {
+            return Err(Error::Invalid("没有可叠加的有效曲线".into()));
+        }
+        Ok(capture)
+    }
+
     pub fn curve(&self) -> RealCurve {
         let mut x = self.x.clone();
         if crate::traces::is_xy_plane(self.trace, self.mode) || self.xy_axis.is_some() {
@@ -28,7 +47,7 @@ impl Capture {
         }
         RealCurve { x, y: self.y.iter().map(|v| v.unwrap_or(f64::NAN)).collect() }
     }
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if !(1..=5).contains(&self.integration_index) || self.name.is_empty() || self.name.len() > 4096 || self.x.is_empty()
             || self.x.len() != self.y.len() || self.x.len() > 2_097_152 || self.color > 1024
             || self.x.iter().any(|v| !v.is_finite())
@@ -75,21 +94,7 @@ impl Store {
         if slot >= 2 || curve.y.iter().all(|v| !v.is_finite()) {
             return Err(Error::Invalid("没有可叠加的有效曲线".into()));
         }
-        let mut x = curve.x.clone();
-        let planar = crate::traces::is_xy_plane(trace, display.mode) || xy_axis.is_some();
-        if planar {
-            for (real, imag) in x.iter_mut().zip(&curve.y) {
-                if !real.is_finite() || !imag.is_finite() { *real = 0.; }
-            }
-        }
-        let capture = Capture { trace, mode: display.mode, integration_index: display.integration_index, xy_axis, name, color, x,
-            y: curve.y.iter().enumerate().map(|(index, &value)| {
-                (value.is_finite() && (!planar || curve.x.get(index).is_some_and(|x| x.is_finite()))).then_some(value)
-            }).collect() };
-        capture.validate()?;
-        if capture.y.iter().all(Option::is_none) {
-            return Err(Error::Invalid("没有可叠加的有效曲线".into()));
-        }
+        let capture = Capture::from_display(trace, display, name, color, curve.x.clone(), &curve.y, xy_axis)?;
         let replaced = if self.slots[slot].len() == MAX_CAPTURES {
             self.slots[slot].last().map_or(0, |v| v.x.len())
         } else { 0 };

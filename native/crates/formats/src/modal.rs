@@ -12,6 +12,72 @@ pub struct Identified {pub input:Input,pub result:Identification}
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Local {pub input:Input,pub result:LocalPreview}
 
+pub struct ReferenceGroup<'a> {
+    measurements: Vec<&'a Measurement>,
+    driving: Option<usize>,
+    pub excluded: usize,
+    pub unassigned: usize,
+}
+
+impl<'a> ReferenceGroup<'a> {
+    pub fn new(rows: impl Iterator<Item = (&'a Measurement, bool)> + Clone, driving: usize, axis: Option<usize>) -> Self {
+        let axis = axis.or_else(|| rows.clone().nth(driving).map(|(driver, _)| driver.axis));
+        let mut group = Self { measurements: Vec::new(), driving: None, excluded: 0, unassigned: 0 };
+        for (index, (measurement, enabled)) in rows.enumerate() {
+            if !enabled { continue; }
+            if axis.is_some() && measurement.force_axis.is_some() && measurement.force_axis != axis {
+                group.excluded += 1;
+                continue;
+            }
+            if index == driving && Some(measurement.axis) == axis {
+                group.driving = Some(group.measurements.len());
+            }
+            if measurement.force_axis.is_none() { group.unassigned += 1; }
+            group.measurements.push(measurement);
+        }
+        group
+    }
+
+    pub fn identification_request(&self, settings: &Settings) -> Option<modal::Request> {
+        let driving_index = self.driving?;
+        let mut measurements: Vec<_> = self.measurements.iter().map(|measurement| (*measurement).clone()).collect();
+        // Keep the identification fingerprint of legacy drafts with no assigned force axes.
+        if self.unassigned < measurements.len() {
+            let axis = measurements[driving_index].axis;
+            for measurement in &mut measurements {
+                measurement.force_axis.get_or_insert(axis);
+            }
+        }
+        Some(modal::Request { measurements, driving_index, settings: settings.clone(), selected_poles: None })
+    }
+
+    pub fn candidate_request(&self, settings: &Settings, candidates: &candidates::Settings) -> candidates::Request {
+        candidate_request(self.measurements.iter().copied(), settings, candidates)
+    }
+}
+
+pub(crate) fn candidate_request<'a>(
+    measurements: impl Iterator<Item = &'a Measurement>,
+    settings: &Settings,
+    candidates: &candidates::Settings,
+) -> candidates::Request {
+    let mut candidates = candidates.clone();
+    candidates.minimum_hz = settings.minimum_hz;
+    candidates.maximum_hz = settings.maximum_hz;
+    let curves = measurements.map(|measurement| candidates::Curve {
+        label: measurement.label.clone(),
+        frequency_hz: measurement.frequency_hz.clone(),
+        values: measurement.values.iter()
+            .map(|value| value.map(|value| value * measurement.response_factor / measurement.force_factor))
+            .collect(),
+    }).collect();
+    candidates::Request { curves, settings: candidates }
+}
+
+pub(crate) fn candidate_fingerprint(request: &candidates::Request) -> Option<String> {
+    candidates::prepare(&request.curves, &request.settings).ok().map(|input| input.fingerprint)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ResponseQuantity {
     #[default]
@@ -106,6 +172,46 @@ pub fn export_identification(path: &Path, input: &Input, result: &Identification
                 (index + 1).to_string(), mode.frequency_hz.to_string(), mode.damping_ratio.to_string(),
                 optional(mode.mass_kg), optional(mode.stiffness_n_m), optional(mode.damping_n_s_m),
                 mode.fit_error.to_string(), mode.status.clone(), optional(mode.coherence),
+            ]).map_err(format_error)?;
+        }
+        writer.flush()?;
+        check_cancelled()
+    })
+}
+
+pub fn export_candidates(
+    path: &Path, request: &candidates::Request, result: &candidates::SearchResult,
+    cancelled: impl Fn() -> bool,
+) -> Result<()> {
+    let check_cancelled = || {
+        if cancelled() { Err(Error::Invalid("已取消模态候选导出".into())) } else { Ok(()) }
+    };
+    check_cancelled()?;
+    let current = !result.stale && candidates::prepare(&request.curves, &request.settings)
+        .is_ok_and(|input| input.fingerprint == result.fingerprint);
+    if !current {
+        return Err(Error::Invalid("候选待更新，请重新搜索后导出".into()));
+    }
+    check_cancelled()?;
+    session::atomic_write(path, |file| {
+        file.write_all(b"\xEF\xBB\xBF")?;
+        let mut writer = csv::WriterBuilder::new().flexible(true).terminator(csv::Terminator::CRLF).from_writer(file);
+        writer.write_record(["fingerprint", &result.fingerprint, "type", "modal_candidates_not_identified_modes"])
+            .map_err(format_error)?;
+        writer.write_record(["frequency_hz", "methods", "cross_checked", "stable_orders", "damping_ratio", "channels", "bands_hz"])
+            .map_err(format_error)?;
+        for candidate in &result.candidates {
+            check_cancelled()?;
+            let labels = candidate.channels.iter().map(|&index| {
+                result.labels.get(index).map(String::as_str)
+                    .ok_or_else(|| Error::Invalid("候选结果包含无效通道".into()))
+            }).collect::<Result<Vec<_>>>()?;
+            writer.write_record([
+                candidate.frequency_hz.to_string(), candidate.methods.join(" + "),
+                if candidate.confirmed { "True" } else { "False" }.into(),
+                candidate.stable_orders.to_string(),
+                candidate.damping_ratio.map(|value| value.to_string()).unwrap_or_default(),
+                labels.join(" | "), format!("{:?}", candidate.bands),
             ]).map_err(format_error)?;
         }
         writer.flush()?;
@@ -224,6 +330,8 @@ impl PreviewViews {
 #[serde(default)]
 pub struct Document{
     pub version:u32,pub measurements:Vec<Measurement>,pub included:Vec<bool>,pub driving:usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_axis: Option<usize>,
     pub settings:Settings,pub candidate_settings:candidates::Settings,pub lines:Vec<[String;2]>,
     pub camera:Option<Camera>,pub identified:Option<Identified>,pub candidates:Option<candidates::SearchResult>,
     pub local:Option<Local>,pub warnings:Vec<String>,
@@ -234,7 +342,7 @@ pub struct Document{
     pub geometry_points: Vec<crate::point_map::Row>,
 }
 impl Default for Document{
-    fn default()->Self{Self{version:1,measurements:vec![],included:vec![],driving:0,settings:Default::default(),
+    fn default()->Self{Self{version:1,measurements:vec![],included:vec![],driving:0,reference_axis:None,settings:Default::default(),
         candidate_settings:Default::default(),lines:vec![],camera:None,identified:None,candidates:None,local:None,
         warnings:vec![],local_frequency_hz:None,preview_views: PreviewViews::default(),geometry_points:vec![]}}
 }
@@ -251,7 +359,7 @@ pub(crate) fn validate_draft(measurements: &[Measurement], included: &[bool], dr
             return Err(invalid());
         }
         for m in measurements {
-            if m.axis>2||!finite(&m.coordinates)||m.frequency_hz.len()!=m.values.len()||m.values.len()<2
+            if m.axis>2||m.force_axis.is_some_and(|axis|axis>2)||!finite(&m.coordinates)||m.frequency_hz.len()!=m.values.len()||m.values.len()<2
                 ||!finite(&m.frequency_hz)||m.frequency_hz.windows(2).any(|p|p[1]<=p[0])
                 ||m.values.iter().flatten().any(|v|!v.re.is_finite()||!v.im.is_finite())
                 ||!m.response_factor.is_finite()||m.response_factor==0.||!m.force_factor.is_finite()||m.force_factor<=0.
@@ -264,7 +372,7 @@ pub(crate) fn validate_draft(measurements: &[Measurement], included: &[bool], dr
 impl Document{
     pub fn validate(&self)->Result<()>{
         self.settings.validate()?;self.candidate_settings.validate()?;
-        if self.version != 1 || self.lines.len() > 100_000 ||
+        if self.version != 1 || self.lines.len() > 100_000 || self.reference_axis.is_some_and(|axis| axis > 2) ||
             self.local_frequency_hz.is_some_and(|value| !valid_local_frequency(value)) { return Err(invalid()); }
         crate::point_map::validate_geometry(&self.geometry_points)?;
         self.preview_views.validate()?;
@@ -366,6 +474,7 @@ impl Encoder{
 }
 pub fn save(path:&Path,document:&Document)->Result<()>{
     document.validate()?;
+    let reference_axis = document.reference_axis.or_else(|| document.measurements.get(document.driving).map(|value| value.axis));
     let mut encoder=Encoder::new();
     let native=encoder.value(&serde_json::to_value(document)?);
     let mut datasets=vec![];let mut points=vec![];let mut options=BTreeMap::new();
@@ -399,7 +508,7 @@ pub fn save(path:&Path,document:&Document)->Result<()>{
         // Python infers a missing force direction from each file's mapped axes.
         // Synthetic files here contain only one response, so use the chosen drive
         // direction for an unassigned force instead of inferring from that response.
-        let force_axis = m.force_axis.or_else(|| document.measurements.get(document.driving).map(|value| value.axis));
+        let force_axis = m.force_axis.or(reference_axis);
         options.insert(filename,json!({"force_key":"ai0","force_unit":m.force_unit,"response_unit":m.response_unit,
             "force_factor":m.force_factor,"response_factor":1.,"force_axis":force_axis.map(|i|["X","Y","Z"][i]).unwrap_or(""),
             "force_unit_auto":false}));
@@ -477,7 +586,7 @@ pub fn save(path:&Path,document:&Document)->Result<()>{
             "modal_frequency_tol":settings.frequency_tolerance,"modal_damping_tol":settings.damping_tolerance,
             "modal_mac_tol":settings.mac_tolerance,"modal_fit_tol":settings.maximum_fit_error,"modal_complexity_tol":settings.maximum_complexity},
             "driver":document.measurements.get(document.driving).map(|measurement| &measurement.point),
-            "direction":document.measurements.get(document.driving).map_or(0, |measurement| measurement.axis),
+            "direction":reference_axis.unwrap_or(0),
             "force_confirm":false,"driver_confirm":false,"stale":true,"result":null},
         "candidate_search":{"settings":document.candidate_settings,"result":document.candidates.as_ref().map(|result| {
             let mut result = result.clone();
@@ -590,8 +699,17 @@ pub fn load(path:&Path)->Result<Document>{
     let wire:Value=wire.ok_or_else(invalid)?;
     if wire["format"]!="vianalysis-modal"||wire["version"]!=1{return Err(invalid());}
     let state=decode(&wire["state"],&arrays,0)?;
-    let document=if let Some(native)=state.get("native_state"){serde_json::from_value(native.clone())?}else{from_python(&state)?};
-    document.validate()?;Ok(document)
+    let mut document: Document = if let Some(native)=state.get("native_state"){serde_json::from_value(native.clone())?}else{from_python(&state)?};
+    document.validate()?;
+    if let Some(result) = document.candidates.as_mut().filter(|result| !result.stale) {
+        let group = ReferenceGroup::new(document.measurements.iter().zip(document.included.iter().copied()),
+            document.driving, document.reference_axis);
+        if group.excluded > 0 {
+            let request = group.candidate_request(&document.settings, &document.candidate_settings);
+            result.stale = candidate_fingerprint(&request).as_ref() != Some(&result.fingerprint);
+        }
+    }
+    Ok(document)
 }
 fn from_python(state:&Value)->Result<Document>{
     let source=&state["identification"]["result"];
@@ -624,13 +742,10 @@ fn from_python(state:&Value)->Result<Document>{
         return Err(invalid());
     };
     if let Some(mut draft) = draft.take() {
-        let included: Vec<_> = draft.measurements.iter().zip(&draft.included)
-            .filter_map(|(measurement, &included)| included.then(|| measurement.clone())).collect();
-        let input = draft.included.get(draft.driving).filter(|&&included| included)
-            .and_then(|_| {
-                let driving = draft.included[..draft.driving].iter().filter(|&&included| included).count();
-                modal::prepare(&included, driving, &draft.settings).ok()
-            });
+        let group = ReferenceGroup::new(draft.measurements.iter().zip(draft.included.iter().copied()),
+            draft.driving, draft.reference_axis);
+        let input = group.identification_request(&draft.settings)
+            .and_then(|request| modal::prepare(&request.measurements, request.driving_index, &request.settings).ok());
         if let Some(input) = input.filter(|input| matches_python_result(input, &result, rows)) {
             result.fingerprint.clone_from(&input.fingerprint);
             result.frequency_hz.clone_from(&input.frequency_hz);
@@ -820,20 +935,22 @@ fn from_python_inputs(state:&Value)->Result<Document>{
                 response_factor:point.factors[axis]*response_scale*options["response_factor"].as_f64().unwrap_or(1.),
                 force_factor:force_scale*options["force_factor"].as_f64().unwrap_or(1.),
                 coherence:dataset["coherence"].get(key).map(|v|serde_json::from_value(v.clone())).transpose()?.unwrap_or_default(),
-                force_axis:Some(force_axis.unwrap_or(direction)),mass_warning:amplitude_warning(dataset,force)?,
+                force_axis,mass_warning:amplitude_warning(dataset,force)?,
             });
-            included.push(point.enabled && force_axis.map_or(true, |axis| axis == direction));
+            included.push(point.enabled);
         }
     }
     let driver=state["identification"]["driver"].as_str().unwrap_or("");
-    let driving=measurements.iter().zip(&included).position(|(m, &enabled)| enabled && m.point==driver&&m.axis==direction)
+    let matches_direction = |m: &Measurement| m.axis == direction && m.force_axis.map_or(true, |axis| axis == direction);
+    let driving=measurements.iter().zip(&included).position(|(m, &enabled)| enabled && m.point==driver && matches_direction(m))
+        .or_else(|| measurements.iter().zip(&included).position(|(m, &enabled)| enabled && matches_direction(m)))
         .or_else(|| included.iter().position(|&enabled| enabled)).unwrap_or(0);
     let lines=state["lines"].as_array().map(|rows|rows.iter().filter_map(|r|{
         if r[0].as_bool()!=Some(true){return None;}Some([r[1].as_str()?.to_string(),r[2].as_str()?.to_string()])
     }).collect()).unwrap_or_default();
     let candidate_settings=state.get("candidate_search").and_then(|v|v.get("settings")).map(|v|serde_json::from_value(v.clone())).transpose()?.unwrap_or_default();
     warnings.insert(0, "已恢复 Python 会话复数 FRF 与测点映射".into());
-    Ok(Document{measurements,included,driving,settings,candidate_settings,lines,preview_views:legacy_preview_views(state)?,
+    Ok(Document{measurements,included,driving,reference_axis:Some(direction),settings,candidate_settings,lines,preview_views:legacy_preview_views(state)?,
         local_frequency_hz:legacy_local_frequency(state),geometry_points:legacy_geometry(state)?,
         candidates: legacy_candidates(state), warnings,..Default::default()})
 }
@@ -1028,6 +1145,39 @@ mod tests{
         assert_eq!(loaded.identified.as_ref().unwrap().result.modes.len(),document.identified.as_ref().unwrap().result.modes.len());
         let original=std::fs::read(&path).unwrap();let mut bad=document;bad.driving=5;
         assert!(save(&path,&bad).is_err());assert_eq!(std::fs::read(path).unwrap(),original);
+    }
+
+    #[test]
+    fn candidate_csv_matches_reference_columns_labels_and_missing_damping() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("候选.csv");
+        let request = candidates::Request {
+            curves: ["Z, 加速度", "X"].into_iter().map(|label| candidates::Curve {
+                label: label.into(), frequency_hz: (1..=16).map(f64::from).collect(),
+                values: vec![Some(Complex64::new(1., 1.)); 16],
+            }).collect(),
+            settings: Default::default(),
+        };
+        let mut result = candidates::execute(&request, &std::sync::atomic::AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        result.candidates = vec![candidates::Candidate {
+            frequency_hz: 10.5, methods: vec!["CMIF".into(), "分频段极点".into()],
+            families: vec!["spectral".into(), "pole".into()], score: 3., channels: vec![1, 0],
+            stable_orders: 4, damping_ratio: None, bands: vec![[8., 13.]], confirmed: true,
+        }];
+        export_candidates(&path, &request, &result, || false).unwrap();
+        let expected = format!(
+            "\u{feff}fingerprint,{},type,modal_candidates_not_identified_modes\r\n\
+             frequency_hz,methods,cross_checked,stable_orders,damping_ratio,channels,bands_hz\r\n\
+             10.5,CMIF + 分频段极点,True,4,,\"X | Z, 加速度\",\"[[8.0, 13.0]]\"\r\n",
+            result.fingerprint,
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        let checks = std::cell::Cell::new(0);
+        assert!(export_candidates(&path, &request, &result, || {
+            checks.set(checks.get() + 1);
+            checks.get() == 4
+        }).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
     }
 
     #[test]

@@ -199,6 +199,21 @@ pub fn bind(rows: &[Row], measurements: &[Measurement]) -> Result<(Vec<Measureme
             sources.push(source);
         }
     }
+    let mut axes = BTreeMap::<(String, String), (BTreeSet<usize>, BTreeSet<usize>)>::new();
+    let reference = |m: &Measurement| (path_key(&m.file_name), m.force_key.clone());
+    for (measurement, _) in mapped.iter().zip(&included).filter(|(_, enabled)| **enabled) {
+        let (explicit, response) = axes.entry(reference(measurement)).or_default();
+        explicit.extend(measurement.force_axis);
+        response.insert(measurement.axis);
+    }
+    for measurement in mapped.iter_mut().filter(|measurement| measurement.force_axis.is_none()) {
+        if let Some((explicit, response)) = axes.get(&reference(measurement)) {
+            let directions = if explicit.is_empty() { response } else { explicit };
+            if directions.len() == 1 {
+                measurement.force_axis = directions.first().copied();
+            }
+        }
+    }
     Ok((mapped, included, sources))
 }
 
@@ -254,5 +269,22 @@ mod tests {
             assert_eq!(from_measurements(&mapped, &enabled).unwrap()[0].channels, row.channels);
             assert!(bind(&imported, &[measurement, self::measurement("E:/other/采集,001.vna")]).is_err());
         }
+    }
+
+    #[test]
+    fn mapping_infers_a_single_response_axis_unless_the_source_direction_is_explicit() {
+        let row = |file: &str, channels| Row {
+            point: file.into(), file_name: file.into(), channels,
+            factors: [1.; 3], coordinates: [0.; 3], enabled: true,
+        };
+        let rows = [row("forced.vna", [0, 4, 0]), row("single.vna", [0, 4, 0]),
+            row("multi.vna", [4, 5, 0])];
+        let mut forced = measurement("forced.vna");
+        forced.force_axis = Some(2);
+        let mut other_response = measurement("multi.vna");
+        other_response.response_key = "ai4".into();
+        let (mapped, _, _) = bind(&rows,
+            &[forced, measurement("single.vna"), measurement("multi.vna"), other_response]).unwrap();
+        assert_eq!(mapped.iter().map(|m| m.force_axis).collect::<Vec<_>>(), [Some(2), Some(1), None, None]);
     }
 }

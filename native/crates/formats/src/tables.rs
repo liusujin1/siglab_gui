@@ -192,16 +192,31 @@ pub(crate) fn inspect_workbook(path: &Path, sheet: Option<&str>, preferred: Opti
     Ok((Table{name,headers,rows,metadata}, names))
 }
 pub fn write_workbook(path:&Path,tables:&[Table])->Result<()>{
+    write_workbook_cancellable(path, tables, &AtomicBool::new(false))
+}
+
+pub fn write_workbook_cancellable(path: &Path, tables: &[Table], cancel: &AtomicBool) -> Result<()> {
     if tables.is_empty(){return Err(Error::Invalid("没有可导出的工作表".into()));}
-    session::atomic_write(path,|file|{
+    let check_cancel = || {
+        if cancel.load(Ordering::Relaxed) {
+            Err(Error::Invalid("已取消导出工作簿".into()))
+        } else {
+            Ok(())
+        }
+    };
+    session::atomic_write_cancellable(path, cancel, |file| {
         let mut workbook=rust_xlsxwriter::Workbook::new();
         let date_format=rust_xlsxwriter::Format::new().set_num_format("yyyy-mm-dd hh:mm:ss.000");
         for table in tables{
-            if table.name==META_SHEET||table.headers.is_empty()||table.headers.len()>16384||table.rows.len()>=1_048_576
-                ||table.rows.iter().any(|r|r.len()!=table.headers.len()){return Err(Error::Invalid("Excel 行列数或表格形状无效".into()));}
+            check_cancel()?;
+            if table.name==META_SHEET||table.headers.is_empty()||table.headers.len()>16384||table.rows.len()>=1_048_576 {
+                return Err(Error::Invalid("Excel 行列数或表格形状无效".into()));
+            }
             let sheet=workbook.add_worksheet();sheet.set_name(&table.name).map_err(format_error)?;
             for (i,header) in table.headers.iter().enumerate(){sheet.write_string(0,i as u16,header).map_err(format_error)?;}
             for (r,row) in table.rows.iter().enumerate(){
+                check_cancel()?;
+                if row.len()!=table.headers.len(){return Err(Error::Invalid("Excel 行列数或表格形状无效".into()));}
                 for (c,cell) in row.iter().enumerate(){match cell{
                     Cell::Number(v)if v.is_finite()=>{sheet.write_number(r as u32+1,c as u16,*v).map_err(format_error)?;}
                     Cell::DateTime(v)if v.is_finite()=>{sheet.write_number_with_format(r as u32+1,c as u16,*v/86400.+25569.,&date_format).map_err(format_error)?;}
@@ -216,6 +231,7 @@ pub fn write_workbook(path:&Path,tables:&[Table])->Result<()>{
             for (column,name) in ["Sheet","Key","Value","Part"].iter().enumerate(){sheet.write_string(0,column as u16,*name).map_err(format_error)?;}
             let mut row=1u32;
             for table in tables{for (key,value) in &table.metadata{
+                check_cancel()?;
                 // Excel limits one cell to 32,767 UTF-16 units; spectra can exceed it.
                 let mut chunks=vec![];let mut chunk=String::new();let mut units=0;
                 for character in value.chars(){
@@ -231,7 +247,9 @@ pub fn write_workbook(path:&Path,tables:&[Table])->Result<()>{
                 }
             }}
         }
-        workbook.save_to_writer(file).map_err(format_error)?;Ok(())
+        check_cancel()?;
+        workbook.save_to_writer(file).map_err(format_error)?;
+        check_cancel()
     })
 }
 
@@ -264,7 +282,10 @@ mod tests{
         assert_eq!(actual.headers,tables[0].headers);assert_eq!(actual.rows[0][0].text(),"A&B <点>");
         assert_eq!(actual.rows[0][1].number(),Some(1.25));assert!(matches!(actual.rows[1][1],Cell::Empty));
         assert!(read_workbook(&path,Some("missing")).is_err());
-        let bytes=std::fs::read(&path).unwrap();let mut bad=tables;bad[0].rows[0][1]=Cell::Number(f64::NAN);
+        let bytes=std::fs::read(&path).unwrap();
+        assert!(write_workbook_cancellable(&path, &tables, &AtomicBool::new(true)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let mut bad=tables;bad[0].rows[0][1]=Cell::Number(f64::NAN);
         assert!(write_workbook(&path,&bad).is_err());assert_eq!(std::fs::read(path).unwrap(),bytes);
     }
     #[test]

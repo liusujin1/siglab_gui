@@ -313,7 +313,7 @@ pub fn pick_point(curves: &mut [(String, usize, RealCurve)], location: [f64; 2],
         let point = if planar { nearest_xy(curve, location, bounds) } else { nearest(curve, location[0]) };
         point.map(|(_, x, y)| (name, x, y))
     }).min_by(|a, b| distance(a.1, a.2).total_cmp(&distance(b.1, b.2)))?;
-    Some(Annotation { name: name.clone(), x: from_axis(x, log_axes[0]), y: from_axis(y, log_axes[1]) })
+    Some(Annotation { name: name.clone(), x: from_axis(x, log_axes[0]), y: from_axis(y, log_axes[1]), ..Default::default() })
 }
 
 pub fn marker_delta(markers: &[Option<Annotation>; 2]) -> Option<[f64; 2]> {

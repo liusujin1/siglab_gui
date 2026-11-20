@@ -1,7 +1,7 @@
 use std::{sync::{Arc, atomic::AtomicBool}, time::{Duration, Instant}};
 use vna_core::{analysis::{AnalysisOptions, Calibration}, traces::{TraceKind, ValueMode},
     workspace::{Command, CurveData, Provenance, WorkspaceCurve}};
-use vna_ui::runtime::{PlotSlot, Request, Runtime, Snapshot, WorkspaceRequest};
+use vna_ui::runtime::{DatasetCurveSource, PlotSlot, Request, Runtime, Snapshot, WorkspaceRequest};
 
 fn wait(runtime:&Runtime, predicate:impl Fn(&Snapshot)->bool)->Snapshot{
     let started=Instant::now();
@@ -21,6 +21,85 @@ fn source(path:&std::path::Path,gain:f64){
 }
 fn idle_after(runtime:&Runtime,revision:u64)->Snapshot{
     wait(runtime,|s|s.revision>revision&&!s.busy)
+}
+
+#[test]
+fn channel_alias_and_absolute_factor_follow_dataset_across_refresh_and_project_restore() {
+    let folder = tempfile::tempdir().unwrap();
+    let input = folder.path().join("采集.csv");
+    let project = folder.path().join("通道参数.vnaproject");
+    source(&input, 1.);
+    let runtime = Runtime::start(vna_ui::Product::Analysis);
+    runtime.request(Request::Load { path: input.clone() });
+    let loaded = idle_after(&runtime, 0);
+    let entry = &loaded.datasets[0];
+    let names = entry.dataset.channel_names.clone();
+    let samples = entry.dataset.values.clone();
+    let mut options = entry.options.clone();
+    options.calibrations = options.editable_calibrations(&entry.dataset).unwrap();
+    options.calibrations[0].factor = -2.;
+    let request = |alias: &str, options: AnalysisOptions| Request::EditAnalysisChannel {
+        id: entry.id, channel: names[0].clone(), alias: alias.into(), options: Some(options),
+    };
+    let check = |state: &Snapshot, expected: &[Vec<f64>]| {
+        assert!(state.error.is_none(), "{:?}", state.error);
+        let dataset = state.dataset.as_ref().unwrap();
+        let analysis = state.analysis.as_ref().unwrap();
+        assert_eq!(dataset.channel_names, names);
+        assert_eq!(dataset.values, expected);
+        assert_eq!(state.session.ai_channels[0].display_name(), "响应通道");
+        assert_eq!(analysis.options.calibrations[0].factor, -2.);
+        assert_eq!(analysis.channels[0].time[1], -2. * expected[0][1]);
+        assert_eq!(analysis.channels[1].time[1], expected[1][1]);
+    };
+    runtime.request(request("响应通道", options.clone()));
+    let edited = idle_after(&runtime, loaded.revision);
+    check(&edited, &samples);
+    runtime.request(request("响应通道", options.clone()));
+    let repeated = idle_after(&runtime, edited.revision);
+    check(&repeated, &samples);
+
+    options.sample_start = usize::MAX;
+    runtime.request(request("失败的更名", options));
+    let failed = idle_after(&runtime, repeated.revision);
+    assert!(failed.error.is_some());
+    assert_eq!(failed.session.ai_channels[0].display_name(), "响应通道");
+    assert!(Arc::ptr_eq(failed.analysis.as_ref().unwrap(), repeated.analysis.as_ref().unwrap()));
+
+    source(&input, 3.);
+    runtime.request(Request::RefreshDataSources);
+    let refreshed = idle_after(&runtime, failed.revision);
+    let report = refreshed.load_report.as_ref().unwrap();
+    assert!(report.finished && report.refreshing);
+    assert!(report.outcomes[0].result.is_ok(), "{:?}", report.outcomes[0].result);
+    let fresh_samples = refreshed.dataset.as_ref().unwrap().values.clone();
+    assert_ne!(fresh_samples[0][1], samples[0][1]);
+    check(&refreshed, &fresh_samples);
+    runtime.request(Request::SaveProject { path: project.clone(), display: Default::default(), modal_draft: None });
+    let saved = idle_after(&runtime, refreshed.revision);
+    assert!(saved.error.is_none() && project.is_file());
+    std::fs::remove_file(input).unwrap();
+    let reopened = Runtime::start(vna_ui::Product::Analysis);
+    reopened.request(Request::Load { path: project });
+    let restored = idle_after(&reopened, 0);
+    check(&restored, &fresh_samples);
+
+    let other = folder.path().join("另一组.csv");
+    source(&other, 1.);
+    reopened.request(Request::Load { path: other });
+    let active = idle_after(&reopened, restored.revision);
+    let dataset = restored.active_dataset.unwrap();
+    assert_ne!(active.active_dataset, Some(dataset));
+    reopened.request(Request::Workspace(WorkspaceRequest::AddDatasetCurve {
+        dataset, source: DatasetCurveSource::Analyzed { channel: 0, trace: TraceKind::Time },
+    }));
+    let added = idle_after(&reopened, active.revision);
+    assert!(added.error.is_none(), "{:?}", added.error);
+    let curve = added.workspace.curves.last().unwrap();
+    assert!(curve.name.contains("响应通道"));
+    assert_eq!(curve.provenance.source_files, [restored.datasets[0].source.to_string_lossy()]);
+    assert_eq!(curve.data.as_real().unwrap().y, restored.analysis.as_ref().unwrap().channels[0].time);
+    assert_eq!(added.active_dataset, active.active_dataset);
 }
 
 #[test]
@@ -295,6 +374,61 @@ fn spectral_and_mixed_vna_reopen_with_archived_channels_and_only_original_time_s
     assert!(dataset.values.is_empty());
     assert_eq!(recorded.as_ref(), restored.datasets[0].recorded_vna.as_deref().unwrap());
 
+    let entry = &restored.datasets[0];
+    let index = channel("vna_channel");
+    let channel_name = entry.dataset.channel_names[index].clone();
+    let mut options = entry.options.clone();
+    options.calibrations = options.editable_calibrations(&entry.dataset).unwrap();
+    options.calibrations[index].factor *= -2.;
+    reopened.request(Request::EditAnalysisChannel {
+        id: entry.id, channel: channel_name, alias: "存档响应".into(), options: Some(options),
+    });
+    let edited = idle_after(&reopened, done.revision);
+    assert!(edited.error.is_none(), "{:?}", edited.error);
+    let second_source = folder.path().join("另一组.csv");
+    self::source(&second_source, 3.);
+    reopened.request(Request::Load { path: second_source });
+    let both = idle_after(&reopened, edited.revision);
+    assert_eq!(both.datasets.len(), 2);
+    assert_ne!(both.active_dataset, Some(entry.id));
+    reopened.request(Request::Workspace(WorkspaceRequest::AddDatasetCurve {
+        dataset: entry.id, source: DatasetCurveSource::Archived { id: transfer.id },
+    }));
+    let added = idle_after(&reopened, both.revision);
+    assert!(added.error.is_none(), "{:?}", added.error);
+    assert_eq!(added.active_dataset, both.active_dataset);
+    let archived = added.workspace.curves.last().unwrap();
+    assert_eq!(archived.unit, transfer.unit);
+    assert_eq!(archived.provenance.parent_ids, [transfer.id]);
+    assert_eq!(archived.provenance.metadata["archive_calibration_gain"], -2.);
+    let expected = |curve: &WorkspaceCurve| match &curve.data {
+        CurveData::Complex { x, y } => (x.clone(), y.clone()),
+        _ => panic!("expected complex FRF"),
+    };
+    let (axis, values) = expected(transfer);
+    let (saved_axis, saved_values) = expected(archived);
+    assert_eq!(axis, saved_axis);
+    assert_eq!(values.iter().map(|value| value.map(|value| value * -2.)).collect::<Vec<_>>(), saved_values);
+    assert_eq!(expected(added.workspace.curves.iter().find(|curve| curve.id == transfer.id).unwrap()), (axis, values));
+    for ext in ["csv", "xlsx"] {
+        let path = folder.path().join(format!("复数谱.{ext}"));
+        let revision = reopened.snapshot().revision;
+        reopened.request(Request::Workspace(WorkspaceRequest::ExportCurve { id: archived.id, path: path.clone() }));
+        let written = idle_after(&reopened, revision);
+        assert!(written.error.is_none(), "{:?}", written.error);
+        reopened.request(Request::Workspace(WorkspaceRequest::ImportCurve { path }));
+        let read = idle_after(&reopened, written.revision);
+        assert!(read.error.is_none(), "{:?}", read.error);
+        let imported = read.workspace.curves.last().unwrap();
+        assert_eq!(expected(imported), expected(archived));
+        assert_eq!(imported.provenance.metadata["archive_calibration_gain"], -2.);
+    }
+    reopened.request(Request::Workspace(WorkspaceRequest::AddDatasetCurve {
+        dataset: entry.id, source: DatasetCurveSource::Analyzed { channel: 0, trace: TraceKind::Psd },
+    }));
+    let rejected = wait(&reopened, |view| !view.busy && view.error.is_some());
+    assert!(rejected.error.as_deref().unwrap().contains("没有时域分析结果"));
+
     // Reuse the original archived slots with a frame that has only its first channel.
     let frame = ordinary.frame.as_ref().unwrap();
     let sampled = &frame.channel_names[..1];
@@ -543,7 +677,9 @@ fn embedded_project_restores_datasets_processing_notes_logs_and_view_without_sou
     let mut display=vna_formats::project::Display{
         top:TraceKind::Psd,bottom:TraceKind::Time,value_mode:Some(ValueMode::Db),visible_channels:vec!["Response".into()],
         dark:true,views:[vna_formats::project::PlotView{x:Some([0.5,2.]),y:Some([-40.,20.]),cursor:Some(16.),
-            annotations:vec![vna_formats::project::Annotation{name:"一阶".into(),x:16.,y:4.}],
+            annotations:vec![vna_formats::project::Annotation{name:"一阶".into(),x:16.,y:4.,
+                curve_key:Some("ch_1".into()),label_offset:Some([25., -12.])}],
+            removed_curves:["ch_0".into()].into_iter().collect(),
             tracking:false,log_axes:[true,false],x_unit:vna_core::traces::XAxisUnit::Rpm,..Default::default()},Default::default()],
         ..Default::default()
     };
@@ -557,8 +693,8 @@ fn embedded_project_restores_datasets_processing_notes_logs_and_view_without_sou
     display.views[0].curve_presentation.insert("Response [V²/Hz]".into(), vna_formats::project::CurvePresentation {
         label: Some("校核用响应".into()), hidden: true,
     });
-    display.views[0].markers = [Some(vna_formats::project::Annotation { name: "Response [V²/Hz]".into(), x: 16., y: 4. }),
-        Some(vna_formats::project::Annotation { name: "Response [V²/Hz]".into(), x: 28., y: 7. })];
+    display.views[0].markers = [Some(vna_formats::project::Annotation { name: "Response [V²/Hz]".into(), x: 16., y: 4., ..Default::default() }),
+        Some(vna_formats::project::Annotation { name: "Response [V²/Hz]".into(), x: 28., y: 7., ..Default::default() })];
     display.views[0].history.previous.push([None, None]);
     display.views[0].history.next.push([Some([0.75, 1.5]), Some([-30., 10.])]);
     display.overlays.capture(0,TraceKind::Psd,ValueMode::Db,"历史曲线 [V]".into(),1,

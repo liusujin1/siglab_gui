@@ -136,6 +136,7 @@ try {
         @($document.curves | Where-Object { $_.trace -eq 'frf' }).Count -lt 1) {
         throw 'Written HDF5 lost its original timing, channels or complex transfer curves.'
     }
+    $channels[1].label = '响应通道'
     $document = [ordered]@{
         format='pythonvna-native-project'; version=1; title='Preview project'; session=$session
         notes='Portable project verification'; active_dataset=2; imported=$null
@@ -149,7 +150,7 @@ try {
             next_id=1; curves=@(); log_sources=@{} }
         workspace_upper=@(); workspace_lower=@(); log_upper=$null; log_lower=$null; mimo_model=$null
         display=[ordered]@{ top='xy'; bottom='time'; value_mode='db'; dark=$true; integration_index=2
-            link_x_axes=$true
+            link_x_axes=$true; hold_plots=$true
             visible_channels=@($original.channel_names[1])
             overlays=[ordered]@{ enabled=$true; slots=@(
                 ,@([ordered]@{trace='xy';mode='db';name='Recorded XY';color=1;x=@(3,1,3);y=@(-2,0,2)
@@ -164,7 +165,10 @@ try {
                     vc_levels=@()
                     curve_styles=[ordered]@{ 'Recorded XY'=[ordered]@{palette_index=4; width=3; pattern='dot'} }
                     annotations=@([ordered]@{ name='Project marker'; x=400; y=-50 }) }
-                @{}
+                @{
+                    interpolation=@{time_points=@{count=101;duration_s=0.1}}
+                    held_curves=@(@{trace='time';mode='db';name='Previous time';color=0;x=@(0,0.125,0.25);y=@(0,1,2)})
+                }
             )
         }
     }
@@ -235,8 +239,8 @@ try {
             $result.samples_received -ne $original.values[0].Count -or $result.frames_painted -lt 1) {
             throw 'Portable project window did not restore embedded datasets.'
         }
-        if ($result.top_trace -ne 'xy' -or $result.bottom_trace -ne 'time' -or -not $result.link_x_axes) {
-            throw 'egui project window did not restore the saved trace selection or axis link preference.'
+        if ($result.top_trace -ne 'xy' -or $result.bottom_trace -ne 'time' -or -not $result.link_x_axes -or -not $result.hold_plots) {
+            throw 'egui project window did not restore saved trace, axis link and hold settings.'
         }
         $topPlot, $bottomPlot = $result.plots
         if ($topPlot.appearance.show_grid -ne $false -or $topPlot.appearance.show_axis_labels -ne $false -or
@@ -251,6 +255,9 @@ try {
             $topPlot.curve_styles -ne 1 -or $topPlot.annotation_count -ne 1 -or
             ($topPlot.log_axes -join ',') -ne 'False,False' -or
             @($topPlot.series_points).Count -ne 1 -or $topPlot.series_points[0] -ne $original.values[0].Count -or
+            ($bottomPlot.series_points -join ',') -cne '3,101' -or $bottomPlot.held_curves -ne 1 -or
+            $bottomPlot.series_labels[1] -notlike '响应通道 *' -or
+            $bottomPlot.interpolation.time_points.count -ne 101 -or
             $topPlot.integration -ne 2 -or @($topPlot.vc).Count -ne 0 -or ($bottomPlot.vc -join ',') -ne 'B,C' -or
             $topPlot.overlays -ne 1 -or $bottomPlot.overlays -ne 1 -or
             $topPlot.visible_overlays -ne 1 -or $bottomPlot.visible_overlays -ne 1) {
@@ -259,6 +266,7 @@ try {
         $hiddenProject = Join-Path $reportDirectory 'all-channels-hidden.vnaproject'
         $document.display.visible_channels = @()
         $document.display.all_channels_hidden = $true
+        $document.display.views[1].held_curves = @()
         $hiddenArchive = [IO.Compression.ZipFile]::Open($hiddenProject, [IO.Compression.ZipArchiveMode]::Create)
         try {
             $entry = $hiddenArchive.CreateEntry('project.json')

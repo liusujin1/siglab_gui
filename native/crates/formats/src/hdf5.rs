@@ -388,7 +388,7 @@ pub fn read(path: &Path, cancel: &AtomicBool) -> Result<(Dataset, Vec<WorkspaceC
                 if matches!(trace, TraceKind::Autospectrum | TraceKind::CrossSpectrum) {
                     if let Some(rbw) = rbw { provenance.metadata.insert("archived_power_rbw_hz".into(), rbw.into()); }
                 }
-                if trace == TraceKind::Autospectrum {
+                if matches!(trace, TraceKind::Fft | TraceKind::Autospectrum) {
                     if let Some(index) = dataset.channel_names.iter().position(|value| value == &name) {
                         provenance.metadata.insert("source_response_number".into(), (index + 1).into());
                     }

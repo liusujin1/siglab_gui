@@ -72,6 +72,7 @@ pub struct Draft {
     pub measurements:Vec<Measurement>,
     pub included:Vec<bool>,
     pub driving:usize,
+    reference_axis:Option<usize>,
     pub settings:Settings,
     pub lines:String,
     pub candidates:vna_core::modal::candidates::Settings,
@@ -84,7 +85,7 @@ pub struct Draft {
 impl Draft {
     pub fn from_project(saved: &vna_formats::project::ModalDraft) -> Self {
         Self { measurements: saved.measurements.clone(), included: saved.included.clone(),
-            driving: saved.driving, settings: saved.settings.clone(), lines: saved.lines.clone(),
+            driving: saved.driving, reference_axis: saved.reference_axis, settings: saved.settings.clone(), lines: saved.lines.clone(),
             candidates: saved.candidate_settings.clone(), camera: saved.camera.clone(),
             preview_views: saved.preview_views.clone(),
             local_frequency_hz: saved.local_frequency_hz, geometry_points: saved.geometry_points.clone(),
@@ -96,7 +97,8 @@ impl Draft {
             if self.document_identity != std::sync::Arc::as_ptr(document) as usize {
                 return vna_formats::project::ModalDraft {
                     measurements: document.measurements.clone(), included: document.included.clone(),
-                    driving: document.driving, settings: document.settings.clone(), camera: document.camera.clone(),
+                    driving: document.driving, reference_axis: document.reference_axis,
+                    settings: document.settings.clone(), camera: document.camera.clone(),
                     preview_views: document.preview_views.clone(),
                     candidate_settings: document.candidate_settings.clone(),
                     lines: line_text(&document.lines),
@@ -107,6 +109,7 @@ impl Draft {
         }
         vna_formats::project::ModalDraft {
             measurements: self.measurements.clone(), included: self.included.clone(), driving: self.driving,
+            reference_axis: self.reference_axis,
             settings: self.settings.clone(), candidate_settings: self.candidates.clone(), lines: self.lines.clone(),
             camera: self.camera.clone(),
             preview_views: self.preview_views.clone(),
@@ -190,7 +193,7 @@ impl State {
         self.draft.measurements=self.workspace_measurements();
         self.draft.camera=None;
         self.draft.preview_views = Default::default();
-        self.draft.included=vec![true;self.draft.measurements.len()];self.draft.driving=0;self.selected=None;
+        self.draft.included=vec![true;self.draft.measurements.len()];self.draft.driving=0;self.draft.reference_axis=None;self.selected=None;
         self.mappings();
     }
     unsafe fn populate(&self,index:usize) {
@@ -227,7 +230,9 @@ impl State {
         for (offset, point) in self.draft.geometry_points.iter_mut().enumerate() {
             point.enabled = SendMessageW(mapping, LVM_GETITEMSTATE, measurement_count + offset, LVIS_STATEIMAGEMASK as isize) >> 12 == 2;
         }
-        self.draft.driving=SendMessageW(self.control(DRIVER),CB_GETCURSEL,0,0).max(0)as usize;
+        let driving = SendMessageW(self.control(DRIVER),CB_GETCURSEL,0,0).max(0) as usize;
+        if driving != self.draft.driving { self.draft.reference_axis = None; }
+        self.draft.driving = driving;
         let number=|id|->Result<f64>{
             let value:f64=self.text(id).trim().parse().map_err(|_|Error::Invalid("坐标或系数格式错误".into()))?;
             if !value.is_finite(){return Err(Error::Invalid("坐标和系数必须为有限数值".into()));}Ok(value)
@@ -265,7 +270,9 @@ impl State {
         self.draft.settings.validate()?;
         self.draft.local_frequency_hz = self.text(LOCAL_FREQUENCY).trim().parse::<f64>().ok()
             .filter(|value| value.is_finite() && *value > 0.);
-        self.draft.driving=SendMessageW(self.control(DRIVER),CB_GETCURSEL,0,0).max(0)as usize;
+        let driving = SendMessageW(self.control(DRIVER),CB_GETCURSEL,0,0).max(0) as usize;
+        if driving != self.draft.driving { self.draft.reference_axis = None; }
+        self.draft.driving = driving;
         self.draft.lines=self.text(LINES);
         self.draft.included=(0..self.draft.measurements.len()).map(|i|{
             SendMessageW(self.control(MAPPING),LVM_GETITEMSTATE,i,LVIS_STATEIMAGEMASK as isize)>>12==2
@@ -274,18 +281,20 @@ impl State {
     }
     unsafe fn request(&mut self,manual:bool)->Result<vna_core::modal::Request> {
         self.collect_draft()?;
-        let indices: Vec<_> = self.draft.included.iter().enumerate()
-            .filter_map(|(index, included)| included.then_some(index)).collect();
-        let driving=indices.iter().position(|i|*i==self.draft.driving).ok_or_else(||Error::Invalid("同点同向驱动点必须包含在勾选响应中".into()))?;
-        let selected=if manual {
+        let group = vna_formats::modal::ReferenceGroup::new(
+            self.draft.measurements.iter().zip(self.draft.included.iter().copied()),
+            self.draft.driving, self.draft.reference_axis);
+        let mut request = group.identification_request(&self.draft.settings)
+            .ok_or_else(|| Error::Invalid("请选择已启用且与力参考同向的驱动点响应".into()))?;
+        if manual {
             let snapshot=self.client.snapshot();
             let result=snapshot.modal_result.as_ref().ok_or_else(||Error::Invalid("请先识别并选择极点".into()))?;
             if SendMessageW(self.control(VIEW),CB_GETCURSEL,0,0)!=1{return Err(Error::Invalid("请在极点表中选择极点".into()));}
             let poles:Vec<_>=self.selected_rows(RESULTS).iter().filter_map(|i|result.poles.get(*i).cloned()).collect();
-            if poles.is_empty(){return Err(Error::Invalid("请选择要拟合的极点".into()));}Some(poles)
-        }else{None};
-        Ok(vna_core::modal::Request{measurements:indices.iter().map(|i|self.draft.measurements[*i].clone()).collect(),
-            driving_index:driving,settings:self.draft.settings.clone(),selected_poles:selected})
+            if poles.is_empty(){return Err(Error::Invalid("请选择要拟合的极点".into()));}
+            request.selected_poles = Some(poles);
+        }
+        Ok(request)
     }
     unsafe fn confirm_measurement(&self, request: &vna_core::modal::Request) -> bool {
         let driving = &request.measurements[request.driving_index];
@@ -298,15 +307,10 @@ impl State {
     }
     unsafe fn candidate_request(&mut self)->Result<vna_core::modal::candidates::Request>{
         self.collect_draft()?;
-        let mut settings=self.draft.candidates.clone();
-        settings.minimum_hz=self.draft.settings.minimum_hz;settings.maximum_hz=self.draft.settings.maximum_hz;
-        let curves=self.draft.measurements.iter().zip(&self.draft.included)
-            .filter_map(|(measurement, enabled)| enabled.then_some(measurement))
-            .map(|m|vna_core::modal::candidates::Curve{
-            label:m.label.clone(),frequency_hz:m.frequency_hz.clone(),
-            values:m.values.iter().map(|v|v.map(|v|v*m.response_factor/m.force_factor)).collect(),
-        }).collect();
-        Ok(vna_core::modal::candidates::Request{curves,settings})
+        let group = vna_formats::modal::ReferenceGroup::new(
+            self.draft.measurements.iter().zip(self.draft.included.iter().copied()),
+            self.draft.driving, self.draft.reference_axis);
+        Ok(group.candidate_request(&self.draft.settings, &self.draft.candidates))
     }
     unsafe fn fit_frequency(&mut self, frequency: f64) -> Result<()> {
         let request = self.request(false)?;
@@ -385,7 +389,8 @@ impl State {
             self.last_document=document_identity;
             if let Some(document)=&snapshot.modal_document{
                 self.draft=Draft{measurements:document.measurements.clone(),included:document.included.clone(),
-                    driving:document.driving,settings:document.settings.clone(),candidates:document.candidate_settings.clone(),
+                    driving:document.driving,reference_axis:document.reference_axis,
+                    settings:document.settings.clone(),candidates:document.candidate_settings.clone(),
                     lines:line_text(&document.lines),camera:document.camera.clone(),
                     preview_views: document.preview_views.clone(),
                     local_frequency_hz: document.local_frequency_hz,

@@ -17,8 +17,15 @@ mod source_refresh;
 pub enum Mode { Instant, Average, Record }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum PlotSlot{Upper,Lower}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DatasetCurveSource {
+    Analyzed { channel: usize, trace: vna_core::traces::TraceKind },
+    Archived { id: u64 },
+}
+
 pub enum WorkspaceRequest{
     AddAnalysis{channel:usize,trace:vna_core::traces::TraceKind},
+    AddDatasetCurve { dataset: u64, source: DatasetCurveSource },
     AddCurves(Vec<vna_core::workspace::WorkspaceCurve>),
     Execute(vna_core::workspace::Command),
     Open{path:PathBuf},
@@ -95,6 +102,17 @@ impl DatasetEntry {
             Some(archive) => archive.channel_number(index),
             None => (index < self.dataset.channel_names.len()).then(|| index + 1),
         }
+    }
+
+    pub fn channel_label<'a>(&'a self, name: &'a str) -> &'a str {
+        self.session.ai_channels.iter().find(|channel| channel.name == name)
+            .map_or(name, vna_core::ChannelConfig::display_name)
+    }
+
+    pub fn owns_archive_curve(&self, curve: &vna_core::workspace::WorkspaceCurve) -> bool {
+        self.vna_curves.contains(&curve.id) || self.archived_spectra.contains(&curve.id)
+            || self.source_curve_ids.contains(&curve.id)
+                && curve.provenance.metadata.contains_key("source_response_number")
     }
 }
 #[derive(Clone)]
@@ -240,6 +258,7 @@ pub enum Request {
     ExportImportedTable {path:PathBuf},
     LoadSession { path: PathBuf },
     Analyze { options: AnalysisOptions },
+    EditAnalysisChannel { id: u64, channel: String, alias: String, options: Option<AnalysisOptions> },
     ApplyIdeFactors { ids: Vec<u64>, factors: [Option<f64>; 4] },
     Save { path: PathBuf, vna_display: Option<vna_formats::legacy_vna::LegacyDisplay>, notes: Option<String> },
     SaveProject { path: PathBuf, display: vna_formats::project::Display, modal_draft: Option<Arc<vna_formats::project::ModalDraft>> },
@@ -268,6 +287,7 @@ pub enum Request {
         gif_frames: Option<usize>,
     },
     SaveModalResult { path:PathBuf },
+    ExportModalCandidates { path: PathBuf, request: vna_core::modal::candidates::Request },
     ExportModalReconstruction {
         path: PathBuf,
         channel: usize,
@@ -864,12 +884,11 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                         update(&state,|view|{view.busy=true;view.error=None;view.status="正在导出原始表格…".into();});
                         let state=state.clone();
                         offline=Some(OfflineTask::spawn(move|cancel|{
-                            if cancel.load(Ordering::Relaxed){return Ok(());}
                             let mut table=imported.table.clone();
                             if !vna_formats::tables::is_workbook(Path::new(&imported.source)) {
                                 table.name = "Data".into();
                             }
-                            vna_formats::tables::write_workbook(&path,&[table])?;
+                            vna_formats::tables::write_workbook_cancellable(&path, &[table], &cancel)?;
                             if !cancel.load(Ordering::Relaxed){update(&state,|view|view.status="原始表格已导出".into());}Ok(())
                         }));
                     }
@@ -936,6 +955,44 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                             });
                             Ok(())
                         }));
+                    }
+                    Request::EditAnalysisChannel { id, channel, alias, options } => {
+                        if product != Product::Analysis || host.is_some() || offline.is_some() {
+                            return Err(Error::Invalid("当前无法编辑分析通道".into()));
+                        }
+                        let alias = alias.trim();
+                        if !alias.is_empty() && !vna_formats::project::valid_curve_label(alias) {
+                            return Err(Error::Invalid("通道别名过长或含有控制字符".into()));
+                        }
+                        let mut entry = state.lock().unwrap_or_else(|error| error.into_inner()).datasets.iter()
+                            .find(|entry| entry.id == id).cloned()
+                            .ok_or_else(|| Error::Invalid("待编辑的数据集已关闭".into()))?;
+                        let config = entry.session.ai_channels.iter_mut().find(|config| config.name == channel)
+                            .ok_or_else(|| Error::Invalid("待编辑的通道已不存在".into()))?;
+                        config.label = alias.to_owned();
+                        if let Some(options) = options {
+                            if options.calibrations.len() != entry.dataset.channel_names.len()
+                                || options.calibrations.iter().any(|value| !value.factor.is_finite()) {
+                                return Err(Error::Invalid("待提交的通道系数无效".into()));
+                            }
+                            entry.options = options;
+                            if !entry.dataset.values.is_empty() {
+                                update(&state, |view| {
+                                    view.busy = true; view.error = None; view.status = "正在重算通道标定…".into();
+                                });
+                                let state = state.clone();
+                                offline = Some(OfflineTask::spawn(move |cancel| {
+                                    let result = analyze_offline(&entry.dataset, &entry.options, &state, &cancel)?;
+                                    if !cancel.load(Ordering::Relaxed) {
+                                        entry.analysis = Some(Arc::new(result));
+                                        install_channel_edit(&state, entry);
+                                    }
+                                    Ok(())
+                                }));
+                                return Ok(());
+                            }
+                        }
+                        install_channel_edit(&state, entry);
                     }
                     Request::ApplyIdeFactors { ids, factors } => {
                         if host.is_some() || offline.is_some() {
@@ -1220,6 +1277,7 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                                 measurements: draft.measurements,
                                 included: draft.included,
                                 driving: draft.driving,
+                                reference_axis: draft.reference_axis,
                                 settings: draft.settings,
                                 candidate_settings: draft.candidate_settings,
                                 lines,
@@ -1296,6 +1354,18 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                             Ok(())
                         }));
                     }
+                    Request::ExportModalCandidates { path, request } => {
+                        if host.is_some() || offline.is_some() { return Err(Error::Invalid("请先停止当前任务".into())); }
+                        let result = state.lock().unwrap_or_else(|e| e.into_inner()).modal_candidates.clone()
+                            .ok_or_else(|| Error::Invalid("没有可导出的模态候选".into()))?;
+                        update(&state, |view| { view.busy = true; view.error = None; view.status = "正在导出模态候选…".into(); });
+                        let state = state.clone();
+                        offline = Some(OfflineTask::spawn(move |cancel| {
+                            vna_formats::modal::export_candidates(&path, &request, &result, || cancel.load(Ordering::Relaxed))?;
+                            update(&state, |view| view.status = "模态候选已导出".into());
+                            Ok(())
+                        }));
+                    }
                     Request::Shutdown => {
                         shutdown = true;
                         if let Some(task) = &offline { task.cancel.store(true, Ordering::Relaxed); }
@@ -1326,8 +1396,10 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                         }
                     });
                 } else {
-                    if let Err(error) = result { fail(&state, error); }
-                    update(&state, |view| { view.busy = false; });
+                    match result {
+                        Ok(()) => update(&state, |view| view.busy = false),
+                        Err(error) => fail(&state, error),
+                    }
                 }
                 offline = None;
             }
@@ -1502,12 +1574,13 @@ fn mimo_operation(request:MimoRequest,workspace:&Arc<Mutex<vna_core::workspace::
                 MimoTarget::ArchivedChannels(indices) => {
                     let entry = snapshot.datasets.iter().find(|entry| Some(entry.id) == snapshot.active_dataset)
                         .ok_or_else(|| Error::Invalid("请先打开含实测互谱的测量文件".into()))?;
+                    let gains = crate::plot_data::ArchivedGains::new(entry);
                     let channels = indices.iter().map(|&index| {
                         let name = entry.archived_channels().get(index)
                             .ok_or_else(|| Error::Invalid("存档通道不在当前数据集中".into()))?;
                         let number = entry.archived_channel_number(index)
                             .ok_or_else(|| Error::Invalid("存档通道编号无效".into()))?;
-                        Ok(coupling::ArchivedChannel { number, name })
+                        Ok(coupling::ArchivedChannel { number, name: entry.channel_label(name), gain: gains.channel(name) })
                     }).collect::<Result<Vec<_>>>()?;
                     let curves: Vec<_> = entry.archived_spectra.iter().filter_map(|&id| candidate.curve(id).ok()).collect();
                     let result = coupling::evaluate_archived(model, &channels, &curves, direction, floor, cancel, &mut progress)?;
@@ -1618,6 +1691,32 @@ fn workspace_operation(request:WorkspaceRequest,workspace:&Arc<Mutex<vna_core::w
         WorkspaceRequest::AddAnalysis{channel,trace}=>{
             let result=snapshot.analysis.as_deref().ok_or_else(||Error::Invalid("请先载入离线数据并完成计算".into()))?;
             candidate.add_analysis(result,channel,trace)?;"分析曲线已加入工作区"
+        }
+        WorkspaceRequest::AddDatasetCurve { dataset, source } => {
+            let entry = snapshot.datasets.iter().find(|entry| entry.id == dataset)
+                .ok_or_else(|| Error::Invalid("选中的数据源已关闭".into()))?;
+            let mut curve = match source {
+                DatasetCurveSource::Analyzed { channel, trace } => {
+                    let result = entry.analysis.as_deref().ok_or_else(|| Error::Invalid("此数据源没有时域分析结果".into()))?;
+                    let mut curve = Workspace::analysis_curve(result, channel, trace)?;
+                    let name = &result.channels[channel].name;
+                    curve.name = format!("{} · {} · {}", result.title, entry.channel_label(name), crate::controls::trace_label(trace));
+                    curve
+                }
+                DatasetCurveSource::Archived { id } => {
+                    let source = candidate.curve(id)?;
+                    if !entry.owns_archive_curve(source) {
+                        return Err(Error::Invalid("所选存档谱不属于当前数据源".into()));
+                    }
+                    let mut curve = source.clone();
+                    crate::plot_data::ArchivedGains::new(entry).apply(&mut curve)?;
+                    curve.provenance.parent_ids = vec![id];
+                    curve
+                }
+            };
+            curve.provenance.source_files = vec![entry.source.to_string_lossy().into_owned()];
+            candidate.add_curves(vec![curve])?;
+            "数据源曲线已加入工作区"
         }
         WorkspaceRequest::AddCurves(curves) => {
             candidate.add_curves(curves)?;
@@ -2063,6 +2162,20 @@ fn activate_dataset(view:&mut Snapshot,entry:&DatasetEntry){
         .filter(|id|view.workspace.curves.iter().any(|curve|curve.id==*id)).collect();
     view.log_upper=None;view.log_lower=None;view.error=None;
     view.status=format!("当前数据集：{}",entry.dataset.title);
+}
+
+fn install_channel_edit(state: &Arc<Mutex<Snapshot>>, entry: DatasetEntry) {
+    update(state, |view| {
+        if view.active_dataset == Some(entry.id) {
+            view.session.ai_channels.clone_from(&entry.session.ai_channels);
+            view.analysis.clone_from(&entry.analysis);
+        }
+        if let Some(current) = view.datasets.iter_mut().find(|item| item.id == entry.id) {
+            *current = entry;
+        }
+        view.error = None;
+        view.status = "已更新分析通道".into();
+    });
 }
 fn publish_dataset(dataset:Arc<Dataset>,path:&Path,state:&Arc<Mutex<Snapshot>>,cancel:&AtomicBool,
     mut imported:Option<Arc<vna_formats::external_import::Imported>>,

@@ -178,7 +178,8 @@ def main():
         save_modal_session(raw_source, loaded)
         run("--modal-session", raw_source, "--output", reloaded_json)
         raw = json.loads(reloaded_json.read_text(encoding="utf-8"))
-        assert raw["included"] == [True, True, False]
+        assert raw["included"] == [True, True, True]
+        assert raw["reference_axis"] == 0
         assert raw["measurements"][2]["force_axis"] == 1
         assert raw["measurements"][0]["frequency_hz"] == f.tolist()
         assert raw["measurements"][0]["response_unit"] == "mm"
@@ -193,6 +194,7 @@ def main():
         reloaded = load_modal_session(qualified_target)
         np.testing.assert_allclose(reloaded["datasets"][0].coherence["ai0->ai1"], .99)
         assert reloaded["identification"]["files"][str(reloaded["datasets"][2].path)]["force_axis"] == "Y"
+        assert reloaded["points"][2][0] is True
         print("Identified Python sessions retain full FRFs, calibrated endpoints, coherence and force groups.", flush=True)
 
         del cached["modes"]

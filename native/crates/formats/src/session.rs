@@ -1,12 +1,37 @@
 use crate::format_error;
 use serde_json::{json, Value};
-use std::{fs::{File, OpenOptions}, io::Read, path::{Path, PathBuf}};
+use std::{fs::{File, OpenOptions}, io::Read, path::{Path, PathBuf}, sync::atomic::{AtomicBool, Ordering}};
 use vna_core::{Dataset, Error, Frame, Measurement, Result, SessionConfig};
 
 pub fn atomic_write(path: &Path, operation: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    write_before_replace(path, None, operation)
+}
+
+pub(crate) fn atomic_write_cancellable(
+    path: &Path, cancel: &AtomicBool, operation: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    write_before_replace(path, Some(cancel), operation)
+}
+
+fn write_before_replace(
+    path: &Path, cancel: Option<&AtomicBool>, operation: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    let check_cancel = || {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            Err(Error::Invalid("已取消写入".into()))
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
     let (temporary, mut file) = reserve_temporary(path)?;
-    let result = operation(&mut file).and_then(|_| { file.sync_all()?; Ok(()) });
+    let result = operation(&mut file).and_then(|_| {
+        check_cancel()?;
+        file.sync_all()?;
+        Ok(())
+    });
     drop(file);
+    let result = result.and_then(|_| check_cancel());
     if result.is_err() { let _ = std::fs::remove_file(&temporary); return result; }
     let replacement = replace_file(&temporary, path);
     if replacement.is_err() { let _ = std::fs::remove_file(&temporary); }

@@ -1,6 +1,6 @@
 # PythonVNA Rust 扩展预览
 
-功能基线为 Python 3.2.41，预览版本为 0.94.0，工具链固定为 Rust 1.77.2。
+功能基线为 Python 3.2.41，预览版本为 0.95.0，工具链固定为 Rust 1.77.2。
 
 预览包中的 `PythonVNATest.exe` 和 `VIanalysis.exe` 直接打开 egui 主界面，
 继续共用 Rust 采集宿主、分析核心和按需加载的格式 DLL。egui 使用 OpenGL，
@@ -225,7 +225,8 @@ DASP 样本根据文件声明的 24 位 ADC 量化参数换算为原始电压。
   实测幅值谱和 PSD 在 dB 模式下使用文件中的通道参考值，并随显示单位同步换算。
   应用 VNA 图形设置时优先绘制所选通道及参考通道对应的存档谱。重新计算成功后切换到计算结果。
 - MAT/HDF5 底层依赖静态链接进按需加载的 `vna_formats.dll`。
-- NI、世敖 USB 和回放后端已有实现，尚未完成真机及 Win7 验收。
+- NI、世敖 USB 和回放后端已有实现。用户已确认世敖设备验证完成；
+  NI 真机和 Win7 候选验证由用户进行。
 - NetDAQ TCP 支持无触发的瞬时、平均和连续记录。选择后输入设备地址，
   自定义端口时填写 `地址,控制端口,数据端口`，默认端口为 60000 和 60003。
   “只读查询”获取设备描述。开始采集时选择与设备匹配的已核实 TCP JSON 配置。
@@ -442,9 +443,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native\scripts\build-preview
 输出到当前 worktree 的：
 
 ```text
-dist/PythonVNA_Native_Extended_Preview_v0.94.0/
-dist/PythonVNA_Native_Extended_Preview_v0.94.0.zip
-dist/PythonVNA_Native_Extended_Preview_v0.94.0.7z
+dist/PythonVNA_Native_Extended_Preview_v0.95.0/
+dist/PythonVNA_Native_Extended_Preview_v0.95.0.zip
+dist/PythonVNA_Native_Extended_Preview_v0.95.0.7z
 ```
 
 清单保留预览通道、源码分支、工具链和文件 SHA256。
@@ -454,7 +455,6 @@ dist/PythonVNA_Native_Extended_Preview_v0.94.0.7z
 
 ## 验收状态
 
-本阶段继续推进离线业务和原生界面，尚未完成整套重构或 D 阶段。
-真机 100 次启停、13 小时记录、Win7/共享盘 P95、
-完整历史格式交叉读写、高 DPI 和更新回滚均未验收。
-阶段 A 不能因模拟测试通过而标记完成。
+D 阶段剩余离线工作按[开发计划](docs/migration-roadmap.md#d-阶段离线开发计划)推进。
+世敖设备验证已完成，其他真机及目标 Windows/共享盘环境由用户验收。
+13 小时连续记录从本轮排除。在线更新与回滚安排在 E 阶段。

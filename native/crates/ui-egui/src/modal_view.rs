@@ -9,14 +9,14 @@ use num_complex::Complex64;
 use std::{collections::BTreeSet, f64::consts::{PI, TAU}, path::Path, sync::{Arc, Weak}};
 use vna_core::{
     modal::{
-        candidates::{Curve as CandidateCurve, Method as CandidateMethod, Request as CandidateRequest, Settings as CandidateSettings},
+        candidates::{Method as CandidateMethod, Request as CandidateRequest, Settings as CandidateSettings},
         shape::{self, Camera, Shape},
         Measurement, Request as ModalRequest, Settings as ModalSettings,
     },
     Error, Result,
 };
 use vna_formats::{
-    modal::{Document as ModalDocument, PreviewPlayback, PreviewResult, PreviewViews, ResponseQuantity, SingleFrequencyPreview},
+    modal::{Document as ModalDocument, PreviewPlayback, PreviewResult, PreviewViews, ReferenceGroup, ResponseQuantity, SingleFrequencyPreview},
     point_map::{self, Row as GeometryPoint},
     project::ModalDraft,
 };
@@ -27,6 +27,7 @@ const AMPLITUDE_PER_GAIN: f64 = 0.2 / 3.;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ModalVisualTab {
     Shape3D,
+    Candidates,
     Stability,
     AutoMac,
     Reconstruction,
@@ -48,6 +49,7 @@ pub struct ModalRow {
 pub struct ModalViewState {
     pub rows: Vec<ModalRow>,
     pub driving_index: usize,
+    reference_axis: Option<usize>,
     pub settings: ModalSettings,
     pub candidate_settings: CandidateSettings,
     pub target_freq_hz: f64,
@@ -95,6 +97,7 @@ impl Default for ModalViewState {
         Self {
             rows: Vec::new(),
             driving_index: 0,
+            reference_axis: None,
             settings: ModalSettings::default(),
             candidate_settings: CandidateSettings::default(),
             target_freq_hz: 20.0,
@@ -203,6 +206,7 @@ impl ModalViewState {
         if measurements.is_empty() { return 0; }
         self.rows = measurements.into_iter().map(|measurement| ModalRow { enabled: true, measurement }).collect();
         self.driving_index = 0;
+        self.reference_axis = None;
         self.lines.clear();
         self.geometry_points.clear();
         self.reset_preview();
@@ -215,17 +219,27 @@ impl ModalViewState {
         self.rows.iter().map(|row| (row.measurement.clone(), row.enabled)).unzip()
     }
 
-    fn active_modal_request(&self) -> Option<ModalRequest> {
-        if !self.rows.get(self.driving_index)?.enabled {
-            return None;
+    fn reference_group(&self) -> ReferenceGroup<'_> {
+        ReferenceGroup::new(self.rows.iter().map(|row| (&row.measurement, row.enabled)),
+            self.driving_index, self.reference_axis)
+    }
+
+    fn set_reference_axis(&mut self, axis: usize) {
+        self.reference_axis = Some(axis);
+        let previous_point = self.rows.get(self.driving_index).map(|row| &row.measurement.point);
+        if let Some(index) = self.rows.iter().position(|row| {
+            row.enabled && row.measurement.axis == axis
+                && row.measurement.force_axis.map_or(true, |force| force == axis)
+                && previous_point.is_some_and(|point| point.eq_ignore_ascii_case(&row.measurement.point))
+        }) {
+            self.driving_index = index;
         }
-        let driving = self.rows[..self.driving_index].iter().filter(|row| row.enabled).count();
-        Some(ModalRequest {
-            measurements: self.rows.iter().filter(|row| row.enabled).map(|row| row.measurement.clone()).collect(),
-            driving_index: driving,
-            settings: self.settings.clone(),
-            selected_poles: None,
-        })
+        self.candidates_stale = true;
+        self.mark_fit_changed();
+    }
+
+    fn active_modal_request(&self) -> Option<ModalRequest> {
+        self.reference_group().identification_request(&self.settings)
     }
 
     fn reset_preview(&mut self) {
@@ -253,6 +267,27 @@ impl ModalViewState {
         if self.preview_result.is_some() { self.drop_preview(); }
     }
 
+    fn reset_algorithm_settings(&mut self) {
+        let defaults = ModalSettings {
+            minimum_hz: self.settings.minimum_hz,
+            maximum_hz: self.settings.maximum_hz,
+            ..Default::default()
+        };
+        if self.settings != defaults {
+            self.settings = defaults;
+            self.mark_fit_changed();
+        }
+        let defaults = CandidateSettings {
+            minimum_hz: self.candidate_settings.minimum_hz,
+            maximum_hz: self.candidate_settings.maximum_hz,
+            ..Default::default()
+        };
+        if self.candidate_settings != defaults {
+            self.candidate_settings = defaults;
+            self.candidates_stale = true;
+        }
+    }
+
     fn drop_preview(&mut self) {
         self.single_frequency = None;
         self.preview_result = None;
@@ -270,17 +305,7 @@ impl ModalViewState {
     }
 
     fn candidate_request(&self) -> CandidateRequest {
-        let mut settings = self.candidate_settings.clone();
-        settings.minimum_hz = self.settings.minimum_hz;
-        settings.maximum_hz = self.settings.maximum_hz;
-        let curves = self.rows.iter().filter(|row| row.enabled).map(|row| {
-            let m = &row.measurement;
-            CandidateCurve {
-                label: m.label.clone(), frequency_hz: m.frequency_hz.clone(),
-                values: m.values.iter().map(|value| value.map(|value| value * m.response_factor / m.force_factor)).collect(),
-            }
-        }).collect();
-        CandidateRequest { curves, settings }
+        self.reference_group().candidate_request(&self.settings, &self.candidate_settings)
     }
 
     fn geometry(&self) -> impl Iterator<Item = (&str, [f64; 3], bool)> {
@@ -298,7 +323,8 @@ impl ModalViewState {
         if self.rows.is_empty() && self.geometry_points.is_empty() { return None; }
         let (measurements, included) = self.measurements();
         Some(ModalDraft {
-            measurements, included, driving: self.driving_index, settings: self.settings.clone(),
+            measurements, included, driving: self.driving_index, reference_axis: self.reference_axis,
+            settings: self.settings.clone(),
             candidate_settings: self.candidate_settings.clone(),
             lines: self.lines.iter().map(|[a, b]| format!("{a}\t{b}")).collect::<Vec<_>>().join("\n"),
             camera: None,
@@ -324,7 +350,7 @@ impl ModalViewState {
         *self = Self::default();
         let Some(draft) = draft else { return };
         self.restore(
-            &draft.measurements, &draft.included, draft.driving,
+            &draft.measurements, &draft.included, draft.driving, draft.reference_axis,
             &draft.settings, &draft.candidate_settings, draft.local_frequency_hz,
             draft.lines.lines().filter_map(|line| {
                 let (a, b) = if let Some(pair) = line.split_once('\t').or_else(|| line.split_once(','))
@@ -344,7 +370,7 @@ impl ModalViewState {
     }
 
     fn restore(
-        &mut self, measurements: &[Measurement], included: &[bool], driving: usize,
+        &mut self, measurements: &[Measurement], included: &[bool], driving: usize, reference_axis: Option<usize>,
         settings: &ModalSettings, candidates: &CandidateSettings, local_frequency: Option<f64>,
         lines: Vec<[String; 2]>, geometry: &[GeometryPoint], views: &PreviewViews,
         legacy_camera: Option<&Camera>, snapshot: &Snapshot,
@@ -353,6 +379,7 @@ impl ModalViewState {
         self.rows = measurements.iter().cloned().zip(included.iter().copied())
             .map(|(measurement, enabled)| ModalRow { measurement, enabled }).collect();
         self.driving_index = driving;
+        self.reference_axis = reference_axis;
         self.settings = settings.clone();
         self.candidate_settings = candidates.clone();
         self.target_freq_hz = local_frequency.unwrap_or(20.);
@@ -464,6 +491,15 @@ impl ModalViewState {
         })
     }
 
+    fn can_export_gif(&self) -> bool {
+        !self.showing_skeleton && self.preview_shape.is_some()
+            && match self.preview_result {
+                Some(PreviewResult::Fitted(_)) => !self.fit_stale,
+                Some(PreviewResult::Local) => !self.local_stale,
+                None => !self.single_frequency.as_ref().is_some_and(|preview| preview.historical_fit.is_some()),
+            }
+    }
+
     fn build_skeleton(&self) -> Result<Shape> {
         let rows = self.rows.iter().map(|row| (row.measurement.point.as_str(), row.measurement.coordinates, row.enabled));
         Shape::from_skeleton_with_geometry(&[], &[], rows.chain(self.geometry()), &self.lines)
@@ -496,7 +532,7 @@ impl ModalViewState {
             if !self.last_document.as_ref().is_some_and(|previous| previous.ptr_eq(&identity)) {
                 *self = Self::default();
                 self.restore(
-                    &document.measurements, &document.included, document.driving, &document.settings,
+                    &document.measurements, &document.included, document.driving, document.reference_axis, &document.settings,
                     &document.candidate_settings, document.local_frequency_hz, document.lines.clone(),
                     &document.geometry_points, &document.preview_views, document.camera.as_ref(), snapshot,
                 );
@@ -529,13 +565,22 @@ impl ModalViewState {
                 self.drop_preview();
             }
         }
-        let candidates = snapshot.modal_candidates.as_ref().map(Arc::downgrade);
-        if let Some(candidate) = &candidates {
-            if !self.last_candidates.as_ref().is_some_and(|old| old.ptr_eq(candidate)) {
-                self.candidates_stale = false;
+        if let Some(result) = &snapshot.modal_candidates {
+            let identity = Arc::downgrade(result);
+            if !self.last_candidates.as_ref().is_some_and(|old| old.ptr_eq(&identity)) {
+                self.candidates_stale = result.stale;
+                if !result.stale {
+                    self.right_top_tab = ModalVisualTab::Candidates;
+                    self.visual_tab = ModalVisualTab::Candidates;
+                    if let Some(first) = result.candidates.first() {
+                        self.set_target_frequency(first.frequency_hz);
+                    }
+                }
             }
+            self.last_candidates = Some(identity);
+        } else {
+            self.last_candidates = None;
         }
-        self.last_candidates = candidates;
     }
 
     fn select_mode_shape(&mut self, snapshot: &Snapshot, index: usize) {
@@ -809,6 +854,35 @@ fn render_3d_canvas(ui: &mut egui::Ui, state: &mut ModalViewState, p: Palette, h
     );
 }
 
+fn render_candidate_indicator(
+    ui: &mut egui::Ui,
+    state: &ModalViewState,
+    snapshot: &Snapshot,
+    p: Palette,
+    height: f32,
+) {
+    let Some(result) = &snapshot.modal_candidates else {
+        ui.label("请先搜索模态候选。");
+        return;
+    };
+    let stale = state.candidates_stale || result.stale;
+    ui.label(if stale { "历史候选指标" } else { "候选指标（非正式模态）" });
+    let indicator: Vec<_> = result.indicator_db.iter().map(|value| value.unwrap_or(f64::NAN)).collect();
+    let segments = crate::plot::draw_segments(&result.frequency_hz, &indicator, [false, false], 3000);
+    Plot::new("modal_candidate_indicator")
+        .height((height - 25.).max(80.))
+        .x_axis_label("频率 (Hz)").y_axis_label("候选指标 (dB)")
+        .show(ui, |plot| {
+            for points in segments {
+                plot.line(Line::new(PlotPoints::new(points)).color(p.accent));
+            }
+            for candidate in &result.candidates {
+                plot.vline(egui_plot::VLine::new(candidate.frequency_hz)
+                    .color(p.warning).style(LineStyle::Dashed { length: 6. }));
+            }
+        });
+}
+
 fn render_stability_diagram(
     ui: &mut egui::Ui,
     state: &mut ModalViewState,
@@ -817,26 +891,7 @@ fn render_stability_diagram(
     height: f32,
 ) {
     let Some(res) = &snapshot.modal_result else {
-        if let Some(candidates) = &snapshot.modal_candidates {
-            ui.label(if state.candidates_stale || candidates.stale { "历史候选指标" } else { "候选指标" });
-            let frequencies = &candidates.frequency_hz;
-            let indicator: Vec<_> = candidates.indicator_db.iter().map(|value| value.unwrap_or(f64::NAN)).collect();
-            let segments = crate::plot::draw_segments(frequencies, &indicator, [false, false], 3000);
-            Plot::new("modal_candidate_indicator")
-                .height((height - 35.).max(190.))
-                .x_axis_label("频率 (Hz)").y_axis_label("候选指标 (dB)")
-                .show(ui, |plot| {
-                    for points in segments {
-                        plot.line(Line::new(PlotPoints::new(points)).color(p.accent));
-                    }
-                    for candidate in &candidates.candidates {
-                        plot.vline(egui_plot::VLine::new(candidate.frequency_hz)
-                            .color(p.warning).style(LineStyle::Dashed { length: 6. }));
-                    }
-                });
-        } else {
-            ui.label(egui::RichText::new("执行联合识别后显示稳定图。").color(p.muted_text));
-        }
+        ui.label(egui::RichText::new("执行联合识别后显示稳定图。").color(p.muted_text));
         return;
     };
 
@@ -1171,6 +1226,9 @@ fn render_fit_settings(ui: &mut egui::Ui, state: &mut ModalViewState) {
         }
     });
     state.candidates_stale |= before != state.candidate_settings;
+    if ui.button("恢复算法默认值").on_hover_text("恢复候选搜索和拟合参数，保留测点标定、驱动点和分析频段").clicked() {
+        state.reset_algorithm_settings();
+    }
 }
 
 pub fn render_modal_page(
@@ -1324,7 +1382,7 @@ pub fn render_modal_page(
                                     if ui.add_enabled(!state.rows.is_empty() && !snapshot.busy, egui::Button::new("联合识别").fill(p.accent_soft)).clicked() {
                                         match state.active_modal_request() {
                                             Some(request) => state.pending_identification = Some(request),
-                                            None => *status_toast = Some("选定的驱动点必须包含在启用的测点中".into()),
+                                            None => *status_toast = Some("请选择已启用且与力参考同向的驱动点响应".into()),
                                         }
                                     }
                                 });
@@ -1362,8 +1420,10 @@ pub fn render_modal_page(
                                             let enabled_changed = ui.checkbox(&mut row.enabled, "").changed();
                                             geometry_edited |= enabled_changed;
                                             candidate_edited |= enabled_changed;
-                                            ui.add_enabled_ui(row.enabled, |ui| {
-                                                input_edited |= ui.radio_value(&mut state.driving_index, i, "").changed();
+                                            let can_drive = row.enabled && state.reference_axis.map_or(true, |axis|
+                                                m.axis == axis && m.force_axis.map_or(true, |force| force == axis));
+                                            ui.add_enabled_ui(can_drive, |ui| {
+                                                candidate_edited |= ui.radio_value(&mut state.driving_index, i, "").changed();
                                             });
                                             let point = ui.add(egui::TextEdit::singleline(&mut m.point).desired_width(48.0))
                                                 .on_hover_text(&m.label);
@@ -1377,6 +1437,7 @@ pub fn render_modal_page(
                                                     ui.selectable_value(&mut m.axis, 1, "Y");
                                                     ui.selectable_value(&mut m.axis, 2, "Z");
                                                 });
+                                            candidate_edited |= axis != m.axis && state.driving_index == i;
                                             input_edited |= axis != m.axis;
                                             for coordinate in &mut m.coordinates {
                                                 geometry_edited |= ui.add(egui::DragValue::new(coordinate).speed(0.1).max_decimals(2)).changed();
@@ -1392,7 +1453,7 @@ pub fn render_modal_page(
                                                         ui.selectable_value(&mut m.force_axis, Some(axis), label);
                                                     }
                                                 });
-                                            input_edited |= force_axis != m.force_axis;
+                                            candidate_edited |= force_axis != m.force_axis;
                                             candidate_edited |= ui.add(egui::DragValue::new(&mut m.response_factor).speed(0.01)).changed();
                                             candidate_edited |= ui.add(egui::DragValue::new(&mut m.force_factor).speed(0.01)).changed();
                                             ui.end_row();
@@ -1483,6 +1544,23 @@ pub fn render_modal_page(
                     theme::section_title(ui, "频率区", None, p);
                     ui.add_space(4.0);
                     ui.set_enabled(!snapshot.busy);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("敲击方向");
+                        let previous = state.reference_axis
+                            .or_else(|| state.rows.get(state.driving_index).map(|row| row.measurement.axis))
+                            .unwrap_or(0);
+                        let mut axis = previous;
+                        for (index, label) in ["X", "Y", "Z"].into_iter().enumerate() {
+                            ui.selectable_value(&mut axis, index, label);
+                        }
+                        if axis != previous {
+                            state.set_reference_axis(axis);
+                        }
+                        let group = state.reference_group();
+                        if group.excluded > 0 {
+                            ui.label(format!("其他方向 {} 条", group.excluded));
+                        }
+                    });
                     ui.horizontal(|ui| {
                         ui.label("模态频率");
                         let mut frequency = state.target_freq_hz;
@@ -1548,6 +1626,8 @@ pub fn render_modal_page(
                             let request = state.candidate_request();
                             if !request.curves.is_empty() {
                                 runtime.request(Request::ModalCandidates { request });
+                            } else {
+                                *status_toast = Some("所选方向没有可用于搜索的测点 FRF".into());
                             }
                         }
                         if ui.add_enabled(enabled, egui::Button::new("单频振型预览").fill(p.accent_soft)).clicked() {
@@ -1576,7 +1656,8 @@ pub fn render_modal_page(
                             state.playing = !state.playing;
                         }
                         ui.end_row();
-                        if ui.add_enabled(!snapshot.busy && !state.showing_skeleton && state.preview_shape.is_some(), egui::Button::new("导出 GIF")).clicked() {
+                        if ui.add_enabled(!snapshot.busy && state.can_export_gif(), egui::Button::new("导出 GIF"))
+                            .on_disabled_hover_text("请选择当前振型，历史拟合需要重新计算").clicked() {
                             if let Some(path) = dialogs::save_file("导出振型动画", "modal-shape.gif", "gif", &[("GIF (*.gif)", "*.gif")]) {
                                 if let Some(scene) = state.export_scene() {
                                     runtime.request(Request::ExportModalShape {
@@ -1592,7 +1673,7 @@ pub fn render_modal_page(
                                     frequency: state.target_freq_hz,
                                 });
                             } else {
-                                *status_toast = Some("选定的驱动点必须包含在启用的测点中".into());
+                                *status_toast = Some("请选择已启用且与力参考同向的驱动点响应".into());
                             }
                         }
                         if ui.button("重置视角").clicked() {
@@ -1607,15 +1688,28 @@ pub fn render_modal_page(
 
                     if let Some(cands) = &snapshot.modal_candidates {
                         ui.separator();
-                        ui.label(egui::RichText::new(format!("候选模态（{}）", cands.candidates.len())).strong());
-                        if state.candidates_stale || cands.stale {
+                        let current = !state.candidates_stale && !cands.stale;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(format!("候选模态（{}）", cands.candidates.len()));
+                            if ui.add_enabled(current && !snapshot.busy, egui::Button::new("导出候选及来源")).clicked() {
+                                if let Some(path) = dialogs::save_file("导出候选及来源", "modal_candidates.csv", "csv", dialogs::CSV_FILTERS) {
+                                    runtime.request(Request::ExportModalCandidates { path, request: state.candidate_request() });
+                                }
+                            }
+                        });
+                        if !current {
                             ui.colored_label(p.warning, "历史候选仅供比较，请重新搜索后拟合。");
                         }
+                        for warning in &cands.warnings { ui.colored_label(p.warning, warning); }
                         ui.horizontal_wrapped(|ui| {
                             for c in &cands.candidates {
                                 let txt = format!("{:.2} Hz ({:.1})", c.frequency_hz, c.score);
-                                if ui.add_enabled(!snapshot.busy && !cands.stale && !state.candidates_stale,
-                                    egui::SelectableLabel::new(state.target_freq_hz == c.frequency_hz, txt)).clicked() {
+                                let channels = c.channels.iter().filter_map(|&index| cands.labels.get(index).map(String::as_str))
+                                    .collect::<Vec<_>>().join(" | ");
+                                if ui.add_enabled(!snapshot.busy && current,
+                                    egui::SelectableLabel::new(state.target_freq_hz == c.frequency_hz, txt))
+                                    .on_hover_text(format!("{}\n连续稳定阶次 {}\n{}", c.methods.join(" + "), c.stable_orders, channels))
+                                    .clicked() {
                                     state.set_target_frequency(c.frequency_hz);
                                 }
                             }
@@ -1645,6 +1739,14 @@ pub fn render_modal_page(
                     if let Some(res) = &snapshot.modal_result {
                         if !res.warnings.is_empty() || !res.diagnostics.is_empty() {
                             egui::CollapsingHeader::new("识别诊断").default_open(res.modes.is_empty()).show(ui, |ui| {
+                                if ui.small_button("复制详情").clicked() {
+                                    let mut details = format!("{} 阶模态 · {} 个极点", res.modes.len(), res.poles.len());
+                                    for note in res.diagnostics.iter().chain(&res.warnings) {
+                                        details.push('\n');
+                                        details.push_str(note);
+                                    }
+                                    ui.output_mut(|output| output.copied_text = details);
+                                }
                                 for warning in &res.warnings { ui.colored_label(p.warning, warning); }
                                 for note in &res.diagnostics { ui.label(note); }
                             });
@@ -1733,7 +1835,8 @@ pub fn render_modal_page(
                         }
                         if !state.showing_skeleton && state.preview_shape.is_some() {
                             ui.add(egui::DragValue::new(&mut state.gif_frames).clamp_range(8..=96).suffix(" 帧"));
-                            if ui.add_enabled(!snapshot.busy, egui::Button::new("导出 GIF")).clicked() {
+                            if ui.add_enabled(!snapshot.busy && state.can_export_gif(), egui::Button::new("导出 GIF"))
+                                .on_disabled_hover_text("历史拟合需要重新计算后才能导出").clicked() {
                                 if let Some(path) = dialogs::save_file("导出振型动画", "modal-shape.gif", "gif", &[("GIF (*.gif)", "*.gif")]) {
                                     if let Some(scene) = state.export_scene() {
                                         runtime.request(Request::ExportModalShape {
@@ -1793,12 +1896,14 @@ pub fn render_modal_page(
                 theme::card_frame(p).show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut state.right_top_tab, ModalVisualTab::Reconstruction, "实测 vs 重构 FRF");
+                        ui.selectable_value(&mut state.right_top_tab, ModalVisualTab::Candidates, "候选指标");
                         ui.selectable_value(&mut state.right_top_tab, ModalVisualTab::Stability, "稳定图");
                         ui.selectable_value(&mut state.right_top_tab, ModalVisualTab::AutoMac, "AutoMAC 热力图");
                     });
                     ui.separator();
                     let plot_h = (top_h - 46.0).max(90.0);
                     match state.right_top_tab {
+                        ModalVisualTab::Candidates => render_candidate_indicator(ui, state, snapshot, p, plot_h),
                         ModalVisualTab::Stability => render_stability_diagram(ui, state, snapshot, p, plot_h),
                         ModalVisualTab::AutoMac => render_automac_heatmap(ui, snapshot, p, plot_h),
                         ModalVisualTab::Reconstruction | ModalVisualTab::Shape3D => {
@@ -1813,11 +1918,13 @@ pub fn render_modal_page(
                     ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut state.visual_tab, ModalVisualTab::Shape3D, "3D 振型视口");
                         ui.selectable_value(&mut state.visual_tab, ModalVisualTab::Reconstruction, "实测 vs 重构 FRF");
+                        ui.selectable_value(&mut state.visual_tab, ModalVisualTab::Candidates, "候选指标");
                         ui.selectable_value(&mut state.visual_tab, ModalVisualTab::Stability, "稳定图");
                         ui.selectable_value(&mut state.visual_tab, ModalVisualTab::AutoMac, "AutoMAC 热力图");
                     });
                     ui.separator();
                     match state.visual_tab {
+                        ModalVisualTab::Candidates => render_candidate_indicator(ui, state, snapshot, p, (avail_h - 56.).max(120.)),
                         ModalVisualTab::Shape3D => {
                             let h = (avail_h - 48.0).max(150.0);
                             render_3d_box(ui, state, h);
@@ -1840,12 +1947,18 @@ pub fn render_modal_page(
 
     if let Some(request) = state.pending_identification.as_ref() {
         let driving = &request.measurements[request.driving_index];
+        let group = state.reference_group();
+        let excluded = group.excluded;
+        let unassigned = group.unassigned;
         let mut accepted = false;
         let mut cancelled = false;
         let mut open = true;
         egui::Window::new("确认模态识别输入").open(&mut open).collapsible(false).resizable(false).show(ui.ctx(), |ui| {
             ui.label(format!("驱动点 {} · 响应方向 {} · 参考通道 {}",
                 driving.point, ["X", "Y", "Z"][driving.axis], driving.force_key));
+            if excluded > 0 || unassigned > 0 {
+                ui.label(format!("其他方向 {} 条已排除，未指定方向 {} 条按当前参考处理", excluded, unassigned));
+            }
             ui.label("请确认激励力已标定，各次施力位置、方向及工况一致，当前驱动点为同点同向的响应。");
             ui.horizontal(|ui| {
                 accepted = ui.add_enabled(!snapshot.busy, egui::Button::new("确认并计算")).clicked();
@@ -1902,6 +2015,121 @@ mod tests {
         assert_eq!(driving.mass_warning, "check calibration");
         state.rows[2].enabled = false;
         assert!(state.active_modal_request().is_none());
+    }
+
+    #[test]
+    fn modal_force_groups_filter_candidates_and_refits_without_unchecking_points() {
+        let mut state = ModalViewState {
+            rows: ["X参考", "Y参考", "未确认", "已禁用"].into_iter().enumerate().map(|(index, name)| ModalRow {
+                measurement: measurement(name, index as f64), enabled: index != 3,
+            }).collect(),
+            ..Default::default()
+        };
+        state.rows[1].measurement.axis = 1;
+        state.rows[1].measurement.force_axis = Some(1);
+        state.rows[2].measurement.force_axis = None;
+        for driver in 0..2 {
+            state.driving_index = driver;
+            let label = &state.rows[driver].measurement.label;
+            let group = state.reference_group();
+            assert_eq!((group.excluded, group.unassigned), (1, 1));
+            let request = state.active_modal_request().unwrap();
+            assert_eq!(request.driving_index, 0);
+            assert_eq!(&request.measurements[0].label, label);
+            assert_eq!(request.measurements[1].force_axis, Some(driver));
+            assert_eq!(state.candidate_request().curves.iter()
+                .map(|curve| curve.label.as_str()).collect::<Vec<_>>(), [label.as_str(), "未确认"]);
+        }
+        assert_eq!(state.for_project().unwrap().included, [true, true, true, false]);
+        assert_eq!(state.rows[2].measurement.force_axis, None);
+        state.rows[1].measurement.force_axis = Some(0);
+        assert!(state.active_modal_request().is_none());
+        state.rows[1].measurement.force_axis = Some(2);
+        state.set_reference_axis(2);
+        assert!(state.active_modal_request().is_none(), "no same-point Z driver is available");
+        assert_eq!(state.candidate_request().curves.iter()
+            .map(|curve| curve.label.as_str()).collect::<Vec<_>>(), ["Y参考", "未确认"]);
+        let draft = state.for_project().unwrap();
+        state.restore_project(Some(&draft), &Snapshot::default());
+        assert_eq!(state.reference_axis, Some(2));
+        assert!(state.active_modal_request().is_none());
+    }
+
+    #[test]
+    fn modal_gif_export_requires_a_current_fit_or_a_raw_preview() {
+        let mut state = ModalViewState::default();
+        assert!(!state.can_export_gif());
+        state.load_demo_plate();
+        assert!(state.can_export_gif());
+        state.preview_result = Some(PreviewResult::Fitted(0));
+        state.fit_stale = true;
+        assert!(!state.can_export_gif());
+        assert!(state.export_scene().is_some());
+        state.preview_result = Some(PreviewResult::Local);
+        assert!(state.can_export_gif());
+        state.local_stale = true;
+        assert!(!state.can_export_gif());
+    }
+
+    #[test]
+    fn resetting_modal_algorithms_preserves_inputs_and_invalidates_only_changed_results() {
+        let mut state = ModalViewState {
+            rows: vec![ModalRow { measurement: measurement("P0", 0.), enabled: true }],
+            settings: ModalSettings { minimum_hz: 8., maximum_hz: 21., ..Default::default() },
+            candidate_settings: CandidateSettings { method: CandidateMethod::Consensus, ..Default::default() },
+            ..Default::default()
+        };
+        state.rows[0].measurement.response_factor = -1.5;
+        state.reset_algorithm_settings();
+        assert_eq!(state.candidate_settings.method, CandidateMethod::Cmif);
+        assert!(state.candidates_stale && !state.fit_stale && !state.local_stale);
+        state.candidates_stale = false;
+        state.settings.maximum_order = 40;
+        state.reset_algorithm_settings();
+        assert_eq!(state.settings.maximum_order, 24);
+        assert_eq!((state.settings.minimum_hz, state.settings.maximum_hz), (8., 21.));
+        assert_eq!(state.rows[0].measurement.response_factor, -1.5);
+        assert!(!state.candidates_stale && state.fit_stale && state.local_stale);
+    }
+
+    #[test]
+    fn fresh_candidate_indicator_renders_independently_of_existing_identification() {
+        let identification = vna_core::modal::Identification {
+            fingerprint: "identification".into(), algorithm: "test".into(), settings: Default::default(),
+            frequency_hz: vec![], measured: vec![], reconstructed: None, channel_errors: None,
+            residual_coefficients: None, modes: vec![], automac: vec![], driving_index: 0,
+            warnings: vec![], poles: vec![], diagnostics: vec![], historical: false,
+        };
+        let candidates = vna_core::modal::candidates::SearchResult {
+            fingerprint: "candidates".into(), settings: Default::default(),
+            frequency_hz: vec![8., 9., 10., 11., 12.],
+            indicator_db: vec![Some(-1.), Some(2.), None, Some(5.), Some(-2.)],
+            candidates: vec![vna_core::modal::candidates::Candidate {
+                frequency_hz: 11., methods: vec!["CMIF".into()], families: vec!["spectral".into()],
+                score: 5., channels: vec![0], stable_orders: 0, damping_ratio: None,
+                bands: vec![], confirmed: false,
+            }],
+            poles: vec![], labels: vec!["P0".into()], warnings: vec![], stale: false,
+        };
+        let mut snapshot = Snapshot::default();
+        snapshot.modal_result = Some(Arc::new(identification));
+        snapshot.modal_candidates = Some(Arc::new(candidates));
+        let mut state = ModalViewState::default();
+        state.sync_from_snapshot(&snapshot);
+        assert!(state.right_top_tab == ModalVisualTab::Candidates && state.visual_tab == ModalVisualTab::Candidates);
+        assert_eq!(state.target_freq_hz, 11.);
+        assert!(!state.fit_stale);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(960., 600.))), ..Default::default() };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_candidate_indicator(ui, &state, &snapshot, Palette::of(false), 220.);
+            });
+        });
+        assert!(!output.shapes.is_empty());
+        state.right_top_tab = ModalVisualTab::Stability;
+        state.sync_from_snapshot(&snapshot);
+        assert!(state.right_top_tab == ModalVisualTab::Stability);
     }
 
     #[test]

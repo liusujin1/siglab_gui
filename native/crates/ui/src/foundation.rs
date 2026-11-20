@@ -1,4 +1,4 @@
-use crate::runtime::{DatasetEntry, Snapshot};
+use crate::{plot_data::ArchivedGains, runtime::{DatasetEntry, Snapshot}};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -46,6 +46,7 @@ pub fn sources(snapshot: &Snapshot, vibration: bool) -> Vec<Source> {
                 .map(|(index, name)| {
                     let unit = source_unit(snapshot, entry, index);
                     let number = entry.archived_channel_number(index).unwrap_or(index + 1);
+                    let name = entry.channel_label(name);
                     (
                         index,
                         format!("{number}. {name} [{unit}]"),
@@ -182,7 +183,7 @@ fn derived(
         name: format!(
             "{} · {} · {}",
             entry.dataset.title,
-            entry.archived_channels()[channel],
+            entry.channel_label(&entry.archived_channels()[channel]),
             crate::controls::trace_label(trace)
         ),
         trace,
@@ -214,7 +215,7 @@ pub(crate) fn stored<'a>(
     snapshot.workspace.curves.iter().find(|curve| {
         let metadata = &curve.provenance.metadata;
         let legacy = entry.vna_curves.contains(&curve.id);
-        if curve.trace != trace || !(legacy || entry.archived_spectra.contains(&curve.id)) {
+        if curve.trace != trace || !entry.owns_archive_curve(curve) {
             return false;
         }
         let field = |key: &str| metadata.get(key).and_then(serde_json::Value::as_u64);
@@ -264,6 +265,7 @@ fn source_unit<'a>(snapshot: &'a Snapshot, entry: &'a DatasetEntry, index: usize
 fn vibration_from_archive(
     source: &WorkspaceCurve,
     persisted: Option<f64>,
+    gain: f64,
     cancel: &AtomicBool,
 ) -> Option<RealCurve> {
     let density_unit = persisted.map(|_| format!("{}/Hz", source.unit));
@@ -288,7 +290,7 @@ fn vibration_from_archive(
         return None;
     }
     let mut power = Vec::with_capacity(y.len());
-    let scale = base.scale.powi(2) / persisted.unwrap_or(1.);
+    let scale = gain * (base.scale.powi(2) / persisted.unwrap_or(1.));
     for (index, value) in y.iter().enumerate() {
         if index % 4096 == 0 && cancel.load(Ordering::Relaxed) {
             return None;
@@ -299,7 +301,7 @@ fn vibration_from_archive(
     Some(ground::third_octave_velocity(x, &acceleration, bandwidth))
 }
 
-fn stiffness_from_archive(source: &WorkspaceCurve) -> Option<RealCurve> {
+fn stiffness_from_archive(source: &WorkspaceCurve, gain: f64) -> Option<RealCurve> {
     let metadata = &source.provenance.metadata;
     let unit = |legacy, measurement| {
         metadata
@@ -311,7 +313,7 @@ fn stiffness_from_archive(source: &WorkspaceCurve) -> Option<RealCurve> {
     let input = unit("vna_reference_unit", "source_reference_unit")?;
     let output = unit("vna_response_unit", "source_response_unit")?;
     let missing = num_complex::Complex64::new(f64::NAN, f64::NAN);
-    let scale = output.scale / input.scale;
+    let scale = gain * (output.scale / input.scale);
     let bins: Vec<_> = match &source.data {
         CurveData::Complex { y, .. } => y
             .iter()
@@ -371,7 +373,7 @@ fn append_ascii(
             found = true;
             let data = match (input, &source.data) {
                 (TraceKind::Psd, _) => {
-                    vibration_from_archive(source, None, cancel).map(CurveData::real)
+                    vibration_from_archive(source, None, 1., cancel).map(CurveData::real)
                 }
                 (TraceKind::Frf, CurveData::Complex { x, y }) => {
                     let factor = source
@@ -524,6 +526,7 @@ pub fn calculate(
             has_values,
         );
     };
+    let vibration_gains = vibration.map(ArchivedGains::new);
     for (vibration, &channel) in vibration.into_iter().flat_map(|entry| {
         selection
             .vibration_channels
@@ -531,9 +534,10 @@ pub fn calculate(
             .map(move |channel| (entry, channel))
     }) {
         stop()?;
+        let gain = |source: &WorkspaceCurve| vibration_gains.as_ref().map_or(1., |gains| gains.curve(source));
         let archive = stored(snapshot, vibration, TraceKind::Psd, channel, None)
             .and_then(|source| {
-                vibration_from_archive(source, None, cancel).map(|curve| (source.id, curve))
+                vibration_from_archive(source, None, gain(source), cancel).map(|curve| (source.id, curve))
             })
             .or_else(|| {
                 let source = stored(snapshot, vibration, TraceKind::Autospectrum, channel, None)?;
@@ -542,7 +546,7 @@ pub fn calculate(
                     .get("archived_power_rbw_hz")
                     .or_else(|| metadata.get("stored_rbw_hz"))?
                     .as_f64()?;
-                vibration_from_archive(source, Some(bandwidth), cancel)
+                vibration_from_archive(source, Some(bandwidth), gain(source), cancel)
                     .map(|curve| (source.id, curve))
             });
         let offline = vibration.analysis.as_ref().zip(sampled_position(vibration, channel));
@@ -588,6 +592,7 @@ pub fn calculate(
                 .push("动刚度参考通道未提供力单位，估算沿用旧版换算".into());
         }
     }
+    let stiffness_gains = stiffness.map(ArchivedGains::new);
     for (stiffness, &channel) in stiffness.into_iter().flat_map(|entry| {
         selection
             .response_channels
@@ -596,7 +601,10 @@ pub fn calculate(
     }) {
         stop()?;
         let frf = stored(snapshot, stiffness, TraceKind::Frf, channel, reference)
-            .and_then(|source| stiffness_from_archive(source).map(|curve| (source.id, curve)));
+            .and_then(|source| {
+                let gain = stiffness_gains.as_ref().map_or(1., |gains| gains.curve(source));
+                stiffness_from_archive(source, gain).map(|curve| (source.id, curve))
+            });
         let coherence = stored(
             snapshot,
             stiffness,
@@ -778,13 +786,29 @@ mod tests {
         let response = index("vna_channel_number");
         let reference = index("vna_reference_number");
         let count = view.workspace.curves.len();
-        runtime.request(Request::Foundation(Selection {
+        let selection = Selection {
             vibration_source: Some(SourceKey::Dataset(vibration_entry.id)),
             stiffness_source: Some(SourceKey::Dataset(entry.id)),
-            vibration_channels,
+            vibration_channels: vibration_channels.clone(),
             response_channels: vec![response],
             reference_channel: reference,
-        }));
+        };
+        runtime.request(Request::Foundation(selection.clone()));
+        let mut calibrated = view.clone();
+        for dataset in &mut calibrated.datasets {
+            let mut options = dataset.options.clone();
+            options.calibrations = options.editable_calibrations(&dataset.dataset).unwrap();
+            if dataset.id == stiffness_id {
+                options.calibrations[response].factor *= -3.;
+                options.calibrations[reference].factor *= 2.;
+            } else {
+                for &channel in &vibration_channels {
+                    options.calibrations[channel].factor *= -2.;
+                }
+            }
+            dataset.options = options;
+        }
+        let calibrated = calculate(&calibrated, &selection, &AtomicBool::new(false)).unwrap();
         let view = wait(&runtime, |view| {
             !view.busy && view.foundation_report.is_some()
         });
@@ -800,6 +824,32 @@ mod tests {
             [path.to_string_lossy()]
         );
         assert_eq!(report.coherence.len(), 1);
+        let check_scaled = |original: &WorkspaceCurve, adjusted: &WorkspaceCurve, gain: f64| {
+            let CurveData::Real { x, y } = &original.data else { panic!("expected real curve"); };
+            let CurveData::Real { x: adjusted_x, y: adjusted_y } = &adjusted.data else { panic!("expected real curve"); };
+            assert_eq!(original.provenance.parent_ids, adjusted.provenance.parent_ids);
+            assert_eq!(x, adjusted_x);
+            assert!(y.iter().flatten().any(|&value| value != 0.));
+            for (value, adjusted) in y.iter().zip(adjusted_y) {
+                match (value, adjusted) {
+                    (Some(value), Some(adjusted)) => assert!(
+                        (value * gain - adjusted).abs() <= 1e-10 + adjusted.abs() * 1e-6
+                    ),
+                    (None, None) => {}
+                    _ => panic!("calibration changed missing points"),
+                }
+            }
+        };
+        let mut measured_vibration = 0;
+        for (original, adjusted) in report.vibration.iter().zip(&calibrated.vibration) {
+            if !original.provenance.parent_ids.is_empty() {
+                check_scaled(original, adjusted, 2.);
+                measured_vibration += 1;
+            }
+        }
+        assert!(measured_vibration > 0, "fixture must have stored vibration power");
+        check_scaled(&report.stiffness[0], &calibrated.stiffness[0], 2. / 3.);
+        assert_eq!(serde_json::to_value(&report.coherence).unwrap(), serde_json::to_value(&calibrated.coherence).unwrap());
         runtime.request(Request::Workspace(WorkspaceRequest::AddCurves(
             report.stiffness.clone(),
         )));
@@ -834,7 +884,7 @@ mod tests {
             &[0.5, 1., 1.5].map(|power| power * units::STANDARD_GRAVITY_M_S2.powi(2)),
             1.,
         );
-        let density = vibration_from_archive(&curve, None, &cancel).unwrap();
+        let density = vibration_from_archive(&curve, None, 1., &cancel).unwrap();
         assert_eq!(density.x, expected.x);
         assert_eq!(density.y, expected.y);
         curve.unit = "g^2".into();
@@ -842,10 +892,10 @@ mod tests {
             x: frequencies,
             y: vec![1., 2., 3.],
         });
-        let band_power = vibration_from_archive(&curve, Some(2.), &cancel).unwrap();
+        let band_power = vibration_from_archive(&curve, Some(2.), 4., &cancel).unwrap();
         assert_eq!(band_power.x, expected.x);
         for (actual, expected) in band_power.y.iter().zip(expected.y) {
-            assert!((actual / expected - 2f64.sqrt()).abs() < 1e-12);
+            assert!((actual / expected - 2. * 2f64.sqrt()).abs() < 1e-12);
         }
     }
 
