@@ -185,7 +185,7 @@ mod tests {
             }
         }
         let model = from_transfer_curves("Gain 2".into(), vec!["V".into(); 3], vec!["V".into(); 3],
-            &frfs.iter().collect::<Vec<_>>(), Default::default(), &cancel, &mut |_, _| {}).unwrap();
+            &frfs.iter().collect::<Vec<_>>(), crate::curves::Direction::BaseToTop, Default::default(), &cancel, &mut |_, _| {}).unwrap();
         let channels = [Channel { number: 4, name: "Z" }, Channel { number: 1, name: "X" },
             Channel { number: 7, name: "Y" }];
         let mut stored = vec![

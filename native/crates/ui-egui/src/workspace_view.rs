@@ -3,13 +3,11 @@ use crate::{
     plot::format_eng,
     theme::{self, Palette},
 };
-use egui_plot::{Corner, Legend, Line, LineStyle, MarkerShape, Plot, PlotPoints, Points};
-use std::collections::BTreeSet;
+use egui_plot::{Legend, Line, LineStyle, Plot, PlotPoint, PlotPoints, Points};
+use std::{collections::BTreeSet, sync::Arc};
 use vna_core::{
-    coupling::{Direction, MatrixGroup},
     curves::{self, DerivationOptions, Direction as DeriveDir},
     ground::RealCurve,
-    mimo::EstimateOptions,
     traces::TraceKind,
     vc,
     workspace::{
@@ -17,7 +15,8 @@ use vna_core::{
         BatchDerivation, Command as WsCommand, CurveData, Provenance, PsdResult, WorkspaceCurve,
     },
 };
-use vna_ui::runtime::{MimoRequest, MimoTarget, PlotSlot, Request, Runtime, Snapshot, WorkspaceRequest};
+use vna_ui::runtime::{PlotSlot, Request, Runtime, Snapshot, WorkspaceRequest};
+use vna_formats::workspace::{CurveReference, DerivationRecipe};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WsRightTab {
@@ -38,6 +37,9 @@ pub struct WorkspaceViewState {
     pub coh_id: Option<u64>,
     pub derive_dir: DeriveDir,
     pub derive_result: PsdResult,
+    pub derive_trace: TraceKind,
+    pub derive_batch: bool,
+    pub derive_floor: f64,
     pub derive_input_factor: f64,
     pub derive_transfer_factor: f64,
     pub derive_fmin: f64,
@@ -50,8 +52,18 @@ pub struct WorkspaceViewState {
     pub synth_seed: u64,
     pub rename_text: String,
     // Graphical dB control point editor
-    pub edit_curve_id: Option<u64>,
-    pub control_points: Vec<[f64; 2]>, // [freq_hz, db]
+    edit_curve_id: Option<u64>,
+    control_points: Vec<[f64; 2]>,
+    committed_points: Option<Vec<[f64; 2]>>,
+    original_editor_curve: RealCurve,
+    original_editor_points: Vec<Vec<[f64; 2]>>,
+    editor_frequencies: Vec<f64>,
+    editor_workspace: std::sync::Weak<vna_core::workspace::Document>,
+    selected_point: Option<usize>,
+    dragging_point: Option<usize>,
+    manual_text: String,
+    recipe: Option<Arc<DerivationRecipe>>,
+    recipe_options: Option<(u64, DeriveDir, DerivationOptions)>,
 }
 
 impl Default for WorkspaceViewState {
@@ -68,6 +80,9 @@ impl Default for WorkspaceViewState {
             coh_id: None,
             derive_dir: DeriveDir::BaseToTop,
             derive_result: PsdResult::Psd,
+            derive_trace: TraceKind::Psd,
+            derive_batch: false,
+            derive_floor: DerivationOptions::default().regularization_floor,
             derive_input_factor: 1.0,
             derive_transfer_factor: 1.0,
             derive_fmin: 0.0,
@@ -81,45 +96,87 @@ impl Default for WorkspaceViewState {
             rename_text: String::new(),
             edit_curve_id: None,
             control_points: Vec::new(),
+            committed_points: None,
+            original_editor_curve: RealCurve { x: vec![], y: vec![] },
+            original_editor_points: Vec::new(),
+            editor_frequencies: Vec::new(),
+            editor_workspace: Default::default(),
+            selected_point: None,
+            dragging_point: None,
+            manual_text: String::new(),
+            recipe: None,
+            recipe_options: None,
         }
     }
 }
 
 impl WorkspaceViewState {
-    fn seed_control_points(&mut self, curve: &WorkspaceCurve) {
-        self.edit_curve_id = Some(curve.id);
-        let (x, db_vals): (Vec<f64>, Vec<f64>) = match &curve.data {
-            CurveData::Real { x, y } => {
-                let scale = if matches!(curve.trace, TraceKind::Psd | TraceKind::Autospectrum) { 10.0 } else { 20.0 };
-                x.iter()
-                    .zip(y)
-                    .filter_map(|(&f, v)| {
-                        let v = (*v)?;
-                        (f > 0.0 && v.is_finite() && v.abs() > 0.0).then_some((f, scale * v.abs().log10()))
-                    })
-                    .unzip()
-            }
-            CurveData::Complex { x, y } => x
-                .iter()
-                .zip(y)
-                .filter_map(|(&f, v)| {
-                    let c = (*v)?;
-                    let m = c.norm();
-                    (f > 0.0 && m.is_finite() && m > 0.0).then_some((f, 20.0 * m.log10()))
-                })
-                .unzip(),
-        };
-        self.control_points.clear();
-        if x.len() >= 2 {
-            let count = 7usize.min(x.len());
-            let log_min = x[0].log10();
-            let log_max = x[x.len() - 1].log10();
-            for k in 0..count {
-                let target = 10.0_f64.powf(log_min + (log_max - log_min) * k as f64 / (count - 1) as f64);
-                let idx = x.partition_point(|&v| v < target).min(x.len() - 1);
-                self.control_points.push([x[idx], db_vals[idx]]);
-            }
+    fn sync_control_points(&mut self, curve: &WorkspaceCurve, document: &Arc<vna_core::workspace::Document>) -> vna_core::Result<()> {
+        let changed_curve = self.edit_curve_id != Some(curve.id);
+        if !changed_curve && self.editor_workspace.upgrade().is_some_and(|previous| Arc::ptr_eq(&previous, document)) {
+            return Ok(());
         }
+        let committed = curve.db_control_points().map(point_pairs);
+        let original = curve.db_profile_source()?;
+        let basis = original.as_ref().unwrap_or(&curve.data);
+        self.original_editor_curve = db_values(basis);
+        let multiplier = if is_power(curve.trace) { 10.0 } else { 20.0 };
+        let scale = |value: &f64| if *value > 0.0 { multiplier * value.log10() } else { f64::NAN };
+        let db: Vec<_> = self.original_editor_curve.y.iter().map(scale).collect();
+        self.original_editor_points = crate::plot::draw_segments(&self.original_editor_curve.x, &db, [true, false], 1600);
+        self.editor_frequencies = self.original_editor_curve.x.iter()
+            .step_by((self.original_editor_curve.x.len() / 1600).max(1)).copied().collect();
+        if changed_curve || committed != self.committed_points {
+            self.control_points = committed.clone().unwrap_or_else(|| self.sample_control_points(curve.trace));
+            self.selected_point = None;
+            self.dragging_point = None;
+        }
+        self.committed_points = committed;
+        self.edit_curve_id = Some(curve.id);
+        self.editor_workspace = Arc::downgrade(document);
+        Ok(())
+    }
+
+    fn sample_control_points(&self, trace: TraceKind) -> Vec<[f64; 2]> {
+        curves::sample_db_points(&self.original_editor_curve, 8, is_power(trace), None, None)
+            .map(point_pairs).unwrap_or_default()
+    }
+
+    fn restore_recipe(&mut self, recipe: &DerivationRecipe, snapshot: &Snapshot) -> vna_core::Result<()> {
+        let transfer = recipe.transfer.resolve(&snapshot.workspace, TraceKind::Frf)?;
+        let targets = recipe.resolve_targets(&snapshot.workspace)?;
+        let coherence = recipe.coherence.as_ref().map(|reference| reference.resolve(&snapshot.workspace, TraceKind::Coherence)).transpose()?;
+        self.right_id = Some(transfer);
+        self.left_id = targets.first().copied();
+        self.selected_ids = targets.into_iter().collect();
+        self.coh_id = coherence;
+        self.op_name.clone_from(&recipe.name_template);
+        self.op_unit.clone_from(&recipe.output_unit);
+        self.derive_trace = recipe.trace;
+        self.derive_result = recipe.result;
+        self.derive_batch = recipe.batch;
+        self.derive_dir = recipe.options.direction;
+        self.derive_floor = recipe.options.regularization_floor;
+        self.derive_input_factor = recipe.options.input_factor;
+        self.derive_transfer_factor = recipe.options.transfer_factor;
+        self.derive_fmin = recipe.options.frequency_min_hz.unwrap_or(0.);
+        self.derive_fmax = recipe.options.frequency_max_hz.unwrap_or(0.);
+        self.recipe_options = Some((transfer, self.derive_dir, recipe.options.clone()));
+        self.right_tab = WsRightTab::Operations;
+        Ok(())
+    }
+
+    fn derivation_options(&self, transfer: u64) -> DerivationOptions {
+        let mut options = self.recipe_options.as_ref()
+            .filter(|(id, direction, _)| *id == transfer && *direction == self.derive_dir)
+            .map_or_else(DerivationOptions::default, |(_, _, options)| options.clone());
+        options.direction = self.derive_dir;
+        options.regularization_floor = self.derive_floor;
+        options.input_factor = self.derive_input_factor;
+        options.transfer_factor = self.derive_transfer_factor;
+        options.frequency_min_hz = (self.derive_fmin > 0.).then_some(self.derive_fmin);
+        options.frequency_max_hz = (self.derive_fmax > 0.).then_some(self.derive_fmax);
+        options
     }
 }
 
@@ -131,6 +188,16 @@ pub fn render_workspace_page(
     p: Palette,
     status_toast: &mut Option<String>,
 ) {
+    if let Some(recipe) = &snapshot.restored_derivation_recipe {
+        if !state.recipe.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, recipe)) {
+            if let Err(error) = state.restore_recipe(recipe, snapshot) {
+                *status_toast = Some(error.to_string());
+            }
+            state.recipe = Some(recipe.clone());
+        }
+    } else {
+        state.recipe = None;
+    }
     // Top action bar
     theme::card_frame(p).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -159,6 +226,11 @@ pub fn render_workspace_page(
             if ui.button("保存工作区").clicked() {
                 if let Some(path) = dialogs::save_file("保存曲线工作区", "workspace.vnaworkspace", "vnaworkspace", dialogs::WORKSPACE_FILTERS) {
                     runtime.request(Request::Workspace(WorkspaceRequest::Save { path }));
+                }
+            }
+            if ui.button("打开派生配方").clicked() {
+                if let Some(path) = dialogs::open_file("打开派生配方", &[("JSON", "*.json")]) {
+                    runtime.request(Request::Workspace(WorkspaceRequest::OpenRecipe { path }));
                 }
             }
             if ui.button("导入曲线 CSV").clicked() {
@@ -214,6 +286,15 @@ pub fn render_workspace_page(
                     let ids: Vec<_> = state.selected_ids.iter().copied().collect();
                     state.selected_ids.clear();
                     runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::Delete { ids })));
+                }
+            }
+            if !snapshot.last_derivation_ids.is_empty()
+                && ui.add_enabled(!snapshot.busy, egui::Button::new("导出最近派生结果")).clicked()
+            {
+                if let Some(directory) = dialogs::pick_folder("选择派生结果导出目录") {
+                    runtime.request(Request::Workspace(WorkspaceRequest::ExportCurves {
+                        ids: snapshot.last_derivation_ids.clone(), directory,
+                    }));
                 }
             }
             if !snapshot.workspace_upper.is_empty() || !snapshot.workspace_lower.is_empty() {
@@ -318,7 +399,7 @@ pub fn render_workspace_page(
                 ui.separator();
 
                 match state.right_tab {
-                    WsRightTab::Operations => render_ws_operations(ui, state, snapshot, runtime, p),
+                    WsRightTab::Operations => render_ws_operations(ui, state, snapshot, runtime, p, status_toast),
                     WsRightTab::DbEditor => render_ws_db_editor(ui, state, snapshot, runtime, p, status_toast),
                     WsRightTab::Verification => render_ws_verification(ui, snapshot, p),
                 }
@@ -333,6 +414,7 @@ fn render_ws_operations(
     snapshot: &Snapshot,
     runtime: &Runtime,
     p: Palette,
+    status_toast: &mut Option<String>,
 ) {
     let curves = &snapshot.workspace.curves;
     let curve_label = |id: Option<u64>| -> String {
@@ -391,6 +473,11 @@ fn render_ws_operations(
         ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut state.derive_dir, DeriveDir::BaseToTop, "正向 (乘 |H|²)");
             ui.radio_value(&mut state.derive_dir, DeriveDir::TopToBase, "逆向 (除 |H|²)");
+            ui.radio_value(&mut state.derive_trace, TraceKind::Psd, "PSD");
+            ui.radio_value(&mut state.derive_trace, TraceKind::Time, "有相位的时程");
+            ui.checkbox(&mut state.derive_batch, "批量使用选中曲线");
+        });
+        if state.derive_trace == TraceKind::Psd {
             egui::ComboBox::from_id_source("ws_derive_res")
                 .width(120.0)
                 .selected_text(match state.derive_result {
@@ -405,39 +492,55 @@ fn render_ws_operations(
                     ui.selectable_value(&mut state.derive_result, PsdResult::Foundation, "地基 1/3 倍频程");
                     ui.selectable_value(&mut state.derive_result, PsdResult::ApproximateTime, "近似合成时域");
                 });
-        });
+        }
         ui.horizontal_wrapped(|ui| {
             ui.add(egui::DragValue::new(&mut state.derive_input_factor).prefix("数据系数 ").speed(0.1));
             ui.add(egui::DragValue::new(&mut state.derive_transfer_factor).prefix("传递系数 ").speed(0.1));
             ui.add(egui::DragValue::new(&mut state.derive_fmin).prefix("f起 ").clamp_range(0.0..=50000.0));
             ui.add(egui::DragValue::new(&mut state.derive_fmax).prefix("f止 ").clamp_range(0.0..=50000.0));
+            ui.add(egui::DragValue::new(&mut state.derive_floor).prefix("正则化 ").speed(1e-6).clamp_range(0.0..=1.0));
         });
         ui.add_space(4.0);
         if let Some(transfer) = state.right_id {
-            let targets: Vec<u64> = if !state.selected_ids.is_empty() {
+            let targets: Vec<u64> = if state.derive_batch {
                 state.selected_ids.iter().copied().filter(|&id| id != transfer).collect()
             } else {
                 state.left_id.into_iter().collect()
             };
-            ui.add_enabled_ui(!targets.is_empty(), |ui| {
-                if theme::primary_button(ui, &format!("执行 FRF 批量派生 ({} 条目标)", targets.len()), p).clicked() {
-                    let mut options = DerivationOptions::default();
-                    options.direction = state.derive_dir;
-                    options.input_factor = state.derive_input_factor;
-                    options.transfer_factor = state.derive_transfer_factor;
-                    options.frequency_min_hz = (state.derive_fmin > 0.0).then_some(state.derive_fmin);
-                    options.frequency_max_hz = (state.derive_fmax > 0.0).then_some(state.derive_fmax);
-                    runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::DeriveBatch(BatchDerivation {
-                        targets,
-                        transfer,
-                        name_template: state.op_name.clone(),
-                        output_unit: state.op_unit.clone(),
-                        trace: TraceKind::Psd,
-                        result: state.derive_result,
-                        options,
-                        coherence_id: state.coh_id,
-                    }))));
-                }
+            let result = if state.derive_trace == TraceKind::Time { PsdResult::Psd } else { state.derive_result };
+            let coherence_id = state.coh_id.filter(|_| state.derive_trace == TraceKind::Psd);
+            let options = state.derivation_options(transfer);
+            if options.transfer_profile.is_some() || options.output_quantity.is_some() {
+                if ui.small_button("清除配方专用设置").clicked() { state.recipe_options = None; }
+            }
+            ui.add_enabled_ui(!snapshot.busy && !targets.is_empty(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if theme::primary_button(ui, &format!("执行派生 ({} 条目标)", targets.len()), p).clicked() {
+                        runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::DeriveBatch(BatchDerivation {
+                            targets: targets.clone(), transfer, name_template: state.op_name.clone(),
+                            output_unit: state.op_unit.clone(), trace: state.derive_trace, result,
+                            options: options.clone(), coherence_id,
+                        }))));
+                    }
+                    if ui.button("保存派生配方").clicked() {
+                        let reference = |id| curves.iter().find(|curve| curve.id == id)
+                            .map(CurveReference::from_curve).ok_or_else(|| vna_core::Error::Invalid("所选曲线已更改".into()));
+                        let recipe = (|| -> vna_core::Result<_> {
+                            Ok(DerivationRecipe {
+                                format: "pythonvna-native-derivation".into(), version: 1, trace: state.derive_trace, result,
+                                transfer: reference(transfer)?,
+                                targets: targets.iter().map(|&id| reference(id)).collect::<vna_core::Result<_>>()?,
+                                coherence: coherence_id.map(reference).transpose()?, options: options.clone(),
+                                output_unit: state.op_unit.clone(), name_template: state.op_name.clone(), batch: state.derive_batch,
+                            })
+                        })();
+                        if let Some(path) = dialogs::save_file("保存派生配方", "derivation.json", "json", &[("JSON", "*.json")]) {
+                            *status_toast = Some(match recipe.and_then(|recipe| recipe.save(&path)) {
+                                Ok(()) => format!("已保存 {}", path.display()), Err(error) => error.to_string(),
+                            });
+                        }
+                    }
+                });
             });
         }
     });
@@ -445,6 +548,11 @@ fn render_ws_operations(
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         if let (Some(left), Some(right)) = (state.left_id, state.right_id) {
+            if ui.button("PSD 比值传递率 (B/A)").clicked() {
+                runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::PsdTransfer {
+                    base: left, response: right, name: state.op_name.clone(),
+                })));
+            }
             if ui.button("PSD 相加 (A+B)").clicked() {
                 runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::AddPower {
                     left,
@@ -469,6 +577,18 @@ fn render_ws_operations(
                     split_hz: state.split_hz,
                     blend_width_hz: (state.blend_hz > 0.0).then_some(state.blend_hz),
                 })));
+            }
+        }
+    });
+    ui.collapsing("手工传递率 (dB)", |ui| {
+        ui.add(egui::TextEdit::multiline(&mut state.manual_text).desired_rows(4)
+            .hint_text("频率 Hz, dB").desired_width(f32::INFINITY));
+        if ui.add_enabled(!snapshot.busy, egui::Button::new("建立传递率")).clicked() {
+            match vna_formats::curve_points::parse(&state.manual_text) {
+                Ok(control) => runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::ManualTransfer {
+                    name: state.op_name.clone(), control,
+                }))),
+                Err(error) => *status_toast = Some(error.to_string()),
             }
         }
     });
@@ -524,6 +644,62 @@ fn render_ws_operations(
     }
 }
 
+fn point_pairs(points: RealCurve) -> Vec<[f64; 2]> {
+    points.x.into_iter().zip(points.y).map(|(x, y)| [x, y]).collect()
+}
+
+fn point_curve(points: &[[f64; 2]]) -> RealCurve {
+    let (x, y) = points.iter().map(|&[x, y]| (x, y)).unzip();
+    RealCurve { x, y }
+}
+
+fn is_power(trace: TraceKind) -> bool {
+    matches!(trace, TraceKind::Psd | TraceKind::Autospectrum)
+}
+
+fn db_values(data: &CurveData) -> RealCurve {
+    let (x, y) = match data {
+        CurveData::Real { x, y } => (x, y.iter().map(|v| v.unwrap_or(f64::NAN)).collect()),
+        CurveData::Complex { x, y } => (x, y.iter().map(|v| v.map_or(f64::NAN, |v| v.norm())).collect()),
+    };
+    RealCurve { x: x.clone(), y }
+}
+
+const POINT_SPACING: f64 = 1e-9;
+
+fn insert_point(points: &mut Vec<[f64; 2]>, point: PlotPoint) -> Option<usize> {
+    let frequency = 10.0_f64.powf(point.x);
+    let index = points.partition_point(|&[freq, _]| freq < frequency);
+    if !frequency.is_finite() || !point.y.is_finite() || points.len() >= vna_formats::curve_points::MAX_POINTS
+        || index == 0 || index == points.len()
+        || point.x - points[index - 1][0].log10() <= POINT_SPACING
+        || points[index][0].log10() - point.x <= POINT_SPACING {
+        return None;
+    }
+    points.insert(index, [frequency, point.y]);
+    Some(index)
+}
+
+fn move_point(points: &mut [[f64; 2]], index: usize, position: PlotPoint) {
+    if !position.x.is_finite() || !position.y.is_finite() { return; }
+    if index > 0 && index + 1 < points.len() {
+        let lower = points[index - 1][0].log10() + POINT_SPACING;
+        let upper = points[index + 1][0].log10() - POINT_SPACING;
+        if lower < upper {
+            points[index][0] = 10.0_f64.powf(position.x.clamp(lower, upper));
+        }
+    }
+    points[index][1] = position.y;
+}
+
+fn remove_point(state: &mut WorkspaceViewState, index: usize) {
+    if index > 0 && index + 1 < state.control_points.len() {
+        state.control_points.remove(index);
+        state.selected_point = None;
+        state.dragging_point = None;
+    }
+}
+
 fn render_ws_db_editor(
     ui: &mut egui::Ui,
     state: &mut WorkspaceViewState,
@@ -536,92 +712,122 @@ fn render_ws_db_editor(
         .workspace
         .curves
         .iter()
-        .filter(|c| matches!(c.trace, TraceKind::Psd | TraceKind::Autospectrum | TraceKind::Frf | TraceKind::Fft))
+        .filter(|c| (is_power(c.trace) && matches!(c.data, CurveData::Real { .. }))
+            || (c.trace == TraceKind::Frf && matches!(c.data, CurveData::Complex { .. })))
         .collect();
-    if editable.is_empty() {
-        ui.label(egui::RichText::new("工作区中暂无可编辑的频域曲线（PSD / 自谱 / FRF / FFT）。").color(p.muted_text));
+    let Some(first) = editable.first() else {
+        ui.label("工作区暂无可编辑的 PSD、自谱或复数 FRF。");
         return;
-    }
-
-    let current = state
-        .edit_curve_id
-        .and_then(|id| editable.iter().copied().find(|c| c.id == id))
-        .unwrap_or(editable[0]);
-    if state.edit_curve_id != Some(current.id) || state.control_points.is_empty() {
-        state.seed_control_points(current);
-    }
-
+    };
+    let mut current = state.edit_curve_id.and_then(|id| editable.iter().copied().find(|c| c.id == id)).unwrap_or(first);
     ui.horizontal_wrapped(|ui| {
-        ui.label("目标曲线:");
+        ui.label("目标曲线");
         egui::ComboBox::from_id_source("db_edit_curve")
             .selected_text(format!("#{} {}", current.id, current.name))
             .width(200.0)
             .show_ui(ui, |ui| {
-                for c in &editable {
-                    if ui.selectable_label(state.edit_curve_id == Some(c.id), format!("#{} {}", c.id, c.name)).clicked() {
-                        state.seed_control_points(c);
+                for curve in editable {
+                    if ui.selectable_label(current.id == curve.id, format!("#{} {}", curve.id, curve.name)).clicked() {
+                        current = curve;
                     }
                 }
             });
+    });
+    if let Err(error) = state.sync_control_points(current, &snapshot.workspace) {
+        ui.label(error.to_string());
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
         if ui.small_button("重新采样控制点").clicked() {
-            state.seed_control_points(current);
+            state.control_points = state.sample_control_points(current.trace);
+            state.selected_point = None;
         }
-        if theme::primary_button(ui, "应用 dB 包络（保留相位）", p).clicked() {
-            let mut pts = state.control_points.clone();
-            pts.sort_by(|a, b| a[0].total_cmp(&b[0]));
-            let control = RealCurve {
-                x: pts.iter().map(|v| v[0]).collect(),
-                y: pts.iter().map(|v| v[1]).collect(),
-            };
-            runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::ApplyDbProfile {
-                id: current.id,
-                control,
-            })));
-            *status_toast = Some("已应用 dB 控制点包络（支持撤销）".into());
+        if ui.small_button("复制控制点").clicked() {
+            match vna_formats::curve_points::text(&point_curve(&state.control_points)) {
+                Ok(text) => {
+                    ui.output_mut(|output| output.copied_text = text);
+                    *status_toast = Some(format!("已复制 {} 个控制点", state.control_points.len()));
+                }
+                Err(error) => *status_toast = Some(error.to_string()),
+            }
+        }
+        if ui.small_button("粘贴控制点").clicked() {
+            let points = clipboard_win::get_clipboard_string().map_err(|error| {
+                vna_core::Error::Invalid(format!("读取剪贴板失败：{error}"))
+            }).and_then(|text| vna_formats::curve_points::parse(&text));
+            match points {
+                Ok(points) => {
+                    state.control_points = point_pairs(points);
+                    state.selected_point = None;
+                }
+                Err(error) => *status_toast = Some(error.to_string()),
+            }
+        }
+        if ui.button("导入控制点 CSV").clicked() {
+            if let Some(path) = dialogs::open_file("导入控制点", &[("控制点表格", "*.csv;*.txt")]) {
+                match vna_formats::curve_points::load(&path) {
+                    Ok(points) => {
+                        state.control_points = point_pairs(points);
+                        state.selected_point = None;
+                    }
+                    Err(error) => *status_toast = Some(error.to_string()),
+                }
+            }
+        }
+        if ui.button("导出控制点 CSV").clicked() {
+            if let Some(path) = dialogs::save_file("导出控制点 CSV", "control_points.csv", "csv", &[("CSV", "*.csv")]) {
+                *status_toast = Some(match vna_formats::curve_points::save(&path, &point_curve(&state.control_points)) {
+                    Ok(()) => format!("已导出 {}", path.display()), Err(error) => error.to_string(),
+                });
+            }
+        }
+        ui.add_enabled_ui(!snapshot.busy, |ui| {
+            if theme::primary_button(ui, "应用 dB 包络", p).clicked() {
+                let control = point_curve(&state.control_points);
+                runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::ApplyDbProfile {
+                    id: current.id, control,
+                })));
+            }
+            if ui.add_enabled(current.can_reset_db_profile(), egui::Button::new("恢复原曲线")).clicked() {
+                runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::ResetDbProfile { id: current.id })));
+            }
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        if ui.add_enabled(state.control_points.len() >= 2, egui::Button::new("加点")).clicked() {
+            let left = state.selected_point.unwrap_or_else(|| state.control_points.len() - 2).min(state.control_points.len() - 2);
+            let [a, b] = &state.control_points[left..=left + 1] else { unreachable!() };
+            let x = (a[0].log10() + b[0].log10()) * 0.5;
+            let y = (a[1] + b[1]) * 0.5;
+            state.selected_point = insert_point(&mut state.control_points, PlotPoint::new(x, y));
+        }
+        if let Some(index) = state.selected_point {
+            if ui.add_enabled(index > 0 && index + 1 < state.control_points.len(), egui::Button::new("删点")).clicked() {
+                remove_point(state, index);
+            }
         }
     });
 
-    ui.add_space(4.0);
-    // Plot original vs PCHIP control profile; click plot to add a new control point
-    let (orig_x, orig_db): (Vec<f64>, Vec<f64>) = match &current.data {
-        CurveData::Real { x, y } => {
-            let scale = if matches!(current.trace, TraceKind::Psd | TraceKind::Autospectrum) { 10.0 } else { 20.0 };
-            x.iter()
-                .zip(y)
-                .filter_map(|(&f, v)| {
-                    let v = (*v)?;
-                    (f > 0.0 && v.is_finite() && v.abs() > 0.0).then_some((f, scale * v.abs().log10()))
-                })
-                .unzip()
-        }
-        CurveData::Complex { x, y } => x
-            .iter()
-            .zip(y)
-            .filter_map(|(&f, v)| {
-                let c = (*v)?;
-                let m = c.norm();
-                (f > 0.0 && m.is_finite() && m > 0.0).then_some((f, 20.0 * m.log10()))
-            })
-            .unzip(),
-    };
-
-    let mut sorted_ctrl = state.control_points.clone();
-    sorted_ctrl.sort_by(|a, b| a[0].total_cmp(&b[0]));
-    let ctrl_curve = RealCurve {
-        x: sorted_ctrl.iter().map(|v| v[0]).collect(),
-        y: sorted_ctrl.iter().map(|v| v[1]).collect(),
-    };
-    let preview = curves::db_profile(&ctrl_curve, &orig_x).ok();
-
-    let mut add_point: Option<[f64; 2]> = None;
-    Plot::new("ws_db_editor_plot")
+    let mut targets: Vec<_> = state.editor_frequencies.iter().copied()
+        .chain(state.control_points.iter().map(|point| point[0])).collect();
+    targets.sort_by(f64::total_cmp);
+    targets.dedup();
+    let preview = curves::db_profile(&point_curve(&state.control_points), &targets).ok();
+    let mut inserted = None;
+    let mut removed = None;
+    let mut movement = None;
+    Plot::new(("ws_db_editor_plot", current.id))
         .height(220.0)
-        .x_axis_label("频率 (log10 Hz) · 单击添加控制点")
+        .x_axis_label("频率 (Hz)")
+        .x_axis_formatter(|mark, _, _| format_eng(10.0_f64.powf(mark.value)))
         .y_axis_label("dB")
-        .legend(Legend::default().position(Corner::RightTop))
+        .allow_drag(false)
+        .allow_boxed_zoom(false)
+        .legend(Legend::default())
         .show(ui, |plot_ui| {
-            let orig_pts: Vec<[f64; 2]> = orig_x.iter().zip(&orig_db).map(|(&f, &d)| [f.log10(), d]).collect();
-            plot_ui.line(Line::new(PlotPoints::new(orig_pts)).name("原曲线").color(p.muted_text).width(1.4));
+            for segment in &state.original_editor_points {
+                plot_ui.line(Line::new(PlotPoints::new(segment.clone())).name("原曲线").color(p.muted_text).width(1.4));
+            }
             if let Some(prof) = &preview {
                 let env_pts: Vec<[f64; 2]> = prof.x.iter().zip(&prof.y).map(|(&f, &d)| [f.log10(), d]).collect();
                 plot_ui.line(
@@ -632,32 +838,46 @@ fn render_ws_db_editor(
                         .width(2.0),
                 );
             }
-            let cp_pts: Vec<[f64; 2]> = sorted_ctrl.iter().map(|v| [v[0].max(1e-6).log10(), v[1]]).collect();
+            let cp_pts: Vec<[f64; 2]> = state.control_points.iter().map(|&[x, y]| [x.log10(), y]).collect();
             plot_ui.points(
                 Points::new(PlotPoints::new(cp_pts))
                     .name("控制点")
-                    .shape(MarkerShape::Circle)
                     .radius(5.5)
                     .color(p.warning),
             );
-            if plot_ui.response().clicked() {
-                if let Some(pos) = plot_ui.pointer_coordinate() {
-                    let freq = 10.0_f64.powf(pos.x);
-                    if freq.is_finite() && freq > 0.0 {
-                        add_point = Some([freq, pos.y]);
-                    }
+            if let Some(point) = state.selected_point.and_then(|index| state.control_points.get(index)) {
+                plot_ui.points(Points::new(vec![[point[0].log10(), point[1]]]).radius(7.0).color(p.accent));
+            }
+            let response = plot_ui.response();
+            let find = |pointer: egui::Pos2| state.control_points.iter().enumerate()
+                .map(|(index, &[x, y])| (index, plot_ui.screen_from_plot(PlotPoint::new(x.log10(), y)).distance_sq(pointer)))
+                .filter(|(_, distance)| *distance <= 100.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(index, _)| index);
+            if let Some(pointer) = response.interact_pointer_pos() {
+                if response.drag_started_by(egui::PointerButton::Primary) {
+                    state.dragging_point = response.ctx.input(|input| input.pointer.press_origin()).and_then(find);
+                    state.selected_point = state.dragging_point;
+                }
+                if response.dragged_by(egui::PointerButton::Primary) {
+                    movement = state.dragging_point.map(|index| (index, plot_ui.plot_from_screen(pointer)));
+                }
+                if response.secondary_clicked() {
+                    removed = find(pointer);
+                } else if response.double_clicked() && find(pointer).is_none() {
+                    inserted = Some(plot_ui.plot_from_screen(pointer));
+                } else if response.clicked() {
+                    state.selected_point = find(pointer);
                 }
             }
+            if response.drag_stopped() { state.dragging_point = None; }
         });
-
-    if let Some(pt) = add_point {
-        state.control_points.push(pt);
-        state.control_points.sort_by(|a, b| a[0].total_cmp(&b[0]));
-    }
+    if let Some((index, position)) = movement { move_point(&mut state.control_points, index, position); }
+    if let Some(point) = inserted { state.selected_point = insert_point(&mut state.control_points, point); }
+    if let Some(index) = removed { remove_point(state, index); }
 
     ui.add_space(4.0);
     let mut remove_idx: Option<usize> = None;
-    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_source("db-point-table").max_height(150.0).show(ui, |ui| {
         egui::Grid::new("db_ctrl_pts_grid").striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
             ui.strong("#");
             ui.strong("频率 (Hz)");
@@ -665,10 +885,22 @@ fn render_ws_db_editor(
             ui.strong("操作");
             ui.end_row();
             let total = state.control_points.len();
-            for (i, pt) in state.control_points.iter_mut().enumerate() {
-                ui.label(format!("{}", i + 1));
-                ui.add(egui::DragValue::new(&mut pt[0]).speed(0.5).clamp_range(1e-4..=1e6));
-                ui.add(egui::DragValue::new(&mut pt[1]).speed(0.25).clamp_range(-300.0..=300.0));
+            for i in 0..total {
+                let [frequency, db] = state.control_points[i];
+                let mut new_frequency = frequency;
+                if ui.selectable_label(state.selected_point == Some(i), format!("{}", i + 1)).clicked() {
+                    state.selected_point = Some(i);
+                }
+                if ui.add(egui::DragValue::new(&mut new_frequency).speed(frequency * 0.005)).changed()
+                    && new_frequency.is_finite() && new_frequency > 0.
+                    && (i == 0 || new_frequency > state.control_points[i - 1][0])
+                    && (i + 1 == total || new_frequency < state.control_points[i + 1][0]) {
+                    state.control_points[i][0] = new_frequency;
+                }
+                let mut new_db = db;
+                if ui.add(egui::DragValue::new(&mut new_db).speed(0.25)).changed() && new_db.is_finite() {
+                    state.control_points[i][1] = new_db;
+                }
                 if total > 2 && i > 0 && i + 1 < total {
                     if ui.small_button("删除").clicked() {
                         remove_idx = Some(i);
@@ -681,7 +913,7 @@ fn render_ws_db_editor(
         });
     });
     if let Some(idx) = remove_idx {
-        state.control_points.remove(idx);
+        remove_point(state, idx);
     }
 }
 
@@ -719,189 +951,6 @@ fn render_ws_verification(ui: &mut egui::Ui, snapshot: &Snapshot, p: Palette) {
                     ui.end_row();
                 }
             }
-        });
-    });
-}
-
-pub struct MimoViewState {
-    pub inputs: Vec<usize>,
-    pub outputs: Vec<usize>,
-    pub targets: Vec<usize>,
-    pub options: EstimateOptions,
-    pub direction: Direction,
-    pub floor: f64,
-    pub synth_rate: f64,
-    pub synth_count: usize,
-    pub synth_seed: u64,
-}
-
-impl Default for MimoViewState {
-    fn default() -> Self {
-        Self {
-            inputs: vec![0],
-            outputs: vec![1],
-            targets: vec![0],
-            options: EstimateOptions::default(),
-            direction: Direction::Forward,
-            floor: 1e-6,
-            synth_rate: 1024.0,
-            synth_count: 4096,
-            synth_seed: 7,
-        }
-    }
-}
-
-pub fn render_mimo_page(
-    ui: &mut egui::Ui,
-    state: &mut MimoViewState,
-    snapshot: &Snapshot,
-    runtime: &Runtime,
-    p: Palette,
-) {
-    ui.columns(2, |cols| {
-        cols[0].vertical(|ui| {
-            theme::card_frame(p).show(ui, |ui| {
-                theme::section_title(ui, "三轴耦合 / MIMO 模型建立", Some("支持 1~3 轴联合传递矩阵估计"), p);
-                ui.add_space(6.0);
-
-                ui.horizontal(|ui| {
-                    if ui.button("打开已有模型").clicked() {
-                        if let Some(path) = dialogs::open_file("打开 MIMO 模型", dialogs::MIMO_FILTERS) {
-                            runtime.request(Request::Mimo(MimoRequest::Open { path }));
-                        }
-                    }
-                    if snapshot.mimo_model.is_some() {
-                        if ui.button("保存当前模型").clicked() {
-                            if let Some(path) = dialogs::save_file("保存 MIMO 模型", "coupling.vnamimo", "vnamimo", dialogs::MIMO_FILTERS) {
-                                runtime.request(Request::Mimo(MimoRequest::Save { path }));
-                            }
-                        }
-                    }
-                });
-
-                ui.add_space(6.0);
-                if let Some(analysis) = &snapshot.analysis {
-                    ui.strong("选择输入通道（1~3 个）:");
-                    ui.horizontal_wrapped(|ui| {
-                        for (idx, ch) in analysis.channels.iter().enumerate() {
-                            let mut checked = state.inputs.contains(&idx);
-                            if ui.checkbox(&mut checked, format!("{} [{}]", ch.name, ch.unit)).changed() {
-                                if checked && state.inputs.len() < 3 {
-                                    state.inputs.push(idx);
-                                } else {
-                                    state.inputs.retain(|&v| v != idx);
-                                }
-                            }
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.strong("选择输出通道（1~3 个）:");
-                    ui.horizontal_wrapped(|ui| {
-                        for (idx, ch) in analysis.channels.iter().enumerate() {
-                            let mut checked = state.outputs.contains(&idx);
-                            if ui.checkbox(&mut checked, format!("{} [{}]", ch.name, ch.unit)).changed() {
-                                if checked && state.outputs.len() < 3 {
-                                    state.outputs.push(idx);
-                                } else {
-                                    state.outputs.retain(|&v| v != idx);
-                                }
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("块长:");
-                        ui.add(egui::DragValue::new(&mut state.options.block_size).clamp_range(64..=65536));
-                        ui.label("重叠 %:");
-                        ui.add(egui::DragValue::new(&mut state.options.overlap_percent).clamp_range(0.0..=95.0));
-                        ui.label("正则化下限:");
-                        ui.add(egui::DragValue::new(&mut state.options.regularization_floor).speed(1e-7).clamp_range(0.0..=1.0));
-                    });
-                    ui.add_space(6.0);
-                    if theme::primary_button(ui, "估计联合传递矩阵", p).clicked() {
-                        runtime.request(Request::Mimo(MimoRequest::Estimate {
-                            inputs: state.inputs.clone(),
-                            outputs: state.outputs.clone(),
-                            options: state.options.clone(),
-                        }));
-                    }
-                } else {
-                    ui.label(egui::RichText::new("请先在「振动与频谱」打开多通道时域数据以估计 MIMO 模型，或直接打开已保存模型。").color(p.muted_text));
-                }
-            });
-        });
-
-        cols[1].vertical(|ui| {
-            theme::card_frame(p).show(ui, |ui| {
-                theme::section_title(ui, "正向预测 / 逆向反推与校核", None, p);
-                ui.add_space(6.0);
-                if let Some(model) = &snapshot.mimo_model {
-                    theme::soft_panel_frame(p).show(ui, |ui| {
-                        ui.label(egui::RichText::new(format!("当前模型：{}", model.title)).strong());
-                        ui.label(format!("输入轴: {:?}  单位: {:?}", model.input_names, model.input_units));
-                        ui.label(format!("输出轴: {:?}  单位: {:?}", model.output_names, model.output_units));
-                        let phase_text = if model.has_complete_phase() { "完整复数相位" } else { "仅幅值（部分/全部）" };
-                        theme::pill_badge(ui, phase_text, p.accent_soft, p.accent);
-                    });
-
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.radio_value(&mut state.direction, Direction::Forward, "正向预测 PSD");
-                        ui.radio_value(&mut state.direction, Direction::Inverse, "完整相关矩阵反推");
-                        ui.radio_value(&mut state.direction, Direction::InverseIndependent, "独立输入反推");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("反推正则化:");
-                        ui.add(egui::DragValue::new(&mut state.floor).speed(1e-7).clamp_range(0.0..=1.0));
-                    });
-
-                    if let Some(analysis) = &snapshot.analysis {
-                        ui.label("目标时域通道:");
-                        ui.horizontal_wrapped(|ui| {
-                            for (idx, ch) in analysis.channels.iter().enumerate() {
-                                let mut checked = state.targets.contains(&idx);
-                                if ui.checkbox(&mut checked, &ch.name).changed() {
-                                    if checked && state.targets.len() < 3 {
-                                        state.targets.push(idx);
-                                    } else {
-                                        state.targets.retain(|&v| v != idx);
-                                    }
-                                }
-                            }
-                        });
-                        ui.add_space(6.0);
-                        if theme::primary_button(ui, "执行耦合计算", p).clicked() {
-                            runtime.request(Request::Mimo(MimoRequest::Evaluate {
-                                target: MimoTarget::Channels(state.targets.clone()),
-                                direction: state.direction,
-                                floor: state.floor,
-                            }));
-                        }
-                    }
-
-                    if let Some(eval) = &snapshot.mimo_result {
-                        ui.separator();
-                        ui.label(egui::RichText::new(format!("计算结果已就绪 · {} 个频点", eval.spectrum.frequencies.len())).color(p.success).strong());
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("导出矩阵和校核结果").clicked() {
-                                if let Some(path) = dialogs::save_file("导出 MIMO 结果", "mimo_result.json", "json", &[("JSON (*.json)", "*.json")]) {
-                                    runtime.request(Request::Mimo(MimoRequest::SaveResult { path }));
-                                }
-                            }
-                            if ui.button("合成相关多通道时程").clicked() {
-                                runtime.request(Request::Mimo(MimoRequest::Synthesize {
-                                    group: MatrixGroup::Primary,
-                                    sample_rate: state.synth_rate,
-                                    count: state.synth_count,
-                                    seed: state.synth_seed,
-                                }));
-                            }
-                        });
-                    }
-                } else {
-                    ui.label(egui::RichText::new("尚未加载或建立耦合模型。").color(p.muted_text));
-                }
-            });
         });
     });
 }

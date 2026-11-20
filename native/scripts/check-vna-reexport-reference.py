@@ -1,5 +1,6 @@
 """Cross-check recorded VNA archive re-export against Python and original MAT fields."""
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -37,6 +38,7 @@ def compare_fields(source, exported):
         np.testing.assert_array_equal(vector(old, field), vector(new, field), err_msg=field)
     if vector(old, "wincor").size:
         np.testing.assert_array_equal(vector(old, "wincor"), vector(new, "wincor"))
+    np.testing.assert_array_equal(vector(old, "clist"), vector(new, "clist"), err_msg="clist")
     for channel in range(count):
         a, b = (unwrap(value.scmeas[0, channel]) for value in (old, new))
         for field in ("tdmeas", "fft", "aspec", "acor"):
@@ -69,7 +71,7 @@ def compare_fields(source, exported):
             np.testing.assert_array_equal(a[key], b[key])
 
 
-def write_fixture(path):
+def write_fixture(path, spectral_only=False, settings_only=False, mixed=False):
     points = 64
     bins = np.arange(17, dtype=float) * 4.
     fft = np.cos(bins) + 1j * np.sin(bins)
@@ -79,10 +81,11 @@ def write_fixture(path):
     for index, label in enumerate(("Reference", "Unused", "Response 1", "Response 2")):
         singles[0, index] = {
             "label": label, "eu_string": "V",
-            "tdmeas": samples * (index + 1) if index != 1 else [],
-            "fft": fft * (index + 1) if index != 1 else [],
-            "aspec": bins + index if index != 1 else [],
-            "acor": samples[::-1] if index != 1 else [],
+            "tdmeas": samples * (index + 1)
+            if index != 1 and not (spectral_only or settings_only or (mixed and index == 3)) else [],
+            "fft": fft * (index + 1) if index != 1 and not settings_only else [],
+            "aspec": bins + index if index != 1 and not settings_only else [],
+            "acor": samples[::-1] if index != 1 and not settings_only else [],
         }
     pairs = np.empty((2, 4), dtype=object)
     for row in range(2):
@@ -91,6 +94,10 @@ def write_fixture(path):
     pairs[0, 3] = {"xfer": fft, "coh": bins / 64, "cspec": fft * -3j, "ccor": samples, "imp": samples * -1}
     pairs[0, 2] = {"xfer": fft * 2, "coh": bins / 128, "cspec": fft, "ccor": samples * 2, "imp": samples * 0.5}
     pairs[1, 0] = {"xfer": fft.conjugate(), "coh": bins / 64, "cspec": fft * 5j, "ccor": samples, "imp": samples}
+    if settings_only:
+        for entry in pairs.flat:
+            for key in entry:
+                entry[key] = []
     settings = np.tile([1., 1., 0., 1., 1., 0., 1.], (4, 1))
     settings[1] = [4., 0., 2., 3., 2., -1., 20.]
     savemat(path, {
@@ -99,9 +106,10 @@ def write_fixture(path):
         "hdlg2_s1": [1., 1., -25., 9., 2., 0., 2., 0., 0.],
         "vdlg2_s1": [1., 1., 1., 1., 2.],
         "SLm": {
-            "tdxvec": np.arange(points) / 256, "fdxvec": bins, "rbw": 4., "winsel": 2.,
+            "tdxvec": [] if spectral_only or settings_only else np.arange(points) / 256,
+            "fdxvec": [] if settings_only else bins, "rbw": 4., "winsel": 2.,
             "wincor": 0.625, "units": {"val": 2.5, "str": "scaled RMS"},
-            "navg": 23., "clist": [1., 2., 3., 4.], "scmeas": singles,
+            "navg": 23., "clist": [4., 1., 3., 2.] if mixed else [1., 2., 3., 4.], "scmeas": singles,
             "xcstate": {"refc": [1., 4.], "resp": np.array([[{"r": [4., 3.]}, {"r": [1.]}]], dtype=object)},
             "xcmeas": pairs,
         },
@@ -116,13 +124,34 @@ def main():
         directory = Path(temporary)
         fixture = directory / "多参考实测.vna"
         write_fixture(fixture)
-        sources = sorted((repository / "dsa/vna").glob("*.vna")) + [fixture]
+        spectrum = directory / "只有频谱.vna"
+        write_fixture(spectrum, spectral_only=True)
+        mixed = directory / "混合时程与频谱.vna"
+        write_fixture(mixed, mixed=True)
+        sources = sorted((repository / "dsa/vna").glob("*.vna")) + [fixture, spectrum, mixed]
         for source in sources:
             exported = directory / "另存.vna"
             subprocess.run([str(args.checker.resolve()), "--convert", str(source),
                             "--output", str(exported), "--no-dialog"], check=True, timeout=30)
             compare_fields(source, exported)
             print(f"Recorded VNA arrays and channel pairs preserved: {source.name}")
+        report = directory / "mixed.json"
+        subprocess.run([str(args.checker.resolve()), "--inspect-legacy-vna", str(mixed),
+                        "--output", str(report), "--no-dialog"], check=True, timeout=30)
+        document = json.loads(report.read_text(encoding="utf-8"))
+        assert document["dataset"]["channel_names"] == ["参考一", "响应一"]
+        assert any(curve["trace"] == "frf" and curve["provenance"]["metadata"]["vna_channel_number"] == 4
+                   for curve in document["curves"])
+        settings = directory / "仅参数.vna"
+        write_fixture(settings, settings_only=True)
+        info = directory / "settings.json"
+        checker = str(args.checker.resolve())
+        subprocess.run([checker, "--inspect-legacy-acquisition", str(settings),
+                        "--output", str(info), "--no-dialog"], check=True, timeout=30)
+        assert info.is_file()
+        rejected = subprocess.run([checker, "--inspect-legacy-vna", str(settings), "--no-dialog"], timeout=30)
+        assert rejected.returncode != 0
+        print("Settings-only VNA opens through the configuration importer only.")
     print(f"{len(sources)} original VNA re-export checks passed.")
 
 

@@ -51,12 +51,15 @@ const BATCH:usize=155;
 const RECIPE_OPTIONS:usize=156;
 const PSD_RESULT: usize = 157;
 const VERIFY_DERIVED: usize = 158;
+const PSD_RATIO: isize = 10;
+const MANUAL_TRANSFER: isize = 11;
 
 struct State{
     client:Client,font:HFONT,dpi:i32,hwnd:HWND,toolbar:HWND,
     rows:Vec<u64>,last_document:usize,last_analysis:usize,last_error:Option<String>,
     coherence_ids: Vec<u64>,
     recipe_options: Option<(u64, Direction, DerivationOptions)>,
+    recipe_after_revision: Option<u64>,
     closing:bool,plot_after_revision:Option<u64>,
 }
 struct Context{state:RefCell<State>,closed:Cell<bool>}
@@ -98,6 +101,9 @@ impl State{
     unsafe fn number(&self,id:usize,label:&str)->Result<f64>{
         let value:f64=self.text(id).trim().parse().map_err(|_|Error::Invalid(format!("{label}格式错误")))?;
         if !value.is_finite(){return Err(Error::Invalid(format!("{label}必须为有限数值")));}Ok(value)
+    }
+    unsafe fn control_points(&self) -> Result<RealCurve> {
+        vna_formats::curve_points::parse(&self.text(POINTS))
     }
     unsafe fn derivation_options(&self, operation: isize) -> Result<DerivationOptions> {
         let frequency = |id, label| {
@@ -168,8 +174,7 @@ impl State{
             trace, result, options: self.derivation_options(operation)?, transfer, targets, coherence,
             name_template: self.text(NAME), output_unit: self.text(OUTPUT_UNIT), batch })
     }
-    unsafe fn restore_recipe(&mut self, recipe: DerivationRecipe) -> Result<()> {
-        let snapshot = self.client.snapshot();
+    unsafe fn restore_recipe(&mut self, recipe: &DerivationRecipe, snapshot: &crate::runtime::Snapshot) -> Result<()> {
         let transfer = recipe.transfer.resolve(&snapshot.workspace, TraceKind::Frf)?;
         let targets = recipe.resolve_targets(&snapshot.workspace)?;
         let coherence = recipe.coherence.as_ref().map(|value| value.resolve(&snapshot.workspace, TraceKind::Coherence))
@@ -212,7 +217,6 @@ impl State{
         self.set_field(FREQ_MAX, &recipe.options.frequency_max_hz.map_or_else(String::new, |value| value.to_string()));
         self.set_field(SPLIT_LABEL, "");
         self.set_field(FLOOR_LABEL, "正则化");
-        self.refresh();
         Ok(())
     }
     unsafe fn show_parameter(&self, id: usize, visible: bool, enabled: bool) {
@@ -269,6 +273,14 @@ impl State{
             controls::combo_items(self.control(CHANNEL),&labels,0);self.last_analysis=analysis;
         }
         let active=snapshot.busy||snapshot.running;
+        if !active && self.recipe_after_revision.is_some_and(|revision| snapshot.revision > revision) {
+            self.recipe_after_revision = None;
+            if let Some(recipe) = snapshot.restored_derivation_recipe.as_deref().filter(|_| snapshot.error.is_none()) {
+                if let Err(error) = self.restore_recipe(recipe, &snapshot) {
+                    MessageBoxW(self.hwnd,wide(&error.to_string()).as_ptr(),wide("曲线工作区").as_ptr(),MB_ICONERROR|MB_OK);
+                }
+            }
+        }
         for id in [OPEN,SAVE,IMPORT,EXPORT,DELETE,UNDO,REDO]{
             let available=!active&&match id{
                 UNDO=>snapshot.workspace_can_undo,REDO=>snapshot.workspace_can_redo,
@@ -279,15 +291,16 @@ impl State{
             EnableWindow(self.control(id),i32::from(!active));
         }
         let operation = SendMessageW(self.control(OPERATION), CB_GETCURSEL, 0, 0);
-        SendMessageW(self.toolbar, TB_ENABLEBUTTON, OPEN_RECIPE, isize::from(!active && self.rows.len() >= 2));
+        SendMessageW(self.toolbar, TB_ENABLEBUTTON, OPEN_RECIPE, isize::from(!active));
         SendMessageW(self.toolbar, TB_ENABLEBUTTON, SAVE_RECIPE, isize::from(!active && matches!(operation, 3 | 4 | 8 | 9)));
         EnableWindow(self.control(EXPORT_DERIVED), i32::from(!active && !snapshot.last_derivation_ids.is_empty()));
         EnableWindow(self.control(VERIFY_DERIVED), i32::from(!active && !self.verification_curves(&snapshot).is_empty()));
-        EnableWindow(self.control(RIGHT), i32::from(!active && matches!(operation, 0..=4 | 8 | 9)));
+        EnableWindow(self.control(LEFT), i32::from(!active && operation != MANUAL_TRANSFER));
+        EnableWindow(self.control(RIGHT), i32::from(!active && matches!(operation, 0..=4 | 8 | 9 | PSD_RATIO)));
         EnableWindow(self.control(SPLIT), i32::from(!active && matches!(operation, 2 | 6 | 7)));
         EnableWindow(self.control(FLOOR), i32::from(!active && matches!(operation, 2..=4 | 7..=9)));
-        self.show_parameter(POINT_LABEL, operation == 5, true);
-        self.show_parameter(POINTS, operation == 5, !active);
+        self.show_parameter(POINT_LABEL, matches!(operation, 5 | MANUAL_TRANSFER), true);
+        self.show_parameter(POINTS, matches!(operation, 5 | MANUAL_TRANSFER), !active);
         for id in [INPUT_FACTOR, TRANSFER_FACTOR, FREQ_MIN, FREQ_MAX, COHERENCE] {
             let visible = if id == COHERENCE { matches!(operation, 3 | 4) } else { matches!(operation, 3 | 4 | 8 | 9) };
             self.show_parameter(id, visible, !active);
@@ -339,8 +352,8 @@ impl State{
                     "派生配方\0*.vnarecipe;*.json\0\0", if save { "derivation.vnarecipe" } else { "" }, "vnarecipe")? {
                     if let Some(recipe) = recipe { recipe.save(&path)?; }
                     else {
-                        let snapshot = self.client.snapshot();
-                        self.restore_recipe(DerivationRecipe::open(&path, &snapshot.workspace)?)?;
+                        self.recipe_after_revision = Some(self.client.snapshot().revision);
+                        self.send(WorkspaceRequest::OpenRecipe { path });
                     }
                 }
             }
@@ -407,6 +420,9 @@ impl State{
                     if matches!(operation, 2..=4 | 7..=9) {
                         SetWindowTextW(self.control(FLOOR), wide(if operation == 7 { "4096" } else { "0" }).as_ptr());
                     }
+                    if operation == MANUAL_TRANSFER {
+                        self.set_field(POINTS, "10, 0\r\n100, 0");
+                    }
                 }
                 if matches!(operation, 3 | 4 | 8 | 9) {
                     if let (Ok(left),Ok(right))=(self.input(LEFT),self.input(RIGHT)){
@@ -414,7 +430,11 @@ impl State{
                         let a=snapshot.workspace.curves.iter().find(|v|v.id==left);
                         let b=snapshot.workspace.curves.iter().find(|v|v.id==right);
                         if let (Some(a),Some(b))=(a,b){
-                            let unit = if matches!(b.unit.trim(), "" | "1" | "无量纲")
+                            let forward = matches!(operation, 3 | 8);
+                            let unit = if let Some((reference, response)) = b.psd_ratio_units() {
+                                let output = if forward { response } else { reference };
+                                if matches!(operation, 3 | 4) { vna_core::units::density(output) } else { output.into() }
+                            } else if matches!(b.unit.trim(), "" | "1" | "无量纲")
                                 || b.unit.split_once('/').is_some_and(|(left, right)| !left.is_empty() && left == right) {
                                 a.unit.clone()
                             } else {
@@ -439,6 +459,12 @@ impl State{
             }
             EXECUTE=>{
                 let operation=SendMessageW(self.control(OPERATION),CB_GETCURSEL,0,0);
+                if operation == MANUAL_TRANSFER {
+                    self.send(WorkspaceRequest::Execute(Command::ManualTransfer {
+                        name: self.text(NAME), control: self.control_points()?,
+                    }));
+                    return Ok(());
+                }
                 let result = self.psd_result(operation);
                 let batch = SendMessageW(self.control(BATCH), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
                 if matches!(operation, 3 | 4 | 8 | 9) && (batch || result != PsdResult::Psd) {
@@ -466,16 +492,7 @@ impl State{
                         Command::DerivePower{psd:left,transfer:self.input(RIGHT)?,name,output_unit:unit,
                             options:self.derivation_options(operation)?,coherence_id:self.coherence_id()}
                     }
-                    5=>{
-                        let text=self.text(POINTS);let mut control=RealCurve{x:vec![],y:vec![]};
-                        for line in text.lines().filter(|line|!line.trim().is_empty()){
-                            let fields:Vec<_>=line.split(|c:char|c==','||c=='，'||c==';'||c.is_whitespace()).filter(|v|!v.is_empty()).collect();
-                            if fields.len()!=2{return Err(Error::Invalid("每行控制点需包含频率和 dB 值".into()));}
-                            control.x.push(fields[0].parse().map_err(|_|Error::Invalid("控制点频率格式错误".into()))?);
-                            control.y.push(fields[1].parse().map_err(|_|Error::Invalid("控制点 dB 格式错误".into()))?);
-                        }
-                        Command::ApplyDbProfile{id:left,control}
-                    }
+                    5 => Command::ApplyDbProfile { id: left, control: self.control_points()? },
                     6 => Command::Interpolate { id: left, name, step: self.number(SPLIT, "插值步长")? },
                     7 => Command::Synthesize {
                         id: left, name, sample_rate: self.number(SPLIT, "采样率")?,
@@ -488,6 +505,7 @@ impl State{
                             options: self.derivation_options(operation)?,
                         }
                     }
+                    PSD_RATIO => Command::PsdTransfer { base: left, response: self.input(RIGHT)?, name },
                     _=>return Ok(()),
                 };
                 self.send(WorkspaceRequest::Execute(command));
@@ -536,7 +554,8 @@ impl State{
         self.add("STATIC","输入 A",0,0,16,327,56,24);self.combo(LEFT,72,322,330,&[]);
         self.add("STATIC","输入 B",0,0,420,327,56,24);self.combo(RIGHT,476,322,380,&[]);
         self.combo(OPERATION,16,366,180,&["PSD 相加","PSD 相减","PSD 拼合","FRF 正向派生","FRF 逆向派生",
-            "dB 控制点","等步长插值","PSD 合成时程","FRF 正向派生时程","FRF 逆向派生时程"].map(String::from));
+            "dB 控制点","等步长插值","PSD 合成时程","FRF 正向派生时程","FRF 逆向派生时程",
+            "PSD 比值传递率（B/A）","手工传递率（dB）"].map(String::from));
         self.add("STATIC","分界 / Hz",SPLIT_LABEL,0,212,371,108,22);
         self.add("EDIT","100",SPLIT,WS_TABSTOP|ES_AUTOHSCROLL as u32,324,366,72,28);
         self.add("STATIC","过渡 / Hz",FLOOR_LABEL,0,410,371,88,22);
@@ -610,7 +629,8 @@ pub unsafe fn show(owner:HWND,font:HFONT,dpi:i32,client:Client)->Result<()>{
         hbrBackground:(COLOR_BTNFACE+1)as _,lpszClassName:class.as_ptr(),..std::mem::zeroed()};
     if RegisterClassW(&window_class)==0&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS{return Err(std::io::Error::last_os_error().into());}
     let context=Box::new(Context{state:RefCell::new(State{client,font,dpi,hwnd:0,toolbar:0,rows:vec![],
-        last_document:0,last_analysis:0,last_error:None,coherence_ids:vec![],recipe_options:None,closing:false,plot_after_revision:None}),closed:Cell::new(false)});
+        last_document:0,last_analysis:0,last_error:None,coherence_ids:vec![],recipe_options:None,recipe_after_revision:None,
+        closing:false,plot_after_revision:None}),closed:Cell::new(false)});
     let mut bounds=std::mem::zeroed();GetWindowRect(owner,&mut bounds);
     let width=888*dpi/96;let height=580*dpi/96;
     let x=((bounds.left+bounds.right-width)/2).max(0);let y=((bounds.top+bounds.bottom-height)/2).max(0);

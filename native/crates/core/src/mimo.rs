@@ -57,11 +57,20 @@ fn aligned(a: &MatrixSpectrum, b: &MatrixSpectrum) -> Result<()> {
     Ok(())
 }
 fn psd_projection(matrix: Matrix) -> Result<Matrix> {
+    project_psd(matrix).map(|(matrix, _)| matrix)
+}
+
+fn project_psd(matrix: Matrix) -> Result<(Matrix, bool)> {
     let mut hermitian = (&matrix + matrix.adjoint()) * Complex64::new(0.5,0.0);
-    for i in 0..hermitian.nrows() { hermitian[(i,i)] = Complex64::new(hermitian[(i,i)].re.max(0.0),0.0); }
+    let mut adjusted = false;
+    for i in 0..hermitian.nrows() {
+        adjusted |= hermitian[(i,i)].re < 0.;
+        hermitian[(i,i)] = Complex64::new(hermitian[(i,i)].re.max(0.0),0.0);
+    }
     let eigen = nalgebra::linalg::SymmetricEigen::try_new(hermitian.clone(),f64::EPSILON,10_000)
         .ok_or_else(|| Error::Invalid("PSD eigendecomposition did not converge".into()))?;
     if eigen.eigenvalues.iter().any(|v| *v < -1e-12) {
+        adjusted = true;
         let diagonal = Matrix::from_diagonal(&DVector::from_iterator(eigen.eigenvalues.len(),
             eigen.eigenvalues.iter().map(|v|Complex64::new(v.max(0.0),0.0))));
         hermitian = &eigen.eigenvectors * diagonal * eigen.eigenvectors.adjoint();
@@ -71,7 +80,7 @@ fn psd_projection(matrix: Matrix) -> Result<Matrix> {
     if hermitian.iter().any(|v| !v.re.is_finite() || !v.im.is_finite()) {
         return Err(Error::Invalid("PSD projection produced nonfinite values".into()));
     }
-    Ok(hermitian)
+    Ok((hermitian, adjusted))
 }
 fn pseudo_inverse(matrix: &Matrix, relative_cutoff: f64) -> Result<Matrix> {
     let decomposition = matrix.clone().svd(true,true);
@@ -191,15 +200,23 @@ pub fn predict(transfer: &MatrixSpectrum, input_psd: &MatrixSpectrum) -> Result<
     MatrixSpectrum::from_matrices(transfer.frequencies.clone(),values)
 }
 pub fn invert(transfer: &MatrixSpectrum, target: &MatrixSpectrum, floor: f64) -> Result<MatrixSpectrum> {
+    invert_with_target_projection(transfer, target, floor).map(|(spectrum, _)| spectrum)
+}
+
+pub(crate) fn invert_with_target_projection(
+    transfer: &MatrixSpectrum, target: &MatrixSpectrum, floor: f64,
+) -> Result<(MatrixSpectrum, usize)> {
     let floor = regularization(floor)?;
     let (outputs,inputs) = transfer.dimensions()?;
     let (rows,columns) = target.dimensions()?;
     aligned(transfer,target)?;
     if rows!=outputs || columns!=outputs { return Err(Error::Invalid("Target PSD dimensions do not match transfer rows".into())); }
     let mut values = vec![];
+    let mut adjusted_bins = 0;
     for index in 0..transfer.values.len() {
         let h = transfer.matrix(index);
-        let target = psd_projection(target.matrix(index))?;
+        let (target, adjusted) = project_psd(target.matrix(index))?;
+        adjusted_bins += usize::from(adjusted);
         let adjoint = h.adjoint();
         let gram = &adjoint * &h + Matrix::identity(inputs,inputs) * Complex64::new(floor * floor,0.0);
         let inverse = match if floor==0.0 && rank_deficient(&h){None}else{gram.lu().solve(&adjoint)} {
@@ -208,7 +225,7 @@ pub fn invert(transfer: &MatrixSpectrum, target: &MatrixSpectrum, floor: f64) ->
         };
         values.push(psd_projection(&inverse * target * inverse.adjoint())?);
     }
-    MatrixSpectrum::from_matrices(transfer.frequencies.clone(),values)
+    Ok((MatrixSpectrum::from_matrices(transfer.frequencies.clone(),values)?, adjusted_bins))
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndependentSolution {
@@ -431,10 +448,26 @@ mod tests {
         let h=transfer();
         let source=fully_correlated(&h.frequencies,&vec![vec![3.0,2.0,1.0];2],Some(&[vec![0.2,-0.3,0.5]])).unwrap();
         let target=predict(&h,&source).unwrap();
-        let restored=invert(&h,&target,0.0).unwrap();
+        let (restored, adjusted) = invert_with_target_projection(&h, &target, 0.).unwrap();
+        assert_eq!(adjusted, 0);
         for (a,b) in restored.values.iter().flatten().flatten().zip(source.values.iter().flatten().flatten()) {
             assert!((*a-*b).norm()<1e-9);
         }
+    }
+    #[test]
+    fn inverse_counts_only_projected_target_bins_and_preserves_original_values() {
+        let frequencies = vec![1., 2.];
+        let identity = diagonal(&frequencies, &[vec![1., 1.], vec![1., 1.]]).unwrap();
+        let mut target = identity.clone();
+        let cross = Complex64::new(0., 2.);
+        target.values[1][0][1] = cross;
+        target.values[1][1][0] = cross.conj();
+        let (result, adjusted) = invert_with_target_projection(&identity, &target, 0.).unwrap();
+        assert_eq!(adjusted, 1);
+        assert_eq!(target.values[1][0][1], cross);
+        assert_eq!(result.values[0], identity.values[0]);
+        assert!((result.values[1][0][0].re - 1.5).abs() < 1e-12);
+        assert!((result.values[1][0][1] - Complex64::new(0., 1.5)).norm() < 1e-12);
     }
     #[test]
     fn independent_inverse_preserves_small_unitful_transfer() {

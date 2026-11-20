@@ -52,6 +52,11 @@ try {
     }
     Copy-Item -LiteralPath (Join-Path $nativeRoot 'target\format-bridge\Release\vna_formats.dll') -Destination $OutputDirectory -Force
     Copy-Item -LiteralPath (Join-Path $nativeRoot 'README.md') -Destination $OutputDirectory -Force
+    $previewDocs = Join-Path $OutputDirectory 'docs'
+    New-Item -ItemType Directory -Path $previewDocs -Force | Out-Null
+    foreach ($name in @('migration-roadmap.md', 'offline-development.md')) {
+        Copy-Item -LiteralPath (Join-Path $nativeRoot "docs\$name") -Destination $previewDocs -Force
+    }
     New-Item -ItemType Directory -Path (Join-Path $OutputDirectory 'profiles') -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $repository 'profiles\USB2404_DASP_modes.json') -Destination (Join-Path $OutputDirectory 'profiles') -Force
     & (Join-Path $OutputDirectory 'vna-native-check.exe') --make-impact-demo (Join-Path $OutputDirectory 'examples') --no-dialog
@@ -100,7 +105,7 @@ try {
                 bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
         })
     $dirtySources = @(& git -C $repository status --porcelain -- native build_native_preview.bat).Count -gt 0
-    $sourceRoots = @('Cargo.toml','Cargo.lock','rust-toolchain.toml','.cargo','apps','crates','format-bridge','scripts','third-party','README.md') |
+    $sourceRoots = @('Cargo.toml','Cargo.lock','rust-toolchain.toml','.cargo','apps','crates','docs','format-bridge','scripts','third-party','README.md') |
         ForEach-Object { Join-Path $nativeRoot $_ }
     $sourceFiles = @(Get-ChildItem -LiteralPath $sourceRoots -Recurse -File | Sort-Object FullName |
         ForEach-Object {

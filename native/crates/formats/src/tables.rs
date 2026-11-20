@@ -1,9 +1,15 @@
 use crate::{format_error,session};
 use calamine::{open_workbook_auto,Data,Reader};
 use serde::{Deserialize,Serialize};
-use std::{collections::BTreeMap,fs::File,io::Read,path::Path};
+use std::{collections::BTreeMap,fs::File,io::{BufReader, Read},path::Path,sync::atomic::{AtomicBool, Ordering}};
 use vna_core::{Error,Result};
 const META_SHEET:&str="PythonVNAMeta";
+
+pub fn is_workbook(path: &Path) -> bool {
+    path.extension().and_then(|value| value.to_str()).is_some_and(|extension| {
+        ["xlsx", "xls", "xlsb", "ods"].iter().any(|format| extension.eq_ignore_ascii_case(format))
+    })
+}
 
 #[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(tag="kind",content="value",rename_all="snake_case")]
@@ -80,27 +86,54 @@ pub fn parse_text(name:&str,text:&str)->Result<Table>{
     Ok(Table{name:name.into(),headers,rows,metadata})
 }
 pub fn workbook_sheets(path:&Path)->Result<Vec<String>>{
-    let workbook=open_workbook_auto(path).map_err(format_error)?;Ok(workbook.sheet_names().into_iter().filter(|v|v!=META_SHEET).collect())
+    let workbook = open_checked_workbook(path, &AtomicBool::new(false))?;
+    Ok(workbook.sheet_names().into_iter().filter(|v|v!=META_SHEET).collect())
 }
 pub fn read_workbook(path:&Path,sheet:Option<&str>)->Result<Table>{
     read_workbook_with_preference(path, sheet, None)
 }
 pub(crate) fn read_workbook_with_preference(path:&Path,sheet:Option<&str>,preferred:Option<&str>)->Result<Table>{
-    let file=File::open(path)?;if file.metadata()?.len()>256*1024*1024{return Err(Error::Invalid("工作簿超过 256 MiB".into()));}
-    // Bound expanded OOXML before the workbook engine allocates worksheet data.
-    if path.extension().and_then(|v|v.to_str()).map_or(false,|v|v.eq_ignore_ascii_case("xlsx")){
-        let mut archive=zip::ZipArchive::new(file).map_err(format_error)?;let mut total=0u64;
-        for index in 0..archive.len(){total=total.checked_add(archive.by_index(index).map_err(format_error)?.size())
-            .ok_or_else(||Error::Invalid("工作簿大小溢出".into()))?;}
-        if total>512*1024*1024{return Err(Error::Invalid("工作簿解压后超过 512 MiB".into()));}
+    inspect_workbook(path, sheet, preferred, &AtomicBool::new(false)).map(|(table, _)| table)
+}
+
+fn check_workbook_cancelled(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) { return Err(Error::Invalid("已取消读取工作簿".into())); }
+    Ok(())
+}
+
+fn open_checked_workbook(path: &Path, cancel: &AtomicBool) -> Result<calamine::Sheets<BufReader<File>>> {
+    check_workbook_cancelled(cancel)?;
+    let file = File::open(path)?;
+    if file.metadata()?.len() > 256 * 1024 * 1024 {
+        return Err(Error::Invalid("工作簿超过 256 MiB".into()));
     }
-    let mut workbook=open_workbook_auto(path).map_err(format_error)?;
-    let names=workbook.sheet_names();
+    let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if matches!(extension.as_str(), "xlsx" | "xlsb" | "ods") {
+        let mut archive = zip::ZipArchive::new(file).map_err(format_error)?;
+        let mut total = 0u64;
+        for index in 0..archive.len() {
+            check_workbook_cancelled(cancel)?;
+            total = total.saturating_add(archive.by_index_raw(index).map_err(format_error)?.size());
+            if total > 512 * 1024 * 1024 {
+                return Err(Error::Invalid("工作簿解压后超过 512 MiB".into()));
+            }
+        }
+    }
+    let workbook = open_workbook_auto(path).map_err(format_error)?;
+    check_workbook_cancelled(cancel)?;
+    Ok(workbook)
+}
+
+pub(crate) fn inspect_workbook(path: &Path, sheet: Option<&str>, preferred: Option<&str>,
+    cancel: &AtomicBool) -> Result<(Table, Vec<String>)> {
+    let mut workbook = open_checked_workbook(path, cancel)?;
+    let names = workbook.sheet_names().into_iter().filter(|name| name != META_SHEET).collect::<Vec<_>>();
     let name=sheet.map(String::from)
         .or_else(||preferred.and_then(|name| names.iter().find(|sheet|sheet.eq_ignore_ascii_case(name)).cloned()))
-        .or_else(||names.into_iter().find(|v|v!=META_SHEET))
+        .or_else(||names.first().cloned())
         .ok_or_else(||Error::Invalid("工作簿没有工作表".into()))?;
     let range=workbook.worksheet_range(&name).map_err(format_error)?;
+    check_workbook_cancelled(cancel)?;
     let (height,width)=range.get_size();
     if height<2||width==0||width>4096||height.checked_mul(width).map_or(true,|v|v>8_000_000){return Err(Error::Invalid("工作表为空或超过 800 万单元格".into()));}
     let convert=|v:&Data|->Result<Cell>{Ok(match v{
@@ -115,7 +148,11 @@ pub(crate) fn read_workbook_with_preference(path:&Path,sheet:Option<&str>,prefer
         Data::Error(error)=>return Err(Error::Invalid(format!("Excel 包含错误单元格：{error}"))),
         _=>Cell::Empty,
     })};
-    let mut rows=range.rows().map(|row|row.iter().map(convert).collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?;
+    let mut rows = Vec::with_capacity(height);
+    for (index, row) in range.rows().enumerate() {
+        if index % 128 == 0 { check_workbook_cancelled(cancel)?; }
+        rows.push(row.iter().map(convert).collect::<Result<Vec<_>>>()?);
+    }
     let first=rows.remove(0);let header=first.iter().any(|v|matches!(v,Cell::Text(_)));
     let headers=if header{normalize(&first.iter().map(Cell::text).collect::<Vec<_>>())}
         else{rows.insert(0,first);(1..=width).map(|i|format!("CH{i}")).collect()};
@@ -125,6 +162,7 @@ pub(crate) fn read_workbook_with_preference(path:&Path,sheet:Option<&str>,prefer
         if meta.get_size().0>10000{return Err(Error::Invalid("工作簿元数据条目过多".into()));}
         let mut chunks:BTreeMap<String,BTreeMap<usize,String>>=BTreeMap::new();
         for row in meta.rows().skip(1){
+            check_workbook_cancelled(cancel)?;
             if row.len()>=3&&matches!(&row[0],Data::String(v)if v==&name){
                 if let (Data::String(key),Data::String(value))=(&row[1],&row[2]){
                     let part=match row.get(3){
@@ -150,7 +188,8 @@ pub(crate) fn read_workbook_with_preference(path:&Path,sheet:Option<&str>,prefer
             metadata.insert(key,parts.into_values().collect::<String>());
         }
     }
-    Ok(Table{name,headers,rows,metadata})
+    check_workbook_cancelled(cancel)?;
+    Ok((Table{name,headers,rows,metadata}, names))
 }
 pub fn write_workbook(path:&Path,tables:&[Table])->Result<()>{
     if tables.is_empty(){return Err(Error::Invalid("没有可导出的工作表".into()));}
@@ -199,6 +238,20 @@ pub fn write_workbook(path:&Path,tables:&[Table])->Result<()>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn workbook_preview_rejects_corrupt_packages_and_checks_cancel_before_opening() {
+        let folder = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(true);
+        let missing = folder.path().join("未读取.xlsx");
+        let error = inspect_workbook(&missing, None, None, &cancel).unwrap_err();
+        assert!(error.to_string().contains("已取消"));
+        cancel.store(false, Ordering::Relaxed);
+        for extension in ["xlsx", "xlsb", "ods"] {
+            let invalid = folder.path().join(format!("损坏.{extension}"));
+            std::fs::write(&invalid, b"not a workbook").unwrap();
+            assert!(inspect_workbook(&invalid, None, None, &cancel).is_err());
+        }
+    }
     #[test]
     fn xlsx_roundtrip_keeps_unicode_booleans_numbers_blanks_and_sheet_selection(){
         let root=tempfile::tempdir().unwrap();let path=root.path().join("中文.xlsx");

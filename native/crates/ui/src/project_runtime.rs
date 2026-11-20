@@ -1,16 +1,24 @@
 use super::*;
-use vna_formats::project::{self, Display, Document, LogSelection, ProjectImport};
+use vna_formats::project::{self, Display, Document, LogSelection};
 
 pub(super) fn save(path:&Path,snapshot:&Snapshot,display:Display,
     workspace: &Arc<Mutex<vna_core::workspace::Workspace>>, modal_draft: Option<Arc<project::ModalDraft>>, state:&Arc<Mutex<Snapshot>>,
     cancel:Arc<AtomicBool>)->Result<()>{
+    let document = document(snapshot, display, workspace, modal_draft);
+    project::save(path,&document,cancel.clone())?;
+    if !cancel.load(Ordering::Relaxed){update(state,|view|view.status="分析工程已保存".into());}
+    Ok(())
+}
+
+pub(super) fn document(snapshot: &Snapshot, display: Display,
+    workspace: &Arc<Mutex<vna_core::workspace::Workspace>>, modal_draft: Option<Arc<project::ModalDraft>>) -> Document {
     let modal_results = modal_draft.as_deref().map_or_else(project::ModalResults::default, |draft| snapshot.modal_results_for(draft));
-    let document=Document{
+    Document{
         format:"pythonvna-native-project".into(),version:1,title:snapshot.session.title.clone(),
         session:snapshot.session.clone(),notes:snapshot.notes.clone(),
-        readme: if snapshot.active_dataset.is_none() { snapshot.readme.clone() } else { None },
+        readme: if snapshot.active_dataset.is_none() && snapshot.active_table.is_none() { snapshot.readme.clone() } else { None },
         datasets:snapshot.datasets.iter().map(|entry|project::DatasetEntry{
-            id:entry.id,source:entry.source.clone(),dataset:entry.dataset.clone(),options:entry.analysis.options.clone(),
+            id:entry.id,source:entry.source.clone(),dataset:entry.dataset.clone(),options:entry.options.clone(),
             session:entry.session.clone(),notes:entry.notes.clone(),readme:entry.readme.clone(),
             imported:entry.imported.clone().map(ProjectImport),
             attached_lower:entry.attached_lower.iter().copied()
@@ -19,22 +27,31 @@ pub(super) fn save(path:&Path,snapshot:&Snapshot,display:Display,
                 .filter(|id|snapshot.workspace.curves.iter().any(|curve|curve.id==*id)).collect(),
             archived_spectra: entry.archived_spectra.iter().copied()
                 .filter(|id|snapshot.workspace.curves.iter().any(|curve|curve.id==*id)).collect(),
+            source_curve_ids: entry.source_curve_ids.clone(),
             recorded_vna:entry.recorded_vna.clone(),
         }).collect(),
         active_dataset:snapshot.active_dataset,
-        imported:if snapshot.active_dataset.is_none(){snapshot.imported.clone().map(ProjectImport)}else{None},
+        imported:if snapshot.active_dataset.is_none() && snapshot.active_table.is_none(){
+            snapshot.imported.clone().map(ProjectImport)
+        }else{None},
+        tables: snapshot.tables.iter().cloned().map(|mut entry| {
+            for ids in &mut entry.plot {
+                ids.retain(|id| snapshot.workspace.curves.iter().any(|curve| curve.id == *id));
+            }
+            entry
+        }).collect(),
+        active_table: snapshot.active_table,
         workspace:snapshot.workspace.clone(),workspace_upper:snapshot.workspace_upper.clone(),
         workspace_history: workspace.lock().unwrap_or_else(|error| error.into_inner()).history(),
         modal_draft,
         modal_results,
         workspace_lower:snapshot.workspace_lower.clone(),
+        last_derivation_ids:snapshot.last_derivation_ids.clone(),
         log_upper:snapshot.log_upper.as_ref().map(|p|LogSelection{source:p.source.clone(),options:p.options.clone()}),
         log_lower:snapshot.log_lower.as_ref().map(|p|LogSelection{source:p.source.clone(),options:p.options.clone()}),
-        mimo_model:snapshot.mimo_model.clone(), mimo_result:snapshot.mimo_result.clone(), display,
-    };
-    project::save(path,&document,cancel.clone())?;
-    if !cancel.load(Ordering::Relaxed){update(state,|view|view.status="分析工程已保存".into());}
-    Ok(())
+        mimo_model:snapshot.mimo_model.clone(), mimo_result:snapshot.mimo_result.clone(),
+        foundation_report:snapshot.foundation_report.clone(), display,
+    }
 }
 
 impl Snapshot {
@@ -70,6 +87,11 @@ fn restore_log(selection:Option<LogSelection>,workspace:&vna_core::workspace::Do
 pub(super) fn load(path:&Path,state:&Arc<Mutex<Snapshot>>,
     workspace:&Arc<Mutex<vna_core::workspace::Workspace>>,cancel:Arc<AtomicBool>)->Result<()>{
     let document=project::load(path,cancel.clone())?;
+    restore(document, state, workspace, cancel)
+}
+
+pub(super) fn restore(document: Document, state:&Arc<Mutex<Snapshot>>,
+    workspace:&Arc<Mutex<vna_core::workspace::Workspace>>,cancel:Arc<AtomicBool>)->Result<()>{
     let candidate_workspace=vna_core::workspace::Workspace::from_history(document.workspace.as_ref().clone(), document.workspace_history)?;
     let mut candidate=Snapshot::default();
     candidate.session=document.session;
@@ -92,25 +114,46 @@ pub(super) fn load(path:&Path,state:&Arc<Mutex<Snapshot>>,
     candidate.modal_candidates = document.modal_results.candidates.map(Arc::new);
     candidate.mimo_model=document.mimo_model;
     candidate.mimo_result=document.mimo_result;
+    candidate.foundation_report=document.foundation_report;
+    candidate.tables = document.tables;
+    candidate.next_table_id = candidate.tables.iter().map(|entry| entry.id + 1).max().unwrap_or(1);
     for (index,entry) in document.datasets.into_iter().enumerate(){
         if cancel.load(Ordering::Relaxed){return Ok(());}
         update(state,|view|view.status=format!("恢复数据集 {}…",index+1));
-        let (analysis,frame,measurement,session)=prepare_dataset(&entry.dataset,&entry.options,Some(entry.session),state,&cancel)?;
+        let (analysis,frame,measurement,session)=prepare_entry(&entry.dataset,&entry.options,Some(entry.session),state,&cancel)?;
         let imported=entry.imported.map(|v|v.reconnect(Some(entry.dataset.clone())));
         candidate.next_dataset_id=candidate.next_dataset_id.max(entry.id+1);
         let archived_spectra = if entry.archived_spectra.is_empty() { entry.vna_curves.clone() } else { entry.archived_spectra };
         candidate.datasets.push(DatasetEntry{id:entry.id,source:entry.source,dataset:entry.dataset,
-            analysis:Arc::new(analysis),frame:Arc::new(frame),measurement:Arc::new(measurement),
+            options:entry.options,analysis,frame,measurement,
             session,notes:entry.notes,readme:entry.readme,imported,
-            attached_lower:entry.attached_lower,vna_curves:entry.vna_curves,archived_spectra,recorded_vna:entry.recorded_vna});
+            attached_lower:entry.attached_lower,vna_curves:entry.vna_curves,archived_spectra,
+            source_curve_ids: entry.source_curve_ids, recorded_vna:entry.recorded_vna});
     }
     if let Some(id)=document.active_dataset {
         let entry=candidate.datasets.iter().find(|v|v.id==id).cloned()
             .ok_or_else(||Error::Invalid("工程活动数据集不存在".into()))?;
         activate_dataset(&mut candidate,&entry);
+    } else if let Some(id) = document.active_table {
+        let entry = candidate.tables.iter().find(|entry| entry.id == id).cloned()
+            .ok_or_else(|| Error::Invalid("工程活动表格不存在".into()))?;
+        activate_table(&mut candidate, &entry);
+    } else if let Some(imported) = candidate.imported.clone() {
+        let id = candidate.next_table_id;
+        candidate.tables.push(TableEntry {
+            id,
+            source: PathBuf::from(&imported.source),
+            imported: ProjectImport(imported),
+            notes: candidate.notes.clone(),
+            readme: candidate.readme.clone(),
+            plot: [document.workspace_upper.clone(), document.workspace_lower.clone()],
+        });
+        candidate.active_table = Some(id);
+        candidate.next_table_id = id.saturating_add(1);
     }
     candidate.workspace_upper=document.workspace_upper;
     candidate.workspace_lower=document.workspace_lower;
+    candidate.last_derivation_ids=document.last_derivation_ids;
     candidate.log_upper=restore_log(document.log_upper,&candidate.workspace,&cancel)?;
     candidate.log_lower=restore_log(document.log_lower,&candidate.workspace,&cancel)?;
     candidate.project_display=Some(Arc::new(document.display));

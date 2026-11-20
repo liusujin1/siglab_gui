@@ -176,11 +176,9 @@ pub(crate) fn table(path:&Path,text:&str,cancel:&AtomicBool)->Result<Option<Tabl
             ("log_axis".into(),"sample_index".into()),("raw_time_text".into(),serde_json::to_string(&times)?),
             ("raw_header".into(),first.to_string())])}))
 }
-pub fn source(path:&Path,headers:Vec<String>,table:&Table)->Result<Source>{
+pub fn source(path:&Path,headers:Vec<String>,table:&Table,axis:usize)->Result<Source>{
     let raw_time_text=if let Some(encoded)=table.metadata.get("raw_time_text"){serde_json::from_str(encoded)?}
-        else if let Some(index)=crate::external_import::inferred_axis(table){
-            table.rows.iter().map(|row|row[index].text()).collect()
-        }else{vec![]};
+        else{table.rows.iter().map(|row|row[axis].text()).collect()};
     let groups=if table.metadata.get("import_kind").map(String::as_str) == Some("hac_trace") {
         crate::HAC_GROUPS.into_iter().filter_map(|name| {
             let indices = crate::hac_group_indices(&headers, name);

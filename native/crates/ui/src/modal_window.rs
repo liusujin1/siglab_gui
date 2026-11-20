@@ -1,6 +1,6 @@
 use crate::{controls::{self,wide},runtime::{Client,Request}};
 use std::{cell::{Cell,RefCell},ffi::c_void};
-use vna_core::{modal::{shape::{self, Shape},Measurement,Settings},workspace::CurveData,Error,Result};
+use vna_core::{modal::{shape::{self, Shape},Measurement,Settings},Error,Result};
 use windows_sys::Win32::{Foundation::*,Graphics::Gdi::{HFONT,COLOR_BTNFACE,UpdateWindow},
     System::LibraryLoader::GetModuleHandleW,UI::{Controls::*,Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, VK_DELETE},WindowsAndMessaging::*}};
 
@@ -52,33 +52,6 @@ const SAVED_PREVIEW: usize = 153;
 const RAW_PREVIEW: usize = 154;
 const REMOVE_MODES: usize = 155;
 const MAPPING_FILTER:&str="测点映射 CSV\0*.csv\0测点映射 Excel\0*.xlsx\0\0";
-
-fn transfer_units(unit: &str) -> (&str, &str) {
-    use vna_core::units::{physical, Kind};
-    fn trim_unit(value: &str) -> &str { value.trim().trim_matches(['(', ')']) }
-    if physical(unit).kind != Kind::Other {
-        return (unit, "");
-    }
-    unit.match_indices('/').find_map(|(index, _)| {
-        let response = trim_unit(&unit[..index]);
-        let reference = trim_unit(&unit[index + 1..]);
-        let response_kind = physical(response).kind;
-        let reference_kind = physical(reference).kind;
-        (reference_kind == Kind::Force || (matches!(response_kind, Kind::Motion(_))
-            && matches!(reference_kind, Kind::Motion(_))) ||
-            (!response.is_empty() && !reference.is_empty() && !response.contains('/') && !reference.contains('/')))
-            .then_some((response, reference))
-    }).unwrap_or((unit, ""))
-}
-
-#[cfg(test)]
-#[test]
-fn transfer_unit_parsing_preserves_slashes_in_motion_units() {
-    assert_eq!(transfer_units("m/s^2/m/s^2"), ("m/s^2", "m/s^2"));
-    assert_eq!(transfer_units("(mm/s)/N"), ("mm/s", "N"));
-    assert_eq!(transfer_units("m/s^2"), ("m/s^2", ""));
-    assert_eq!(transfer_units("V/V"), ("V", "V"));
-}
 
 fn line_text(lines: &[[String; 2]]) -> String {
     lines.iter().map(|[start, end]| format!("{start}\t{end}")).collect::<Vec<_>>().join("\r\n")
@@ -211,44 +184,7 @@ impl State {
         } else { self.selected = None; }
     }
     fn workspace_measurements(&self) -> Vec<Measurement> {
-        let snapshot=self.client.snapshot();
-        let curves = &snapshot.workspace.curves;
-        let mut coherence_by_source = std::collections::BTreeMap::new();
-        for curve in curves.iter().filter(|curve| curve.trace == vna_core::traces::TraceKind::Coherence) {
-            if let Some(identity) = measured_pair(curve) {
-                coherence_by_source.entry(identity).and_modify(|entry| *entry = None).or_insert(Some(curve));
-            }
-        }
-        curves.iter().filter(|curve| curve.has_transfer_phase()).enumerate().filter_map(|(index,curve)|{
-            let CurveData::Complex{x,y}=&curve.data else{return None};
-            let (response_unit,force_unit)=transfer_units(&curve.unit);
-            let source_unit = |field: &str| curve.provenance.metadata.get(field).and_then(serde_json::Value::as_str)
-                .filter(|value| !value.is_empty());
-            let source_key = |field: &str, legacy: &str| pair_number(curve, field, legacy)
-                .and_then(|value| value.checked_sub(1))
-                .map(|index| format!("ai{index}"));
-            let file_name = match curve.provenance.source_files.as_slice() {
-                [file] => file.clone(),
-                _ => String::new(),
-            };
-            let coherence = measured_pair(curve).and_then(|identity| coherence_by_source.get(&identity).copied().flatten())
-                .and_then(|curve| match &curve.data {
-                    CurveData::Real { x: frequencies, y: coherence } if frequencies == x && coherence.len() == y.len() => {
-                        Some(coherence.iter().copied().map(|value| value.filter(|v| (-1e-12..=1. + 1e-12).contains(v))
-                            .map(|v| v.clamp(0., 1.))).collect())
-                    }
-                    _ => None,
-                }).unwrap_or_default();
-            Some(Measurement{label:curve.name.clone(),file_name,
-                force_key:source_key("source_reference_number", "vna_reference_number").unwrap_or_else(|| format!("workspace:{}:reference",curve.id)),
-                response_key:source_key("source_response_number", "vna_channel_number").unwrap_or_else(|| format!("workspace:{}",curve.id)),
-                point:format!("P{}",curve.id),axis:0,coordinates:[index as f64,0.,0.],frequency_hz:x.clone(),values:y.clone(),
-                response_unit:source_unit("source_response_unit").or_else(|| source_unit("vna_response_unit")).unwrap_or(response_unit).into(),
-                force_unit:source_unit("source_reference_unit").or_else(|| source_unit("vna_reference_unit")).unwrap_or(force_unit).into(),
-                response_factor:1.,force_factor:1.,
-                coherence,force_axis:None,
-                mass_warning:source_unit("native_modal_amplitude_warning").unwrap_or_default().into()})
-        }).collect()
+        crate::modal_inputs::workspace_measurements(&self.client.snapshot().workspace.curves)
     }
     unsafe fn from_workspace(&mut self) {
         self.draft.measurements=self.workspace_measurements();
@@ -570,20 +506,10 @@ impl State {
             }
             SAVE_SESSION=>{
                 self.collect_draft()?;
-                let snapshot=self.client.snapshot();
-                let draft = self.draft.for_project(&snapshot);
-                let results = snapshot.modal_results_for(&draft);
-                let document=vna_formats::modal::Document{
-                    measurements:self.draft.measurements.clone(),included:self.draft.included.clone(),driving:self.draft.driving,
-                    settings:self.draft.settings.clone(),candidate_settings:self.draft.candidates.clone(),lines:self.lines()?,camera:self.draft.camera.clone(),
-                    preview_views: self.draft.preview_views.clone(),
-                    identified: results.identified, candidates: results.candidates, local: results.local,
-                    local_frequency_hz: self.draft.local_frequency_hz, geometry_points: self.draft.geometry_points.clone(),
-                    ..Default::default()
-                };
-                document.validate()?;
+                let draft = self.draft.for_project(&self.client.snapshot());
+                let lines = self.lines()?;
                 if let Some(path)=controls::choose_file(self.hwnd,true,"保存模态会话","模态会话\0*.vnamodal\0\0","modal-session.vnamodal","vnamodal")?{
-                    self.client.request(Request::SaveModalSession{path,document});
+                    self.client.request(Request::SaveModalSession { path, draft, lines });
                 }
             }
             APPLY=>self.apply()?,
@@ -832,17 +758,6 @@ impl State {
         self.refresh();SetTimer(self.hwnd,1,80,None);
     }
 }
-fn measured_pair(curve: &vna_core::workspace::WorkspaceCurve) -> Option<(&str, u64, u64)> {
-    let [file] = curve.provenance.source_files.as_slice() else { return None; };
-    Some((file.as_str(), pair_number(curve, "source_reference_number", "vna_reference_number")?,
-        pair_number(curve, "source_response_number", "vna_channel_number")?))
-}
-
-fn pair_number(curve: &vna_core::workspace::WorkspaceCurve, field: &str, legacy: &str) -> Option<u64> {
-    let metadata = &curve.provenance.metadata;
-    metadata.get(field).or_else(|| metadata.get(legacy))?.as_u64().filter(|number| *number > 0)
-}
-
 fn make_skeleton(measurements: &[Measurement], included: &[bool], points: &[vna_formats::point_map::Row],
     lines: &[[String; 2]]) -> Result<Shape> {
     Shape::from_skeleton_with_geometry(measurements, included,

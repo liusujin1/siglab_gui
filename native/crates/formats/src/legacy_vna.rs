@@ -2,7 +2,7 @@ use crate::{mat::MatValue, recorded_vna::RecordedSpectra};
 use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::BTreeMap, path::Path, sync::atomic::{AtomicBool, Ordering}};
+use std::{collections::{BTreeMap, BTreeSet}, path::Path, sync::atomic::{AtomicBool, Ordering}};
 use vna_core::{
     analysis::Calibration,
     traces::{TraceKind, ValueMode},
@@ -37,39 +37,66 @@ pub fn write(path: &Path, session: &SessionConfig, frame: &Frame, measurement: O
 pub fn write_with_display(
     path: &Path, session: &SessionConfig, frame: &Frame, measurement: Option<&Measurement>, display: Option<&LegacyDisplay>,
 ) -> Result<()> {
-    write_document(path, session, frame, measurement, display, None)
+    write_document(path, session, Some(frame), measurement, display, None)
 }
 
 pub fn write_recorded(
     path: &Path, session: &SessionConfig, frame: &Frame, display: Option<&LegacyDisplay>, recorded: &RecordedSpectra,
 ) -> Result<()> {
-    let session = recorded.export_session(session, frame)?;
-    write_document(path, &session, frame, None, display, Some(recorded))
+    recorded.validate(&frame.channel_names, frame.sample_rate)?;
+    let session = recorded.export_session(session)?;
+    write_document(path, &session, Some(frame), None, display, Some(recorded))
+}
+
+pub fn write_archived_spectra(
+    path: &Path, session: &SessionConfig, display: Option<&LegacyDisplay>, recorded: &RecordedSpectra,
+) -> Result<()> {
+    if !recorded.has_spectra() {
+        return Err(Error::Invalid("VNA 存档没有可导出的频谱".into()));
+    }
+    let session = recorded.export_session(session)?;
+    write_document(path, &session, None, None, display, Some(recorded))
 }
 
 fn write_document(
-    path: &Path, session: &SessionConfig, frame: &Frame, measurement: Option<&Measurement>,
+    path: &Path, session: &SessionConfig, frame: Option<&Frame>, measurement: Option<&Measurement>,
     display: Option<&LegacyDisplay>, recorded: Option<&RecordedSpectra>,
 ) -> Result<()> {
+    crate::mat::write_variables(path, measurement_variables(session, frame, measurement, display, recorded)?)
+}
+
+pub(crate) fn measurement_variables(
+    session: &SessionConfig, frame: Option<&Frame>, measurement: Option<&Measurement>,
+    display: Option<&LegacyDisplay>, recorded: Option<&RecordedSpectra>,
+) -> Result<BTreeMap<String, MatValue>> {
     session.validate()?;
-    let samples = frame.validate()?;
-    if samples < 2 { return Err(Error::Invalid("VNA 存档至少需要两个采样点".into())); }
-    let positions: Vec<_> = session.ai_channels.iter().map(|channel| frame.channel_names.iter().position(|name| name == &channel.name))
+    let samples = frame.map(Frame::validate).transpose()?.unwrap_or(0);
+    if frame.is_some() && samples < 2 { return Err(Error::Invalid("VNA 存档至少需要两个采样点".into())); }
+    let sample_rate = frame.map(|frame| frame.sample_rate).or_else(|| recorded.map(RecordedSpectra::sample_rate))
+        .ok_or_else(|| Error::Invalid("缺少 VNA 频谱存档".into()))?;
+    let channel_names = frame.map_or(&[][..], |frame| frame.channel_names.as_slice());
+    let positions: Vec<_> = session.ai_channels.iter().map(|channel| channel_names.iter().position(|name| name == &channel.name))
         .collect();
-    if positions.iter().flatten().count() != frame.channel_names.len()
-        || session.ai_channels.iter().zip(&positions).any(|(channel, index)| channel.enabled != index.is_some()) {
+    if positions.iter().flatten().count() != channel_names.len()
+        || (recorded.is_none() && session.ai_channels.iter().zip(&positions).any(|(channel, index)| channel.enabled != index.is_some())) {
         return Err(Error::Invalid("VNA 采样通道与会话配置不一致".into()));
     }
-    let reference = session.ai_channels.iter().zip(&positions)
-        .position(|(channel, position)| channel.name == session.acquisition.reference_channel && position.is_some())
-        .or_else(|| positions.iter().position(Option::is_some)).unwrap();
+    let reference = session.ai_channels.iter()
+        .position(|channel| channel.enabled && channel.name == session.acquisition.reference_channel)
+        .or_else(|| session.ai_channels.iter().position(|channel| channel.enabled)).unwrap();
     if let Some(data) = measurement {
-        if data.sample_rate != frame.sample_rate || data.channel_names != frame.channel_names
+        if data.sample_rate != sample_rate || data.channel_names != channel_names
             || data.frequencies.len() < 2 || data.frequencies.iter().any(|f| !f.is_finite())
             || data.frequencies.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(Error::Invalid("VNA 频谱与存档时程不匹配".into()));
         }
     }
+    let window = vna_core::dsp::acquisition_window_index(&session.acquisition.processing_window)
+        .unwrap_or(0);
+    let power_correction = measurement.and_then(|data| data.metadata.get("window_power_correction"))
+        .and_then(serde_json::Value::as_f64).filter(|value| *value > 0. && value.is_finite())
+        .unwrap_or(vna_core::dsp::ACQUISITION_WINDOWS[window].power_correction);
+    let zero_padding = f64::from(u8::from(session.acquisition.zero_padding));
     let count = session.ai_channels.len();
     let mut channel_rows = vec![];
     let mut pair_rows = vec![];
@@ -80,15 +107,15 @@ fn write_document(
     let default_dc_cutoff = ChannelConfig::default().dc_removal_cutoff_hz;
     for (index, (channel, position)) in session.ai_channels.iter().zip(&positions).enumerate() {
         let data = measurement.zip(*position);
-        let raw = position.map_or(MatValue::Empty, |i| numeric(frame.volts[i].clone()));
+        let raw = frame.zip(*position).map_or(MatValue::Empty, |(frame, i)| numeric(frame.volts[i].clone()));
         let fft = data.and_then(|(result, index)| result.fft.get(index)).map_or(MatValue::Empty, |v| complex(v));
         let autospectrum = data.and_then(|(result, index)| result.autospectrum.get(index))
-            .map_or(MatValue::Empty, |v| {
-                let inverse_window = if matches!(session.acquisition.processing_window.as_str(), "hann" | "hanning") {
-                    1.5
-                } else { 1. };
-                numeric(v.iter().map(|v| v * inverse_window).collect())
-            });
+            .map_or(MatValue::Empty, |v| numeric(v.iter().map(|v| v / power_correction).collect()));
+        let padded = |auto| -> Result<_> {
+            let Some((result, channel)) = data else { return Ok(MatValue::Empty); };
+            Ok(vna_core::dsp::padded_correlation(result, channel, auto)?
+                .map_or(MatValue::Empty, numeric))
+        };
         let label = channel.display_name();
         let factor = channel.eu_per_volt();
         let full_scale = if channel.full_scale == -1. { 11. } else {
@@ -118,7 +145,7 @@ fn write_document(
             ("label".into(), MatValue::Text(label.into())), ("eu_string".into(), MatValue::Text(channel.engineering_unit.clone())),
             ("fs_val".into(), number(channel.full_scale)), ("db_ref".into(), number(channel.db_reference)),
             ("euscale_fac".into(), number(factor)), ("eu_on_off".into(), number(1.)),
-            ("eu_val".into(), number(factor)), ("a_r_flag".into(), number(0.)), ("acor".into(), MatValue::Empty),
+            ("eu_val".into(), number(factor)), ("a_r_flag".into(), number(0.)), ("acor".into(), padded(true)?),
         ].into());
         if index != reference && position.is_some() { responses.push((index + 1) as f64); }
         let frf = data.and_then(|(result, index)| result.frf.get(index)).map_or(MatValue::Empty, |v| complex(v));
@@ -126,53 +153,82 @@ fn write_document(
         let coherence = data.and_then(|(result, index)| result.coherence.get(index))
             .map_or(MatValue::Empty, |v| numeric(v.clone()));
         pair_rows.push([("xfer".into(), frf), ("coh".into(), coherence), ("cspec".into(), cross),
-            ("ccor".into(), MatValue::Empty), ("imp".into(), MatValue::Empty)].into());
+            ("ccor".into(), padded(false)?), ("imp".into(), MatValue::Empty)].into());
     }
-    let time_origin = frame.metadata.get("time_origin_seconds").and_then(serde_json::Value::as_f64).unwrap_or(0.);
-    let times = (0..samples).map(|index| time_origin + index as f64 / frame.sample_rate).collect();
+    let metadata = frame.map(|frame| &frame.metadata);
+    let time_origin = metadata.and_then(|metadata| metadata.get("time_origin_seconds"))
+        .and_then(serde_json::Value::as_f64).unwrap_or(0.);
+    let times = (0..samples).map(|index| time_origin + index as f64 / sample_rate).collect::<Vec<_>>();
     let frequencies = measurement.map_or_else(|| {
-        (0..=samples / 2).map(|bin| bin as f64 * frame.sample_rate / samples as f64).collect()
+        if samples == 0 { return vec![]; }
+        (0..=samples / 2).map(|bin| bin as f64 * sample_rate / samples as f64).collect()
     }, |data| data.frequencies.clone());
-    let rbw = frequencies[1] - frequencies[0];
+    let rbw = if frequencies.len() >= 2 { number(frequencies[1] - frequencies[0]) } else { MatValue::Empty };
     let channel_list: Vec<_> = positions.iter().enumerate()
         .filter_map(|(index, position)| position.map(|_| (index + 1) as f64)).collect();
     let state = structure(1, 1, vec![[("resp".into(), structure(1, 1, vec![[("r".into(), numeric(responses))].into()])),
         ("refc".into(), number((reference + 1) as f64)), ("clist".into(), numeric(channel_list.clone()))].into()]);
-    let window = if matches!(session.acquisition.processing_window.as_str(), "hann" | "hanning") { 2. } else { 1. };
     let mut slm_fields = [
-        ("tdxvec".into(), numeric(times)), ("fdxvec".into(), numeric(frequencies)),
-        ("rbw".into(), number(rbw)), ("winsel".into(), number(window)), ("clist".into(), numeric(channel_list)),
+        ("tdxvec".into(), if times.is_empty() { MatValue::Empty } else { numeric(times) }),
+        ("fdxvec".into(), if frequencies.is_empty() { MatValue::Empty } else { numeric(frequencies) }),
+        ("rbw".into(), rbw), ("winsel".into(), number((window + 1) as f64)),
+        ("zpad".into(), number(zero_padding)), ("wincor".into(), number(power_correction)),
+        ("clist".into(), numeric(channel_list)),
         ("scmeas".into(), structure(1, count, channel_rows)), ("xcstate".into(), state),
         ("xcmeas".into(), structure(1, count, pair_rows)),
         ("navg".into(), number(measurement.map_or(1., |v| v.average_count.max(1) as f64))),
     ].into();
     let processing_options = recorded.and_then(|archive| archive.restore_fields(&mut slm_fields));
     let slm = structure(1, 1, vec![slm_fields]);
+    let acquisition = &session.acquisition;
     let extension = json!({
         "version": 1, "writer": "rust-native",
-        "backend": frame.metadata.get("backend").and_then(serde_json::Value::as_str).unwrap_or(""),
-        "sample_rate": frame.sample_rate, "bandwidth_hz": session.acquisition.bandwidth_hz, "channel_settings": native_calibration,
-        "provenance": frame.metadata,
+        "backend": metadata.and_then(|metadata| metadata.get("backend")).and_then(serde_json::Value::as_str).unwrap_or(""),
+        "sample_rate": sample_rate, "bandwidth_hz": acquisition.bandwidth_hz, "channel_settings": native_calibration,
+        "overlap_percent": acquisition.overlap_percent,
+        "provenance": metadata,
     });
     let mut variables: BTreeMap<_, _> = [
         ("key".into(), MatValue::Text("DSPt vna_2 file".into())),
-        ("SampleRate".into(), number(frame.sample_rate)),
+        ("SampleRate".into(), number(sample_rate)),
         ("num_io".into(), numeric(vec![count as f64, 0.])),
         ("vdlg1_s1".into(), MatValue::Numeric { dims: vec![count, 7], real: settings, imaginary: vec![] }),
         ("Cmprssd_Notes".into(), MatValue::Text(session.notes.clone())),
         ("PythonVNAAcquisition_json".into(), MatValue::Text(extension.to_string())),
         ("SLm".into(), slm),
     ].into();
-    if let Some(options) = processing_options { variables.insert("vdlg2_s1".into(), options); }
+    if let Some(options) = processing_options {
+        variables.insert("vdlg2_s1".into(), options);
+    } else if recorded.is_none() {
+        let average = &acquisition.averaging;
+        let average_index = match average.mode.as_str() {
+            "exponential" => 2.,
+            "peak" => 3.,
+            _ => 1.,
+        };
+        let overlap_index = match acquisition.overlap_percent { 50 => 2., 100 => 3., _ => 1. };
+        let reject_index = match (acquisition.modal.reject_double_hit, acquisition.modal.reject_overload) {
+            (true, true) => 4.,
+            (true, false) => 3.,
+            (false, true) => 2.,
+            (false, false) => 1.,
+        };
+        variables.insert("vdlg2_s1".into(), numeric(vec![
+            average_index, average.count.max(1) as f64, (1. - average.exponential_alpha).clamp(0., 1.),
+            1., (window + 1) as f64, overlap_index, reject_index, zero_padding,
+        ]));
+    }
     if !dc_channels.is_empty() {
         variables.insert("PythonVNADcRemoval_json".into(),
             MatValue::Text(json!({"version": 1, "channels": dc_channels}).to_string()));
     }
     if let Some(archive) = recorded { archive.restore_dialogs(&mut variables); }
     if let Some(display) = display {
-        let references = variables["SLm"].field("xcstate").and_then(|state| state.field("refc"))
+        let slm = &variables["SLm"];
+        let references = slm.field("xcstate").and_then(|state| state.field("refc"))
             .map_or(&[][..], MatValue::numbers);
-        let (settings, axes) = write_display(display, session, reference, references);
+        let channels = slm.field("clist").map_or(&[][..], MatValue::numbers);
+        let (settings, axes) = write_display(display, session, reference, references, channels);
         variables.insert("xplot_s1".into(), settings);
         variables.insert("xplot_axes".into(), axes);
         let mut native = display.clone();
@@ -192,7 +248,7 @@ fn write_document(
         }
         variables.insert("PythonVNADisplay_json".into(), MatValue::Text(serde_json::to_string(&native)?));
     }
-    crate::mat::write_variables(path, variables)
+    Ok(variables)
 }
 
 pub(crate) fn scalar(value: Option<&MatValue>) -> Option<f64> {
@@ -305,7 +361,8 @@ pub(crate) fn matlab_view_limits(path: &Path) -> bool {
         && header == SIGNATURE
 }
 
-fn write_display(display: &LegacyDisplay, session: &SessionConfig, reference: usize, references: &[f64]) -> (MatValue, MatValue) {
+fn write_display(display: &LegacyDisplay, session: &SessionConfig, reference: usize, references: &[f64],
+    channel_list: &[f64]) -> (MatValue, MatValue) {
     let mut axes = vec![-1.; 50];
     let rows = display.panels.iter().enumerate().map(|(slot, panel)| {
         let trace = panel.as_ref().map_or(TraceKind::Time, |panel| panel.trace);
@@ -333,8 +390,13 @@ fn write_display(display: &LegacyDisplay, session: &SessionConfig, reference: us
         let (x_type, x_selection) = if channel_plane {
             let configured = panel.as_ref().and_then(|panel| panel.xy_channel.as_deref());
             let channel = configured.unwrap_or(&session.acquisition.reference_channel);
-            let index = session.ai_channels.iter().filter(|channel| channel.enabled)
-                .position(|entry| entry.name == channel).map_or(1, |index| index + 1);
+            let index = if channel_list.is_empty() {
+                session.ai_channels.iter().filter(|channel| channel.enabled).position(|entry| entry.name == channel)
+            } else {
+                session.ai_channels.iter().position(|entry| entry.name == channel).and_then(|slot| {
+                    channel_list.iter().position(|number| *number == (slot + 1) as f64)
+                })
+            }.map_or(1, |index| index + 1);
             let component = match panel.as_ref().and_then(|panel| panel.xy_x_mode) {
                 Some(ValueMode::Mag) => 3, Some(ValueMode::Imag) => 4, _ => 2,
             };
@@ -534,7 +596,7 @@ fn native_nyquist_view_round_trips_through_legacy_panel_fields() {
         channels: None, reference: None, integration_index: 1,
         window_correction: None };
     let display = LegacyDisplay { panels: [Some(panel), None], single: true };
-    let (plots, axes) = write_display(&display, &session, 0, &[1.]);
+    let (plots, axes) = write_display(&display, &session, 0, &[1.], &[]);
     assert_eq!(matrix_at(Some(&axes), 0, 2), Some(-4.));
     assert_eq!(matrix_at(Some(&axes), 0, 3), Some(3.));
     let fields = [("xplot_s1".into(), plots), ("xplot_axes".into(), axes)].into();
@@ -560,7 +622,7 @@ fn legacy_display_keeps_independent_power_correction_settings() {
         history: Default::default(), original_display_units: false, integration_index: 1, window_correction: Some(enabled),
     });
     let display = LegacyDisplay { panels: [panel(true), panel(false)], single: false };
-    let (plots, axes) = write_display(&display, &session, 0, &[1.]);
+    let (plots, axes) = write_display(&display, &session, 0, &[1.], &[]);
     let fields = [("xplot_s1".into(), plots), ("xplot_axes".into(), axes)].into();
     let restored = display_settings(&fields, &[], &[], false);
     assert_eq!(restored.panels[0].as_ref().unwrap().window_correction, Some(true));
@@ -595,12 +657,44 @@ fn legacy_lag_profile_converts_milliseconds_and_resolves_reference_popup_ordinal
     assert_eq!(panel.reference.as_deref(), Some("参考二"));
     let mut session = SessionConfig::default();
     session.ai_channels[3].name = "参考二".into();
-    let (saved, _) = write_display(&display, &session, 0, &[1., 4.]);
+    let (saved, _) = write_display(&display, &session, 0, &[1., 4.], &[]);
     assert_eq!(scalar(saved.field("xcref")), Some(2.));
 }
 
+fn spectral_slots(slm: &MatValue, channels: &[Option<&BTreeMap<String, MatValue>>]) -> BTreeSet<usize> {
+    let has_bins = |row: &BTreeMap<String, MatValue>, fields: &[&str]| {
+        fields.iter().any(|field| row.get(*field).is_some_and(|value| !value.numbers().is_empty()))
+    };
+    let mut slots = channels.iter().enumerate().filter_map(|(index, row)| {
+        row.filter(|row| has_bins(row, &["fft", "aspec", "acor"])).map(|_| index)
+    }).collect::<BTreeSet<_>>();
+    let (Some(state), Some(matrix)) = (slm.field("xcstate"), slm.field("xcmeas")) else { return slots };
+    let dims = match matrix {
+        MatValue::Cell { dims, .. } | MatValue::Struct { dims, .. } => dims.as_slice(),
+        _ => return slots,
+    };
+    let [rows, columns] = dims else { return slots };
+    let entries = object_rows(Some(matrix));
+    let lists = object_rows(state.field("resp"));
+    let index = |value: f64| {
+        (value.fract() == 0. && value >= 1. && value <= 256.).then(|| value as usize - 1)
+    };
+    for (row, reference) in state.field("refc").map_or(&[][..], MatValue::numbers).iter().take(*rows).enumerate() {
+        let Some(reference) = index(*reference) else { continue };
+        let Some(Some(list)) = lists.get(row) else { continue };
+        for response in list.get("r").map_or(&[][..], MatValue::numbers) {
+            let Some(response) = index(*response).filter(|slot| slot < columns) else { continue };
+            if entries.get(row + response * rows).copied().flatten()
+                .is_some_and(|entry| has_bins(entry, &["xfer", "coh", "cspec", "ccor", "imp"])) {
+                slots.extend([reference, response]);
+            }
+        }
+    }
+    slots
+}
+
 pub(crate) fn read_channels(dataset: &mut Dataset, values: &BTreeMap<String, MatValue>, slm: &MatValue,
-    matlab_limits: bool) -> Result<()> {
+    matlab_limits: bool, catalog_only: bool) -> Result<()> {
     let times = slm.field("tdxvec").map_or(&[][..], MatValue::numbers);
     let extension = |name: &str| values.get(name)
         .and_then(|value| serde_json::from_str::<serde_json::Value>(value.text()).ok())
@@ -630,15 +724,22 @@ pub(crate) fn read_channels(dataset: &mut Dataset, values: &BTreeMap<String, Mat
     let mut db_references = Vec::new();
     let mut recorded_settings = Vec::new();
     let mut enabled_index = 0;
-    for (index, object) in object_rows(slm.field("scmeas")).into_iter().enumerate() {
-        let Some(object) = object else { continue };
+    let channels = object_rows(slm.field("scmeas"));
+    let stored_slots = if catalog_only { spectral_slots(slm, &channels) } else { BTreeSet::new() };
+    let empty_channel = BTreeMap::new();
+    let last_slot = stored_slots.last().map_or(0, |index| index + 1);
+    for index in 0..channels.len().max(last_slot) {
+        let object = channels.get(index).copied().flatten().unwrap_or(&empty_channel);
         let dialog = values.get("vdlg1_s1");
         let chan_stat = values.get("ChanStat");
         let channel_enabled = matrix_at(dialog, index, 1).map_or(true, |value| value != 0.);
         let packed_index = enabled_index;
         if channel_enabled { enabled_index += 1; }
-        let Some(MatValue::Numeric { real: data, imaginary, .. }) = object.get("tdmeas") else { continue };
-        if data.len() < 2 || !imaginary.is_empty() { continue; }
+        let data = match object.get("tdmeas") {
+            Some(MatValue::Numeric { real, imaginary, .. }) if real.len() >= 2 && imaginary.is_empty() => Some(real),
+            _ => None,
+        };
+        if !stored_slots.contains(&index) && data.is_none() { continue; }
         let packed: Vec<_> = text_at(values.get("vdlg1_s2"), index).unwrap_or("")
             .split('~').map(str::trim).filter(|part| !part.is_empty()).collect();
         let name = packed.first().copied().or_else(|| text_at(values.get("ChanLabel"), packed_index).filter(|_| channel_enabled))
@@ -690,7 +791,9 @@ pub(crate) fn read_channels(dataset: &mut Dataset, values: &BTreeMap<String, Mat
         });
         indices.push(index);
         dataset.channel_names.push(name);
-        dataset.values.push(data.to_vec());
+        if !catalog_only {
+            if let Some(data) = data { dataset.values.push(data.clone()); }
+        }
         dataset.units.push(unit.clone());
         calibrations.push(Calibration { factor, unit });
         db_references.push(db_reference);
@@ -700,10 +803,8 @@ pub(crate) fn read_channels(dataset: &mut Dataset, values: &BTreeMap<String, Mat
         .or_else(|| scalar(slm.field("rbw")).filter(positive));
     let window = values.get("vdlg2_s1").and_then(|value| value.numbers().get(4)).copied()
         .or_else(|| scalar(slm.field("winsel"))).unwrap_or(1.) as usize;
-    let corrections = [1., 0.6666666667, 0.2617872274, 0.2920416990, 0.3378558539, 0.5642952975,
-        0.4947506823, 0.7311777141, 0.5791201619, 0.5904311459, 0.6208287665, 0.5852957066,
-        0.5583575867, 0.4989141365];
-    let correction = window.checked_sub(1).and_then(|index| corrections.get(index)).copied().unwrap_or(1.);
+    let correction = window.checked_sub(1).and_then(|index| vna_core::dsp::ACQUISITION_WINDOWS.get(index))
+        .map_or(1., |window| window.power_correction);
     let units = object_rows(slm.field("units")).into_iter().next().flatten();
     let display = display_settings(values, &indices, &dataset.channel_names, matlab_limits);
     if display.panels.iter().any(Option::is_some) {
@@ -762,7 +863,7 @@ fn hann_edge_impact_warning(samples: &[f64], cancel: &AtomicBool) -> Result<Opti
 fn recorded_time_curve(field: Option<&MatValue>, rate: f64, scale: f64, lag: bool) -> Option<CurveData> {
     let MatValue::Numeric { real, imaginary, .. } = field? else { return None; };
     if real.is_empty() || !rate.is_finite() || rate <= 0. || !scale.is_finite() { return None; }
-    let center = if lag { real.len() as f64 / 2. } else { 0. };
+    let center = if lag { (real.len() / 2) as f64 } else { 0. };
     let x = (0..real.len()).map(|index| (index as f64 - center) / rate).collect();
     if imaginary.is_empty() {
         let y = real.iter().map(|value| {
@@ -780,8 +881,14 @@ fn recorded_time_curve(field: Option<&MatValue>, rate: f64, scale: f64, lag: boo
     }
 }
 
-pub(crate) fn stored_curves(path: &Path, slm: &MatValue, dataset: &Dataset, cancel: &AtomicBool)
+#[cfg(test)]
+fn stored_curves(path: &Path, slm: &MatValue, dataset: &Dataset, cancel: &AtomicBool)
     -> Result<Vec<WorkspaceCurve>> {
+    stored_curves_with_samples(path, slm, dataset, dataset, cancel)
+}
+
+pub(crate) fn stored_curves_with_samples(path: &Path, slm: &MatValue, dataset: &Dataset,
+    sampled: &Dataset, cancel: &AtomicBool) -> Result<Vec<WorkspaceCurve>> {
     let frequencies = slm.field("fdxvec").map_or(&[][..], MatValue::numbers);
     let frequencies = if frequencies.iter().any(|value| !value.is_finite())
         || frequencies.windows(2).any(|pair| pair[0] >= pair[1]) {
@@ -798,8 +905,8 @@ pub(crate) fn stored_curves(path: &Path, slm: &MatValue, dataset: &Dataset, canc
         source_files: vec![path.to_string_lossy().into_owned()], ..Default::default() };
     let mut window_warnings = BTreeMap::new();
     if dataset.metadata.get("legacy_window_index").and_then(serde_json::Value::as_u64) == Some(2) {
-        for (index, name) in dataset.channel_names.iter().enumerate() {
-            if let Some(warning) = hann_edge_impact_warning(&dataset.values[index], cancel)? {
+        for (name, samples) in sampled.channel_names.iter().zip(&sampled.values) {
+            if let Some(warning) = hann_edge_impact_warning(samples, cancel)? {
                 window_warnings.insert(name.as_str(), warning);
             }
         }
@@ -993,7 +1100,7 @@ fn legacy_channel_db_references_follow_data_order_and_display_units() {
     })].into();
     let mut dataset = Dataset { title: String::new(), sample_rate: 2., channel_names: vec![],
         values: vec![], units: vec![], metadata: Default::default() };
-    read_channels(&mut dataset, &variables, &slm, false).unwrap();
+    read_channels(&mut dataset, &variables, &slm, false, false).unwrap();
     assert_eq!(dataset.channel_names, ["响应", "参考"]);
     assert_eq!(channel_db_reference(&dataset, 0), Some(2.));
     assert_eq!(channel_db_reference(&dataset, 1), Some(3.));
@@ -1012,7 +1119,7 @@ fn historical_lag_curves_are_available_without_a_frequency_axis_and_keep_missing
     let slm = structure(1, 1, vec![[("scmeas".into(), structure(1, 1, vec![channel]))].into()]);
     let mut dataset = Dataset { title: String::new(), sample_rate: 4., channel_names: vec![], values: vec![],
         units: vec![], metadata: Default::default() };
-    read_channels(&mut dataset, &BTreeMap::new(), &slm, false).unwrap();
+    read_channels(&mut dataset, &BTreeMap::new(), &slm, false, false).unwrap();
     let curves = stored_curves(Path::new("lag-only.vna"), &slm, &dataset, &AtomicBool::new(false)).unwrap();
     assert_eq!(curves.len(), 1);
     assert_eq!(curves[0].trace, TraceKind::AutoCorrelation);

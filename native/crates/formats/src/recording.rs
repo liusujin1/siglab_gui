@@ -497,7 +497,9 @@ pub fn load_recording_range(path:&Path,start:u64,end:u64,cancel:&AtomicBool,
     progress:&mut impl FnMut(u64,u64))->Result<Dataset> {
     let reader=RecordingReader::open_cancellable(path,cancel)?;
     if end>reader.total_samples{return Err(Error::Invalid("Range exceeds recording sample count".into()));}
-    load_range(reader,start,end,cancel,progress)
+    let mut dataset = load_range(reader,start,end,cancel,progress)?;
+    dataset.metadata.insert("recording_explicit_range".into(), true.into());
+    Ok(dataset)
 }
 fn load_range(mut reader:RecordingReader,start:u64,end:u64,cancel:&AtomicBool,
     progress:&mut impl FnMut(u64,u64))->Result<Dataset> {

@@ -7,6 +7,8 @@ use vna_core::{analysis::AnalysisOptions, coupling::{Evaluation, Model}, logs, t
 
 const MAX_EXPANDED: u64 = 1024 * 1024 * 1024;
 const ENTRY: &str = "project.json";
+pub const MAX_STANDALONE_TABLES: usize = 64;
+pub const MAX_STANDALONE_TABLE_CELLS: usize = 16_000_000;
 
 /// Embed an imported table and its provenance without serializing its shared raw
 /// dataset a second time. Loading reconnects that Arc to the dataset entry.
@@ -15,12 +17,13 @@ const ENTRY: &str = "project.json";
 pub struct ProjectImport(pub Arc<Imported>);
 impl Serialize for ProjectImport {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut out = serializer.serialize_struct("ProjectImport", 5)?;
+        let mut out = serializer.serialize_struct("ProjectImport", 5 + usize::from(self.0.options.is_some()))?;
         out.serialize_field("kind", &self.0.kind)?;
         out.serialize_field("source", &self.0.source)?;
         out.serialize_field("table", &self.0.table)?;
         out.serialize_field("curves", &self.0.curves)?;
         out.serialize_field("warnings", &self.0.warnings)?;
+        if let Some(options) = &self.0.options { out.serialize_field("options", options)?; }
         out.end()
     }
 }
@@ -67,8 +70,36 @@ pub struct DatasetEntry {
     pub vna_curves: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub archived_spectra: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_curve_ids: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_vna: Option<Arc<crate::recorded_vna::RecordedSpectra>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TableEntry {
+    pub id: u64,
+    pub source: PathBuf,
+    pub imported: ProjectImport,
+    pub notes: String,
+    pub readme: Option<Arc<crate::text::ConditionReadme>>,
+    pub plot: [Vec<u64>; 2],
+}
+
+impl TableEntry {
+    pub fn cell_count(&self) -> usize {
+        let table = &self.imported.0.table;
+        table.rows.len().saturating_mul(table.headers.len())
+    }
+
+    pub fn title(&self) -> String {
+        let file = self.source.file_name().unwrap_or(self.source.as_os_str()).to_string_lossy();
+        if crate::tables::is_workbook(&self.source) {
+            format!("{file} · {}", self.imported.0.table.name)
+        } else {
+            file.into_owned()
+        }
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Annotation { pub name: String, pub x: f64, pub y: f64 }
@@ -81,6 +112,10 @@ pub struct CurveStyle {
     pub palette_index: u8,
     pub width: u8,
     pub pattern: StrokePattern,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_rgba: Option<[u8; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_hundredths: Option<u16>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +152,35 @@ impl ViewHistory {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegendSize {
+    #[default]
+    Auto,
+    Hidden,
+    Small,
+    Normal,
+    Large,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlotAppearance {
+    pub show_grid: bool,
+    pub show_axis_labels: bool,
+    pub legend_size: LegendSize,
+}
+
+impl Default for PlotAppearance {
+    fn default() -> Self {
+        Self { show_grid: true, show_axis_labels: true, legend_size: LegendSize::Auto }
+    }
+}
+
+impl PlotAppearance {
+    fn is_default(&self) -> bool { *self == Self::default() }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlotView {
@@ -126,6 +190,8 @@ pub struct PlotView {
     pub annotations: Vec<Annotation>,
     pub markers: [Option<Annotation>; 2],
     pub tracking: bool,
+    #[serde(skip_serializing_if = "PlotAppearance::is_default")]
+    pub appearance: PlotAppearance,
     pub log_axes: [bool; 2],
     pub x_unit: vna_core::traces::XAxisUnit,
     pub xy_channel: Option<String>,
@@ -143,15 +209,20 @@ pub struct PlotView {
     pub vna_reference: Option<String>,
     pub legacy_window_correction: Option<bool>,
     pub legacy_display_units: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlays_visible: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vc_levels: Option<Vec<vna_core::vc::Level>>,
 }
 impl Default for PlotView {
     fn default() -> Self {
         Self { x: None, y: None, cursor: None, annotations: vec![], markers: [None, None], tracking: true,
-            log_axes: [false; 2], x_unit: Default::default(), history: ViewHistory::default(),
+            appearance: PlotAppearance::default(), log_axes: [false; 2], x_unit: Default::default(), history: ViewHistory::default(),
             xy_channel: None, xy_x_mode: ValueMode::Real, fft_channel_plane: false,
             curve_styles: Default::default(), curve_presentation: Default::default(), value_mode: None,
             channel_selection: None, integration_index: None, show_vna_spectra: false, vna_reference: None,
-            legacy_window_correction: None, legacy_display_units: false }
+            legacy_window_correction: None, legacy_display_units: false, overlays_visible: None,
+            vc_levels: None }
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -161,31 +232,47 @@ pub struct Display {
     pub bottom: TraceKind,
     pub value_mode: Option<ValueMode>,
     pub visible_channels: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub all_channels_hidden: bool,
     pub dark: bool,
     pub views: [PlotView; 2],
     pub overlays: vna_core::overlays::Store,
     pub vc_levels: Vec<vna_core::vc::Level>,
     pub integration_index: usize,
     pub single_plot: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub link_x_axes: bool,
 }
 impl Default for Display {
     fn default() -> Self {
         Self { top: TraceKind::Time, bottom: TraceKind::Psd, value_mode: None,
-            visible_channels: vec![], dark: false, views: Default::default(),
-            overlays: Default::default(), vc_levels: vec![], integration_index: 1, single_plot: false }
+            visible_channels: vec![], all_channels_hidden: false, dark: false, views: Default::default(),
+            overlays: Default::default(), vc_levels: vec![], integration_index: 1, single_plot: false,
+            link_x_axes: false }
     }
 }
 impl Display {
+    pub fn channel_visible(&self, name: &str) -> bool {
+        !self.all_channels_hidden && (self.visible_channels.is_empty() || self.visible_channels.iter().any(|visible| visible == name))
+    }
+
+    pub fn vc_levels_for_plot<'a>(&'a self, view: &'a PlotView) -> &'a [vna_core::vc::Level] {
+        view.vc_levels.as_deref().unwrap_or(&self.vc_levels)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !(1..=5).contains(&self.integration_index) {
             return Err(Error::Invalid("工程绘图的积分档位无效".into()));
         }
         self.overlays.validate()?;
-        if self.vc_levels.len() > 6
-            || self.vc_levels.iter().enumerate().any(|(i, v)| self.vc_levels[..i].contains(v)) {
-            return Err(Error::Invalid("Invalid project VC reference selection".into()));
+        for levels in std::iter::once(&self.vc_levels).chain(self.views.iter().filter_map(|view| view.vc_levels.as_ref())) {
+            if levels.len() > 6 || levels.iter().enumerate().any(|(i, v)| levels[..i].contains(v)) {
+                return Err(Error::Invalid("Invalid project VC reference selection".into()));
+            }
         }
-        if self.visible_channels.len() > 256 { return Err(Error::Invalid("Too many displayed channels".into())); }
+        if self.visible_channels.len() > 256 || (self.all_channels_hidden && !self.visible_channels.is_empty()) {
+            return Err(Error::Invalid("Invalid project channel visibility".into()));
+        }
         for view in &self.views {
             if view.xy_channel.as_ref().is_some_and(|name| !valid_curve_label(name))
                 || !matches!(view.xy_x_mode, ValueMode::Real | ValueMode::Mag | ValueMode::Imag) {
@@ -211,6 +298,7 @@ impl Display {
             }
             if view.curve_styles.len() > 1024 || view.curve_styles.iter().any(|(name, style)| {
                 name.trim().is_empty() || name.len() > 2048 || style.palette_index >= 8 || !(1..=4).contains(&style.width)
+                    || style.width_hundredths.is_some_and(|value| !(50..=500).contains(&value))
             }) {
                 return Err(Error::Invalid("工程中含有无效的曲线样式".into()));
             }
@@ -227,6 +315,62 @@ impl Display {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LogSelection { pub source: String, pub options: logs::Options }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoundationSource {
+    Dataset(u64),
+    Archive(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundationSelection {
+    pub vibration_source: Option<FoundationSource>,
+    pub stiffness_source: Option<FoundationSource>,
+    pub vibration_channels: Vec<usize>,
+    pub response_channels: Vec<usize>,
+    pub reference_channel: usize,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct FoundationReport {
+    pub selection: FoundationSelection,
+    pub vibration: Vec<workspace::WorkspaceCurve>,
+    pub stiffness: Vec<workspace::WorkspaceCurve>,
+    pub coherence: Vec<workspace::WorkspaceCurve>,
+    pub warnings: Vec<String>,
+}
+
+impl FoundationReport {
+    pub fn curves(&self, trace: TraceKind) -> &[workspace::WorkspaceCurve] {
+        match trace {
+            TraceKind::ThirdOctave => &self.vibration,
+            TraceKind::DynamicStiffness => &self.stiffness,
+            TraceKind::Coherence => &self.coherence,
+            _ => &[],
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        let mut total = 0usize;
+        for (trace, unit) in [(TraceKind::ThirdOctave, "um/s"), (TraceKind::DynamicStiffness, "N/m"),
+            (TraceKind::Coherence, "1")] {
+            for curve in self.curves(trace) {
+                if curve.trace != trace || curve.unit != unit || !matches!(curve.data, workspace::CurveData::Real { .. })
+                    || !valid_curve_label(&curve.name) {
+                    return Err(Error::Invalid("工程地面振动结果的曲线无效".into()));
+                }
+                curve.data.validate()?;
+                total = total.saturating_add(curve.data.axis().len());
+            }
+        }
+        if total > 16_000_000 {
+            return Err(Error::Invalid("工程地面振动结果超出大小限制".into()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Document {
     pub format: String,
@@ -239,6 +383,10 @@ pub struct Document {
     pub datasets: Vec<DatasetEntry>,
     pub active_dataset: Option<u64>,
     pub imported: Option<ProjectImport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_table: Option<u64>,
     pub workspace: Arc<workspace::Document>,
     #[serde(default)]
     pub workspace_history: workspace::History,
@@ -248,11 +396,15 @@ pub struct Document {
     pub modal_results: ModalResults,
     pub workspace_upper: Vec<u64>,
     pub workspace_lower: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_derivation_ids: Vec<u64>,
     pub log_upper: Option<LogSelection>,
     pub log_lower: Option<LogSelection>,
     pub mimo_model: Option<Arc<Model>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mimo_result: Option<Arc<Evaluation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foundation_report: Option<Arc<FoundationReport>>,
     pub display: Display,
 }
 
@@ -347,6 +499,7 @@ impl ModalResults {
 impl Document {
     pub fn validate(&self) -> Result<()> {
         if self.format != "pythonvna-native-project" || self.version != 1 || self.datasets.len() > 64
+            || self.tables.len() > MAX_STANDALONE_TABLES
             || self.title.len() > 4096 || self.notes.len() > 1024 * 1024 {
             return Err(Error::Invalid("Unsupported or oversized native project".into()));
         }
@@ -367,6 +520,7 @@ impl Document {
         };
         check_curves(&self.workspace_upper)?;
         check_curves(&self.workspace_lower)?;
+        check_curves(&self.last_derivation_ids)?;
         let mut ids = HashSet::new();
         let mut total = 0usize;
         let mut total_recorded = 0usize;
@@ -377,7 +531,8 @@ impl Document {
             if let Some(readme) = &entry.readme { readme.validate()?; }
             let data = &entry.dataset;
             let count = data.values.first().map_or(0, Vec::len);
-            if count < 2 || count > 1_048_576 || data.values.len() != data.channel_names.len()
+            let archive_only = data.values.is_empty() && entry.recorded_vna.as_ref().is_some_and(|archive| archive.has_spectra());
+            if (!archive_only && (count < 2 || data.values.len() != data.channel_names.len())) || count > 1_048_576
                 || data.channel_names.is_empty() || data.channel_names.len() > 256
                 || count.saturating_mul(data.channel_names.len()) > 8_000_000
                 || !data.sample_rate.is_finite() || data.sample_rate <= 0.
@@ -410,6 +565,11 @@ impl Document {
             check_curves(&entry.attached_lower)?;
             check_curves(&entry.vna_curves)?;
             check_curves(&entry.archived_spectra)?;
+            if entry.source_curve_ids.len() > 1024
+                || entry.source_curve_ids.iter().collect::<HashSet<_>>().len() != entry.source_curve_ids.len()
+                || entry.source_curve_ids.iter().any(|&id| id == 0 || id >= self.workspace.next_id) {
+                return Err(Error::Invalid("工程中的原始曲线标识无效".into()));
+            }
         }
         if self.active_dataset.map_or(false, |id| !ids.contains(&id)) {
             return Err(Error::Invalid("Project active dataset does not exist".into()));
@@ -418,11 +578,28 @@ impl Document {
             if source.0.dataset.is_some() { return Err(Error::Invalid("Project current table must not duplicate a dataset".into())); }
             source.validate()?;
         }
+        let mut table_ids = HashSet::new();
+        let mut table_cells = 0usize;
+        for entry in &self.tables {
+            table_cells = table_cells.saturating_add(entry.cell_count());
+            if entry.id == 0 || entry.id == u64::MAX || !table_ids.insert(entry.id)
+                || entry.notes.len() > 1024 * 1024 || entry.imported.0.dataset.is_some()
+                || table_cells > MAX_STANDALONE_TABLE_CELLS {
+                return Err(Error::Invalid("工程的独立表格标识或大小无效".into()));
+            }
+            entry.imported.validate()?;
+            if let Some(readme) = &entry.readme { readme.validate()?; }
+            for plot in &entry.plot { check_curves(plot)?; }
+        }
+        if self.active_table.is_some_and(|id| !table_ids.contains(&id) || self.active_dataset.is_some() || self.imported.is_some()) {
+            return Err(Error::Invalid("工程活动表格不存在或与活动数据集冲突".into()));
+        }
         if let Some(model) = &self.mimo_model { model.validate()?; }
         if let Some(result) = &self.mimo_result {
             result.validate(self.mimo_model.as_deref()
                 .ok_or_else(|| Error::Invalid("工程中缺少与校核结果对应的耦合模型".into()))?)?;
         }
+        if let Some(report) = &self.foundation_report { report.validate()?; }
         for log in [&self.log_upper, &self.log_lower].into_iter().flatten() {
             let source = self.workspace.log_sources.get(&log.source).ok_or_else(|| Error::Invalid("Project log source is missing".into()))?;
             if log.options.start == 0 || log.options.end.map_or(false, |end| end < log.options.start || end > source.rows)
@@ -480,10 +657,7 @@ pub fn save(path: &Path, document: &Document, cancel: Arc<AtomicBool>) -> Result
         let mut zip = zip::ZipWriter::new(file);
         zip.start_file(ENTRY, zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated))
             .map_err(format_error)?;
-        let mut output = std::io::BufWriter::new(Cancellable { inner: &mut zip, cancel: cancel.clone(), bytes: 0 });
-        serde_json::to_writer(&mut output, document)?;
-        output.flush()?;
-        drop(output);
+        write_json(&mut zip, document, cancel.clone())?;
         zip.finish().map_err(format_error)?;
         if cancel.load(Ordering::Relaxed) { return Err(Error::Invalid("Project save cancelled".into())); }
         Ok(())
@@ -496,7 +670,18 @@ pub fn load(path: &Path, cancel: Arc<AtomicBool>) -> Result<Document> {
     if entry.name() != ENTRY || entry.size() > MAX_EXPANDED {
         return Err(Error::Invalid("Unsupported/oversized project archive".into()));
     }
-    let input = Cancellable { inner: entry, cancel: cancel.clone(), bytes: 0 };
+    read_json(entry, cancel)
+}
+
+pub fn write_json(output: impl Write, document: &Document, cancel: Arc<AtomicBool>) -> Result<()> {
+    let mut output = std::io::BufWriter::new(Cancellable { inner: output, cancel, bytes: 0 });
+    serde_json::to_writer(&mut output, document)?;
+    output.flush()?;
+    Ok(())
+}
+
+pub fn read_json(input: impl Read, cancel: Arc<AtomicBool>) -> Result<Document> {
+    let input = Cancellable { inner: input, cancel: cancel.clone(), bytes: 0 };
     let document: Document = serde_json::from_reader(BufReader::new(input))?;
     if cancel.load(Ordering::Relaxed) { return Err(Error::Invalid("Project load cancelled".into())); }
     document.validate()?;
@@ -509,8 +694,10 @@ mod tests {
     fn document() -> Document {
         Document { format: "pythonvna-native-project".into(), version: 1, title: "分析工程".into(),
             session: SessionConfig::default(), notes: "中文工况".into(), readme: None, datasets: vec![], active_dataset: None,
+            tables: vec![], active_table: None,
             imported: None, workspace: Arc::new(workspace::Document::default()), workspace_upper: vec![],
-            workspace_lower: vec![], log_upper: None, log_lower: None, mimo_model: None, mimo_result: None, display: Display::default(),
+            workspace_lower: vec![], last_derivation_ids: vec![], log_upper: None, log_lower: None, mimo_model: None, mimo_result: None,
+            foundation_report: None, display: Display::default(),
             workspace_history: Default::default(), modal_draft: None, modal_results: Default::default() }
     }
     #[test]
@@ -558,17 +745,33 @@ mod tests {
             "参考传感器 [V]".into(), 1, &vna_core::ground::RealCurve {
                 x: vec![1., 2., 3.], y: vec![-20., f64::NAN, 40.] }).unwrap();
         original.display.vc_levels = vec![vna_core::vc::Level::B, vna_core::vc::Level::C];
+        original.display.views[0].vc_levels = Some(vec![]);
+        original.display.link_x_axes = true;
+        original.display.all_channels_hidden = true;
         save(&path, &original, Arc::new(AtomicBool::new(false))).unwrap();
         let restored = load(&path, Arc::new(AtomicBool::new(false))).unwrap();
         assert_eq!(restored.display.vc_levels, original.display.vc_levels);
+        assert!(restored.display.vc_levels_for_plot(&restored.display.views[0]).is_empty());
+        assert_eq!(restored.display.vc_levels_for_plot(&restored.display.views[1]), original.display.vc_levels);
         let capture = &restored.display.overlays.slots[1][0];
         assert_eq!(capture.y, vec![Some(-20.), None, Some(40.)]);
         assert!(restored.display.overlays.enabled);
+        assert!(restored.display.link_x_axes);
+        assert!(restored.display.all_channels_hidden);
+        assert!(!restored.display.channel_visible("ai0"));
         let old: Display = serde_json::from_value(serde_json::json!({
             "top": "time", "bottom": "psd", "dark": false
         })).unwrap();
         assert!(old.overlays.slots.iter().all(Vec::is_empty));
         assert!(old.vc_levels.is_empty());
+        assert!(!old.link_x_axes);
+        assert!(old.channel_visible("ai0"));
+        original.display.visible_channels.push("ai0".into());
+        assert!(original.validate().is_err());
+        original.display.visible_channels.clear();
+        original.display.views[1].vc_levels = Some(vec![vna_core::vc::Level::A; 2]);
+        assert!(original.validate().is_err());
+        original.display.views[1].vc_levels = None;
         original.display.vc_levels.push(vna_core::vc::Level::B);
         assert!(original.validate().is_err());
     }

@@ -44,11 +44,12 @@ enum GifEvent {
 }
 
 #[derive(Clone)]
-struct Scene {
-    shape: Shape,
-    camera: Camera,
-    amplitude: f64,
-    original: bool,
+pub struct Scene {
+    pub shape: Shape,
+    pub camera: Camera,
+    pub amplitude: f64,
+    pub original: bool,
+    pub labels: bool,
 }
 enum Source {
     Identified(Arc<Input>, Arc<Identification>),
@@ -115,7 +116,7 @@ unsafe fn segment(dc:HDC,a:[f64;2],b:[f64;2]){
 }
 
 unsafe fn draw_scene(dc: HDC, canvas: RECT, dpi: i32, shape: &Shape, camera: &Camera,
-    show_original: bool, phase: f64, amplitude: f64) {
+    show_original: bool, show_labels: bool, phase: f64, amplitude: f64) {
     let scale = |value: i32| value * dpi / 96;
     let saved = SaveDC(dc);
     if saved == 0 { return; }
@@ -149,7 +150,9 @@ unsafe fn draw_scene(dc: HDC, canvas: RECT, dpi: i32, shape: &Shape, camera: &Ca
             let x = x.round() as i32;
             let y = y.round() as i32;
             Ellipse(dc, x - point_radius, y - point_radius, x + point_radius, y + point_radius);
-            label(dc, x + scale(8), y - scale(10), &point.label, rgb(35, 46, 58));
+            if show_labels {
+                label(dc, x + scale(8), y - scale(10), &point.label, rgb(35, 46, 58));
+            }
         }
     }
     let (_, radius) = shape.center_radius();
@@ -220,8 +223,7 @@ fn encode_gif(path: &Path, width: u16, height: u16, count: usize, cancel: &Atomi
     })
 }
 
-fn write_gif(path: &Path, scene: &Scene, width: i32, height: i32, count: usize,
-    cancel: &AtomicBool, progress: impl FnMut(usize)) -> Result<()> {
+fn with_scene_bitmap(width: i32, height: i32, render: impl FnOnce(HDC, HBITMAP, RECT) -> Result<()>) -> Result<()> {
     unsafe {
         let screen = GetDC(0);
         if screen == 0 { return Err(std::io::Error::last_os_error().into()); }
@@ -237,25 +239,44 @@ fn write_gif(path: &Path, scene: &Scene, width: i32, height: i32, count: usize,
         let canvas = RECT { left: 0, top: 0, right: width, bottom: height };
         SetBkMode(dc, TRANSPARENT as i32);
         SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-        let result = encode_gif(path, width as u16, height as u16, count, cancel, |phase| {
-            let previous = SelectObject(dc, bitmap);
-            if previous == 0 { return Err(std::io::Error::last_os_error().into()); }
-            FillRect(dc, &canvas, GetStockObject(WHITE_BRUSH) as _);
-            draw_scene(dc, canvas, 96, &scene.shape, &scene.camera, scene.original, phase, scene.amplitude);
-            SelectObject(dc, previous);
-            crate::image_export::read_bitmap(dc, bitmap, width, height)
-        }, progress);
+        let result = render(dc, bitmap, canvas);
         DeleteObject(bitmap);
         DeleteDC(dc);
         result
     }
+}
+
+unsafe fn render_to_bitmap(dc: HDC, bitmap: HBITMAP, canvas: RECT, scene: &Scene, phase: f64) -> Result<()> {
+    let previous = SelectObject(dc, bitmap);
+    if previous == 0 { return Err(std::io::Error::last_os_error().into()); }
+    FillRect(dc, &canvas, GetStockObject(WHITE_BRUSH) as _);
+    draw_scene(dc, canvas, 96, &scene.shape, &scene.camera, scene.original, scene.labels, phase, scene.amplitude);
+    SelectObject(dc, previous);
+    Ok(())
+}
+
+pub(crate) fn write_scene_image(path: &Path, scene: &Scene, [width, height]: [i32; 2], phase: f64) -> Result<()> {
+    with_scene_bitmap(width, height, |dc, bitmap, canvas| unsafe {
+        render_to_bitmap(dc, bitmap, canvas, scene, phase)?;
+        crate::image_export::save_bitmap(dc, bitmap, width, height, path)
+    })
+}
+
+pub(crate) fn write_gif(path: &Path, scene: &Scene, width: i32, height: i32, count: usize,
+    cancel: &AtomicBool, progress: impl FnMut(usize)) -> Result<()> {
+    with_scene_bitmap(width, height, |dc, bitmap, canvas| {
+        encode_gif(path, width as u16, height as u16, count, cancel, |phase| unsafe {
+            render_to_bitmap(dc, bitmap, canvas, scene, phase)?;
+            crate::image_export::read_bitmap(dc, bitmap, width, height)
+        }, progress)
+    })
 }
 impl State {
     unsafe fn control(&self,id:usize)->HWND{GetDlgItem(self.hwnd,id as i32)}
     fn scale(&self,v:i32)->i32{v*self.dpi/96}
     fn scene(&self) -> Scene {
         Scene { shape: self.shape.clone(), camera: self.camera.clone(), amplitude: self.gain * self.source.amplitude_per_gain(),
-            original: self.original }
+            original: self.original, labels: true }
     }
     unsafe fn paint(&mut self){
         let mut ps=std::mem::zeroed();let target=BeginPaint(self.hwnd,&mut ps);
@@ -272,7 +293,7 @@ impl State {
         let top=self.scale(90);let footer=height-self.scale(30);
         let canvas=RECT{left:0,top,right:width,bottom:footer};
         SetDCBrushColor(dc,rgb(255,255,255));FillRect(dc,&canvas,GetStockObject(DC_BRUSH)as _);
-        draw_scene(dc, canvas, self.dpi, &self.shape, &self.camera, self.original, self.phase,
+        draw_scene(dc, canvas, self.dpi, &self.shape, &self.camera, self.original, true, self.phase,
             self.gain * self.source.amplitude_per_gain());
         label(dc,self.scale(14),footer+self.scale(5),&self.source.summary(self.mode),rgb(82,95,108));
         BitBlt(target,0,0,width,height,dc,0,0,SRCCOPY);
@@ -388,7 +409,7 @@ mod tests {
         let second = Point { label: "P2".into(), coordinates: [1., 0., 0.],
             displacement: [Complex64::new(1., 0.), Complex64::new(0., 1.), Complex64::default()] };
         let shape = Shape { points: vec![first, second], lines: vec![[0, 1]], frequency_hz: 25., preview_only: true };
-        let scene = Scene { camera: Camera::fit(&shape), shape, amplitude: 0.3, original: true };
+        let scene = Scene { camera: Camera::fit(&shape), shape, amplitude: 0.3, original: true, labels: true };
         let cancel = AtomicBool::new(false);
         write_gif(&path, &scene, 320, 200, 24, &cancel, |_| {}).unwrap();
         let bytes = std::fs::read(&path).unwrap();

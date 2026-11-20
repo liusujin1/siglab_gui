@@ -1,11 +1,12 @@
-use std::{ffi::c_void, path::PathBuf};
+use std::{ffi::{c_void, OsString}, os::windows::ffi::OsStringExt, path::PathBuf};
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
     OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
-use windows_sys::Win32::UI::Shell::{BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+use windows_sys::Win32::UI::Shell::{BIF_EDITBOX, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS};
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
@@ -113,11 +114,11 @@ pub fn pick_folder(title: &str) -> Option<PathBuf> {
         let initialized = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED as u32) >= 0;
         let title = wide(title);
         let bi = BrowseInfo {
-            owner: 0,
+            owner: GetActiveWindow(),
             root: std::ptr::null(),
             display: std::ptr::null_mut(),
             title: title.as_ptr(),
-            flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+            flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX,
             callback: None,
             parameter: 0,
             image: 0,
@@ -139,16 +140,16 @@ pub fn pick_folder(title: &str) -> Option<PathBuf> {
             return None;
         }
         let len = path.iter().position(|&c| c == 0).unwrap_or(0);
-        (len > 0).then(|| PathBuf::from(String::from_utf16_lossy(&path[..len])))
+        (len > 0).then(|| PathBuf::from(OsString::from_wide(&path[..len])))
     }
 }
 
 pub const DATA_FILTERS: &[(&str, &str)] = &[
-    ("全部支持数据", "*.vna;*.mat;*.h5;*.hdf5;*.npz;*.csv;*.txt;*.dat;*.sdm;*.xlsx;*.xls;*.json;*.par;*.sts;*.rpt;*.para"),
+    ("全部支持数据", "*.vna;*.mat;*.h5;*.hdf5;*.npz;*.csv;*.txt;*.dat;*.sdm;*.xlsx;*.xls;*.xlsb;*.ods;*.json;*.par;*.sts;*.rpt;*.para;*.zip;*.gz"),
     ("VNA / MAT (*.vna;*.mat)", "*.vna;*.mat"),
     ("HDF5 (*.h5;*.hdf5)", "*.h5;*.hdf5"),
-    ("表格 / 文本 / SDM / Excel", "*.csv;*.txt;*.dat;*.sdm;*.xlsx;*.xls;*.rpt;*.para"),
-    ("DASP 记录 (*.par;*.sts)", "*.par;*.sts"),
+    ("表格 / 文本 / SDM / Excel", "*.csv;*.txt;*.dat;*.sdm;*.xlsx;*.xls;*.xlsb;*.ods;*.rpt;*.para"),
+    ("连续记录和 DASP", "*.dat;*.zip;*.gz;*.par;*.sts;manifest.json"),
     ("NPZ / JSON (*.npz;*.json)", "*.npz;*.json"),
     ("所有文件 (*.*)", "*.*"),
 ];

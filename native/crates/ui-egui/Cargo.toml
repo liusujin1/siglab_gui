@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+clipboard-win = "=5.4.3"
 vna-core.workspace = true
 vna-formats.workspace = true
 vna-ui.workspace = true

@@ -1,6 +1,93 @@
 use vna_core::{ground::RealCurve, traces::{self, PowerDisplay, TraceKind, ValueMode},
     workspace::{CurveData, WorkspaceCurve}};
 
+pub fn live_curve(snapshot: &crate::runtime::Snapshot, channel: usize, kind: TraceKind, display: &PowerDisplay) -> RealCurve {
+    let empty = || RealCurve { x: vec![], y: vec![] };
+    let channel_config = |index| snapshot.session.ai_channels.iter()
+        .find(|config| snapshot.channels.get(index) == Some(&config.name));
+    let eu = channel_config(channel).map_or(1., |config| config.eu_per_volt());
+    let mode = display.mode;
+    let real = |value| traces::real_display_value(kind, mode, value);
+    if kind == TraceKind::Time {
+        let Some(values) = snapshot.time.get(channel) else { return empty(); };
+        let rate = snapshot.session.acquisition.sample_rate;
+        return RealCurve {
+            x: (0..values.len()).map(|index| index as f64 / rate).collect(),
+            y: values.iter().map(|value| real(value * eu)).collect(),
+        };
+    }
+    let Some(measurement) = &snapshot.measurement else { return empty(); };
+    let Some(raw) = measurement.time_data.get(channel).filter(|samples| !samples.is_empty()) else { return empty(); };
+    let rate = measurement.sample_rate;
+    let reference = measurement.channel_names.iter().position(|name| name == &snapshot.session.acquisition.reference_channel).unwrap_or(0);
+    let reference_eu = channel_config(reference).map_or(1., |config| config.eu_per_volt());
+    let transfer = if reference_eu != 0. { eu / reference_eu } else { f64::NAN };
+    let rbw = rate / raw.len() as f64;
+    let mut config = display.clone();
+    config.rbw_hz = rbw;
+    config.db_reference = channel_config(channel).map_or(1., |channel| channel.db_reference);
+    let axis = &measurement.frequencies;
+    let complex = |samples: &[num_complex::Complex64], scale| traces::spectral_curve(
+        kind, axis, &samples.iter().map(|sample| sample * scale).collect::<Vec<_>>(), &config,
+    );
+    match kind {
+        TraceKind::Psd | TraceKind::Autospectrum => {
+            let Some(power) = measurement.autospectrum.get(channel) else { return empty(); };
+            config.engineering_factor = eu;
+            if kind == TraceKind::Psd {
+                config.mode = match mode {
+                    ValueMode::Db => ValueMode::DbPerSqrtHz,
+                    ValueMode::Linear => ValueMode::LinearPerSqrtHz,
+                    ValueMode::Power => ValueMode::PowerPerHz,
+                    other => other,
+                };
+            }
+            RealCurve { x: axis.clone(), y: traces::power_display(axis, power, &config) }
+        }
+        TraceKind::Fft => measurement.fft.get(channel).map_or_else(empty, |values| complex(values, eu)),
+        TraceKind::Frf => measurement.frf.get(channel).map_or_else(empty, |values| complex(values, transfer)),
+        TraceKind::Coherence => measurement.coherence.get(channel)
+            .map_or_else(empty, |values| RealCurve { x: axis.clone(), y: values.clone() }),
+        TraceKind::CrossSpectrum if measurement.average_count > 0 => measurement.cross_spectrum.get(channel)
+            .map_or_else(empty, |values| complex(values, eu * reference_eu)),
+        TraceKind::AutoCorrelation | TraceKind::CrossCorrelation if measurement.average_count > 0 => {
+            let auto = kind == TraceKind::AutoCorrelation;
+            let Some(reference_data) = measurement.time_data.get(if auto { channel } else { reference })
+                .filter(|samples| !samples.is_empty()) else { return empty(); };
+            let (mut values, zero) = match vna_core::dsp::padded_correlation(measurement, channel, auto) {
+                Ok(Some(values)) => (values, raw.len() / 2),
+                Ok(None) => (traces::correlation(raw, reference_data).unwrap_or_default(), reference_data.len() - 1),
+                Err(_) => return empty(),
+            };
+            let scale = eu * if auto { eu } else { reference_eu };
+            values.iter_mut().for_each(|value| *value = real(*value * scale));
+            RealCurve { x: (0..values.len()).map(|index| (index as f64 - zero as f64) / rate).collect(), y: values }
+        }
+        TraceKind::ImpulseResponse => {
+            let Some(frf) = measurement.frf.get(channel) else { return empty(); };
+            let mut values = vna_core::dsp::inverse_real(frf, raw.len()).unwrap_or_default();
+            values.iter_mut().for_each(|value| *value = real(*value * transfer));
+            RealCurve { x: (0..values.len()).map(|index| index as f64 / rate).collect(), y: values }
+        }
+        TraceKind::Cumulative | TraceKind::ThirdOctave => {
+            let Some(power) = measurement.psd.get(channel) else { return empty(); };
+            let power: Vec<_> = power.iter().map(|value| value * eu * eu).collect();
+            if kind == TraceKind::Cumulative {
+                vna_core::ground::cumulative(axis, &power)
+            } else {
+                let unit = vna_core::units::physical(channel_config(channel).map_or("V", |config| &config.engineering_unit));
+                if unit.kind == vna_core::units::Kind::Force { return empty(); }
+                let si: Vec<_> = power.iter().map(|value| value * unit.scale.powi(2)).collect();
+                let acceleration = vna_core::units::acceleration_psd(&unit, axis, &si);
+                vna_core::ground::third_octave_velocity(axis, &acceleration, rbw)
+            }
+        }
+        TraceKind::DynamicStiffness => measurement.frf.get(channel)
+            .map_or_else(empty, |frf| vna_core::ground::dynamic_stiffness(axis, frf, eu, reference_eu)),
+        _ => empty(),
+    }
+}
+
 pub fn archived_scale(curve: &WorkspaceCurve, original_units: bool) -> f64 {
     if !original_units { return 1.; }
     curve.provenance.metadata.get("legacy_display_si_scale").and_then(serde_json::Value::as_f64)

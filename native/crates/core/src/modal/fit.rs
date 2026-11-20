@@ -6,6 +6,9 @@ use num_complex::Complex64;
 use serde::{Deserialize,Serialize};
 use std::{cell::{Cell,RefCell},f64::consts::PI,sync::atomic::AtomicBool};
 
+const MIN_DAMPING: f64 = 1e-5;
+const MAX_DAMPING: f64 = 0.5;
+
 pub struct LinearFit {
     pub coefficients:Vec<Vec<Complex64>>,
     pub reconstructed:Vec<Vec<Complex64>>,
@@ -14,7 +17,7 @@ pub fn lsfd(f:&[f64],receptance:&[Vec<Complex64>],frequencies:&[f64],damping:&[f
     let channels=receptance.first().map_or(0,Vec::len);let modes=frequencies.len();
     if channels==0||modes==0||modes>40||f.len()<modes+3||f.len()!=receptance.len()||modes!=damping.len()
         ||f.iter().any(|v|!v.is_finite()||*v<=0.)||f.windows(2).any(|v|v[1]<=v[0])
-        ||frequencies.iter().any(|v|!v.is_finite()||*v<=0.)||damping.iter().any(|v|!v.is_finite()||*v<=0.||*v>=0.5)
+        ||frequencies.iter().any(|v|!v.is_finite()||*v<=0.)||damping.iter().any(|v|!v.is_finite()||*v<=0.||*v>=MAX_DAMPING)
         ||receptance.iter().any(|row|row.len()!=channels||row.iter().any(|v|!v.re.is_finite()||!v.im.is_finite()))
         ||f.len().checked_mul(modes+2).map_or(true,|v|v>8_000_000) {
         return Err(Error::Invalid("LSFD 频率、阻尼或复数响应形状无效".into()));
@@ -136,7 +139,7 @@ pub fn fit_local(data:&Input,target:f64,cancel:&AtomicBool,progress:&mut impl Fn
 pub fn fit_selected(data:&Input,poles:&[Pole],cancel:&AtomicBool,progress:&mut impl FnMut(usize,&str))->Result<Identification> {
     data.validate()?;
     if poles.is_empty()||poles.len()>40||poles.iter().any(|p|!p.frequency_hz.is_finite()||p.frequency_hz<=data.frequency_hz[0]
-        ||p.frequency_hz>=*data.frequency_hz.last().unwrap()||!p.damping_ratio.is_finite()||p.damping_ratio<=1e-5||p.damping_ratio>=0.5) {
+        ||p.frequency_hz>=*data.frequency_hz.last().unwrap()||!p.damping_ratio.is_finite()||p.damping_ratio<=MIN_DAMPING||p.damping_ratio>=MAX_DAMPING) {
         return Err(Error::Invalid("没有有效的选中极点；请检查频段、最大阶次或手动选择".into()));
     }
     cancelled(cancel)?;
@@ -149,7 +152,9 @@ pub fn fit_selected(data:&Input,poles:&[Pole],cancel:&AtomicBool,progress:&mut i
         lower.push((f[0]*1.000001).max(pole.frequency_hz-width));
         upper.push((f[f.len()-1]*0.999999).min(pole.frequency_hz+width));
     }
-    lower.extend(std::iter::repeat(1e-5).take(n));upper.extend(std::iter::repeat(0.5).take(n));
+    // tanh can round to either endpoint. Keep returned modes valid as refit seeds.
+    lower.extend(std::iter::repeat(f64::from_bits(MIN_DAMPING.to_bits() + 1)).take(n));
+    upper.extend(std::iter::repeat(f64::from_bits(MAX_DAMPING.to_bits() - 1)).take(n));
     let initial:Vec<_>=poles.iter().map(|p|p.frequency_hz).chain(poles.iter().map(|p|p.damping_ratio)).collect();
     let parameters=DVector::from_iterator(2*n,initial.iter().enumerate().map(|(i,p)|{
         ((2.*(p-lower[i])/(upper[i]-lower[i])-1.).clamp(-0.999999,0.999999)).atanh()
@@ -185,6 +190,9 @@ pub fn fit_selected(data:&Input,poles:&[Pole],cancel:&AtomicBool,progress:&mut i
         let mut reasons=vec![];
         if !poles[i].stable{reasons.push("所选极点尚未连续稳定".to_string());}
         if !converged{reasons.push("非线性精修未收敛".into());}
+        if zeta <= MIN_DAMPING + 1e-10 || zeta >= MAX_DAMPING - 1e-10 {
+            reasons.push("阻尼拟合到达约束边界".into());
+        }
         if !data.measurements[data.driving_index].mass_warning.is_empty(){reasons.push(data.measurements[data.driving_index].mass_warning.clone());}
         if driver.re<=0.{reasons.push("驱动点系数非正，检查力/响应极性".into());}
         if driver.norm()<=(maximum*1e-3).max(f64::MIN_POSITIVE){reasons.push("驱动点接近该阶节点".into());}

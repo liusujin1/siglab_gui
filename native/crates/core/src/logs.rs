@@ -40,11 +40,41 @@ pub struct Options {
 impl Default for Options {
     fn default()->Self{Self{channels:vec![],group:0,start:1,end:None,demean:false}}
 }
+
+pub fn cursor_timestamp<'a>(source: &'a Source, options: &Options, axis: &[f64], x: f64) -> Option<&'a str> {
+    if axis.is_empty() || !x.is_finite() || source.raw_time_text.is_empty() { return None; }
+    let right = axis.partition_point(|&value| value < x).min(axis.len() - 1);
+    let left = right.saturating_sub(1);
+    let nearest = if (x - axis[left]).abs() <= (x - axis[right]).abs() { left } else { right };
+    selection_timestamp(source, options, nearest)
+}
+
+pub fn selection_timestamp<'a>(source: &'a Source, options: &Options, row: usize) -> Option<&'a str> {
+    let (start, end) = options.ordered_range(source.rows);
+    let index = start.checked_sub(1)?.checked_add(row)?;
+    if index >= end { return None; }
+    source.raw_time_text.get(index).map(String::as_str).filter(|value| !value.is_empty())
+}
+
+impl Options {
+    fn ordered_range(&self, rows: usize) -> (usize, usize) {
+        let end = self.end.unwrap_or(rows);
+        (self.start.min(end), self.start.max(end))
+    }
+
+    pub fn normalize_range(&mut self, rows: usize) {
+        let (start, end) = self.ordered_range(rows);
+        if self.start != start {
+            self.start = start;
+            self.end = Some(end);
+        }
+    }
+}
+
 pub fn select(source:&Source,curves:&[WorkspaceCurve],options:&Options,cancel:&AtomicBool)->Result<Vec<WorkspaceCurve>> {
     source.validate()?;
     let group=source.groups.get(options.group).ok_or_else(||Error::Invalid("请选择有效日志分组".into()))?;
-    let mut start=options.start;let mut end=options.end.unwrap_or(source.rows);
-    if start>end{std::mem::swap(&mut start,&mut end);}
+    let (start, end) = options.ordered_range(source.rows);
     if start==0||end>source.rows||options.channels.is_empty()
         ||options.channels.iter().any(|i|!group.indices.contains(i)) {
         return Err(Error::Invalid("日志样本范围或所选通道无效".into()));
@@ -92,5 +122,18 @@ mod tests {
         assert!(matches!(&rows[0].data,CurveData::Real{x,y}if x==&vec![2.,3.,4.]&&y==&vec![Some(-10.),None,Some(10.)]));
         assert!(matches!(&original.data,CurveData::Real{y,..}if y[0]==Some(10.)));
         assert!(select(&source,&[original],&Options{channels:vec![0],..Default::default()},&AtomicBool::new(true)).is_err());
+    }
+
+    #[test]
+    fn cursor_keeps_source_timestamp_for_gapped_and_reversed_selection() {
+        let source = Source {
+            file_name: "log".into(), headers: vec!["CH01".into()], groups: vec![], rows: 5, sample_axis: false,
+            raw_time_text: ["t0", "t1", "t2", "t3", "t4"].map(String::from).to_vec(),
+        };
+        let options = Options { start: 5, end: Some(3), ..Default::default() };
+        let axis = [2., 20., 21.];
+        assert_eq!(cursor_timestamp(&source, &options, &axis, 3.), Some("t2"));
+        assert_eq!(cursor_timestamp(&source, &options, &axis, 19.), Some("t3"));
+        assert_eq!(cursor_timestamp(&source, &options, &axis, 21.), Some("t4"));
     }
 }

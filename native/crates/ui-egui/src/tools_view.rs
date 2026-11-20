@@ -1,7 +1,11 @@
 use crate::{dialogs, theme::{self, Palette}};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::{Arc, Weak}};
 use vna_core::logs;
-use vna_formats::external_import::{FrfEncoding, Kind as ImportKind, Options as ImportOptions};
+use vna_formats::{
+    external_import::{self, FrfEncoding, Imported, Kind as ImportKind, Options as ImportOptions},
+    sdm::{self, Sampling},
+    tables::Table,
+};
 use vna_ui::runtime::{PlotSlot, Request, Runtime, Snapshot};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -17,8 +21,8 @@ pub struct ToolsViewState {
     // Table import state
     pub import_path: Option<PathBuf>,
     pub import_opts: ImportOptions,
-    pub sdm_sample_freq: f64,
-    pub sdm_update_rate: u32,
+    sdm_source: Option<Weak<Imported>>,
+    sdm_draft: Option<Sampling>,
     // Recording range
     pub rec_path: Option<PathBuf>,
     pub rec_start: u64,
@@ -34,8 +38,8 @@ impl Default for ToolsViewState {
             tab: ToolsTab::TableImport,
             import_path: None,
             import_opts: ImportOptions::default(),
-            sdm_sample_freq: 2560.0,
-            sdm_update_rate: 1,
+            sdm_source: None,
+            sdm_draft: None,
             rec_path: None,
             rec_start: 0,
             rec_end: 262_144,
@@ -64,6 +68,13 @@ pub fn render_tools_page(
         });
     });
 
+    if snapshot.busy {
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            ui.label(&snapshot.status);
+            if ui.button("取消").clicked() { runtime.request(Request::Stop); }
+        });
+    }
     ui.add_space(8.0);
 
     match state.tab {
@@ -84,24 +95,26 @@ fn render_table_import(
 ) {
     theme::card_frame(p).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            if theme::primary_button(ui, "选择表格 / Excel / SDM 文件", p).clicked() {
+            if ui.add_enabled(!snapshot.busy, egui::Button::new("选择表格或 SDM 文件")).clicked() {
                 if let Some(path) = dialogs::open_file(
                     "选择表格/Excel/SDM 文件",
                     &[
-                        ("表格与 SDM (*.csv;*.txt;*.dat;*.xlsx;*.xls;*.sdm;*.rpt;*.para)", "*.csv;*.txt;*.dat;*.xlsx;*.xls;*.sdm;*.rpt;*.para"),
+                        ("表格与 SDM", "*.csv;*.txt;*.dat;*.xlsx;*.xls;*.xlsb;*.ods;*.sdm;*.rpt;*.para"),
                         ("所有文件 (*.*)", "*.*"),
                     ],
                 ) {
                     state.import_path = Some(path.clone());
-                    state.import_opts.value_columns.clear();
+                    state.import_opts = ImportOptions::default();
                     runtime.request(Request::InspectImport { path, sheet: None });
                 }
             }
-            if snapshot.imported.is_some() {
-                if ui.button("导出当前原始表格为 Excel").clicked() {
-                    if let Some(path) = dialogs::save_file("导出 Excel 表格", "exported_table.xlsx", "xlsx", &[("Excel (*.xlsx)", "*.xlsx")]) {
-                        runtime.request(Request::ExportImportedTable { path });
-                    }
+            let export = snapshot.imported.as_ref().map_or_else(
+                || "导出已导入的表格".into(),
+                |current| format!("导出已导入的表格 · {}", current.table.name),
+            );
+            if ui.add_enabled(snapshot.imported.is_some() && !snapshot.busy, egui::Button::new(export)).clicked() {
+                if let Some(path) = dialogs::save_file("导出 Excel 表格", "exported_table.xlsx", "xlsx", &[("Excel (*.xlsx)", "*.xlsx")]) {
+                    runtime.request(Request::ExportImportedTable { path });
                 }
             }
             if let Some(path) = &state.import_path {
@@ -111,42 +124,62 @@ fn render_table_import(
 
         ui.add_space(8.0);
 
-        if let Some(table) = &snapshot.import_preview {
-            ui.horizontal_wrapped(|ui| {
-                if !snapshot.import_sheets.is_empty() {
-                    let cur_sheet = state
-                        .import_opts
-                        .sheet
-                        .clone()
-                        .unwrap_or_else(|| snapshot.import_sheets[0].clone());
+        let preview_is_current = state.import_path.is_some() && snapshot.import_preview_source == state.import_path;
+        let mut changed_sheet = false;
+        if preview_is_current && !snapshot.import_sheets.is_empty() {
+            let current = state.import_opts.sheet.as_ref().unwrap_or(&snapshot.import_sheets[0]).clone();
+            ui.add_enabled_ui(!snapshot.busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("工作表:");
+                    let mut selected = None;
                     egui::ComboBox::from_id_source("imp_sheet")
-                        .selected_text(&cur_sheet)
+                        .selected_text(&current)
                         .show_ui(ui, |ui| {
                             for sh in &snapshot.import_sheets {
-                                if ui.selectable_label(cur_sheet == *sh, sh).clicked() {
-                                    state.import_opts.sheet = Some(sh.clone());
-                                    if let Some(path) = state.import_path.clone() {
-                                        runtime.request(Request::InspectImport { path, sheet: Some(sh.clone()) });
-                                    }
+                                if ui.selectable_label(&current == sh, sh).clicked()
+                                    && (&current != sh || snapshot.import_preview.is_none()) {
+                                    selected = Some(sh.clone());
                                 }
                             }
                         });
-                }
+                    if let Some((sheet, path)) = selected.zip(state.import_path.clone()) {
+                        changed_sheet = true;
+                        state.import_opts.sheet = Some(sheet.clone());
+                        state.import_opts.axis_column = None;
+                        state.import_opts.infer_axis = true;
+                        state.import_opts.value_columns.clear();
+                        runtime.request(Request::InspectImport { path, sheet: Some(sheet) });
+                    }
+                });
+            });
+        }
 
+        if preview_is_current && snapshot.import_preview.is_none() && !snapshot.busy && !changed_sheet {
+            if ui.button("重新读取预览").clicked() {
+                if let Some(path) = state.import_path.clone() {
+                    runtime.request(Request::InspectImport { path, sheet: state.import_opts.sheet.clone() });
+                }
+            }
+        }
+
+        if let Some(table) = snapshot.import_preview.as_ref().filter(|table| {
+            preview_is_current && !changed_sheet
+                && state.import_opts.sheet.as_ref().map_or(true, |sheet| &table.name == sheet)
+        }) {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("类型:");
+                const KINDS: [(ImportKind, &str); 6] = [
+                    (ImportKind::Auto, "自动识别"), (ImportKind::Time, "时域数据"),
+                    (ImportKind::Psd, "PSD 功率谱密度"), (ImportKind::Frf, "FRF 传递函数"),
+                    (ImportKind::Xy, "普通 XY"), (ImportKind::Log, "传感器日志"),
+                ];
+                let label = KINDS.iter().find(|(kind, _)| *kind == state.import_opts.kind)
+                    .map_or("自动识别", |(_, label)| *label);
                 egui::ComboBox::from_id_source("imp_kind")
-                    .selected_text(format!("{:?}", state.import_opts.kind))
+                    .selected_text(label)
                     .width(96.0)
                     .show_ui(ui, |ui| {
-                        for (k, l) in [
-                            (ImportKind::Auto, "自动识别"),
-                            (ImportKind::Time, "时域数据"),
-                            (ImportKind::Psd, "PSD 功率谱"),
-                            (ImportKind::Frf, "FRF 传递函数"),
-                            (ImportKind::Xy, "普通 XY"),
-                            (ImportKind::Log, "传感器日志"),
-                        ] {
+                        for (k, l) in KINDS {
                             ui.selectable_value(&mut state.import_opts.kind, k, l);
                         }
                     });
@@ -171,9 +204,13 @@ fn render_table_import(
             });
 
             ui.add_space(6.0);
+            render_axis_picker(ui, &mut state.import_opts, table);
+            let (_, axis) = external_import::infer_columns(table, &state.import_opts);
+            state.import_opts.value_columns.retain(|index| Some(*index) != axis);
             ui.horizontal_wrapped(|ui| {
                 ui.strong("选择数据列（空表示全部）:");
                 for (idx, header) in table.headers.iter().enumerate() {
+                    if Some(idx) == axis { continue; }
                     let mut selected = state.import_opts.value_columns.contains(&idx);
                     if ui.selectable_label(selected, format!("[{idx}] {header}")).clicked() {
                         selected = !selected;
@@ -188,7 +225,7 @@ fn render_table_import(
 
             ui.add_space(6.0);
             if let Some(path) = state.import_path.clone() {
-                if theme::primary_button(ui, "按以上配置导入数据集 / 工作区", p).clicked() {
+                if ui.add_enabled(!snapshot.busy, egui::Button::new("按当前配置导入")).clicked() {
                     runtime.request(Request::Import {
                         path,
                         options: state.import_opts.clone(),
@@ -199,7 +236,7 @@ fn render_table_import(
 
             ui.add_space(8.0);
             ui.label(egui::RichText::new(format!("数据预览（共 {} 列 × {} 行，显示前 25 行）", table.headers.len(), table.rows.len())).color(p.muted_text));
-            egui::ScrollArea::both().max_height(290.0).show(ui, |ui| {
+            egui::ScrollArea::both().max_width(ui.available_width()).max_height(290.0).show(ui, |ui| {
                 egui::Grid::new("imp_preview_table").striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
                     for h in &table.headers {
                         ui.strong(h);
@@ -220,27 +257,60 @@ fn render_table_import(
                     }
                 });
             });
-        } else {
-            ui.label(egui::RichText::new("点击「选择表格 / Excel / SDM 文件」预览表头与行数据，支持中文 GB18030/UTF-16 文本与多工作表 Excel。").color(p.muted_text));
         }
+        render_sdm_sampling(ui, state, snapshot, runtime);
+    });
+}
 
-        // SDM live rate override for currently active dataset
-        if let Some(active_id) = snapshot.active_dataset {
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.strong("已打开 SDM 采样率修正:");
-                ui.add(egui::DragValue::new(&mut state.sdm_sample_freq).prefix("采样率 ").suffix(" Hz").clamp_range(1.0..=1e6));
-                ui.add(egui::DragValue::new(&mut state.sdm_update_rate).prefix("更新倍率 ").clamp_range(1..=1000));
-                if ui.button("应用到当前 SDM 数据集").clicked() {
-                    runtime.request(Request::AdjustSdm {
-                        id: active_id,
-                        sampling: vna_formats::sdm::Sampling {
-                            sample_frequency_hz: state.sdm_sample_freq,
-                            update_rate: state.sdm_update_rate,
-                        },
-                    });
-                }
-            });
+fn render_axis_picker(ui: &mut egui::Ui, options: &mut ImportOptions, table: &Table) {
+    let sample_index_allowed = external_import::infer_columns(table, options).0 == ImportKind::Time;
+    if !sample_index_allowed && options.axis_column.is_none() { options.infer_axis = true; }
+    let (_, inferred_axis) = external_import::infer_columns(table, options);
+    let label = if let Some(header) = inferred_axis.and_then(|index| table.headers.get(index)) {
+        if options.infer_axis { format!("自动 · {header}") } else { header.clone() }
+    } else if options.infer_axis { "自动识别".into() }
+    else { "按采样率生成".into() };
+    let mut selection = (options.axis_column, options.infer_axis);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("横轴");
+        egui::ComboBox::from_id_source("import-axis").selected_text(label).show_ui(ui, |ui| {
+            ui.selectable_value(&mut selection, (None, true), "自动识别");
+            if sample_index_allowed {
+                ui.selectable_value(&mut selection, (None, false), "按采样率生成");
+            }
+            for (index, header) in table.headers.iter().enumerate() {
+                ui.selectable_value(&mut selection, (Some(index), false), header);
+            }
+        });
+    });
+    (options.axis_column, options.infer_axis) = selection;
+}
+
+fn render_sdm_sampling(ui: &mut egui::Ui, state: &mut ToolsViewState, snapshot: &Snapshot, runtime: &Runtime) {
+    let active = snapshot.active_dataset.zip(snapshot.imported.as_ref())
+        .and_then(|(id, imported)| Some((id, imported, sdm::automatic_sampling(&imported.table)?)));
+    let Some((id, imported, automatic)) = active else {
+        state.sdm_source = None;
+        state.sdm_draft = None;
+        return;
+    };
+    let source = Arc::downgrade(imported);
+    if !state.sdm_source.as_ref().is_some_and(|previous| previous.ptr_eq(&source)) {
+        state.sdm_source = Some(source);
+        state.sdm_draft = Some(imported.table.metadata.get("sdm_sampling")
+            .and_then(|text| serde_json::from_str(text).ok()).unwrap_or(automatic));
+    }
+    let Some(sampling) = &mut state.sdm_draft else { return };
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("当前 SDM 采样");
+        ui.add(egui::DragValue::new(&mut sampling.sample_frequency_hz).prefix("采样频率 ").suffix(" Hz"));
+        ui.add(egui::DragValue::new(&mut sampling.update_rate).prefix("更新倍率 "));
+        if ui.button("恢复文件值").clicked() { *sampling = automatic; }
+        let rate = sampling.effective_rate();
+        if let Ok(rate) = rate.as_ref() { ui.label(format!("实际采样率 {rate:.6} Hz")); }
+        if ui.add_enabled(!snapshot.busy && rate.is_ok(), egui::Button::new("应用并重算")).clicked() {
+            runtime.request(Request::AdjustSdm { id, sampling: *sampling });
         }
     });
 }
@@ -324,38 +394,51 @@ fn render_log_groups(
         if state.selected_log_key.is_empty() || !snapshot.workspace.log_sources.contains_key(&state.selected_log_key) {
             if let Some(first) = snapshot.workspace.log_sources.keys().next() {
                 state.selected_log_key = first.clone();
+                state.log_opts = log_defaults(&snapshot.workspace.log_sources[first]);
             }
         }
-        let Some(source) = snapshot.workspace.log_sources.get(&state.selected_log_key) else {
-            return;
-        };
 
         ui.horizontal_wrapped(|ui| {
             ui.label("日志数据源:");
+            let selected_name = snapshot.workspace.log_sources.get(&state.selected_log_key)
+                .map_or("", |source| source.file_name.as_str());
             egui::ComboBox::from_id_source("log_src_combo")
-                .selected_text(&source.file_name)
+                .selected_text(selected_name)
                 .show_ui(ui, |ui| {
                     for (key, src) in &snapshot.workspace.log_sources {
                         if ui.selectable_value(&mut state.selected_log_key, key.clone(), &src.file_name).changed() {
-                            state.log_opts = logs::Options::default();
+                            state.log_opts = log_defaults(src);
                         }
                     }
                 });
+            for (plot, label) in [(&snapshot.log_upper, "读取上图设置"), (&snapshot.log_lower, "读取下图设置")] {
+                if let Some(plot) = plot {
+                    if ui.button(label).clicked() {
+                        state.selected_log_key.clone_from(&plot.source);
+                        state.log_opts = plot.options.clone();
+                    }
+                }
+            }
+        });
 
-            if !source.groups.is_empty() {
-                let g_idx = state.log_opts.group.min(source.groups.len() - 1);
+        let Some(source) = snapshot.workspace.log_sources.get(&state.selected_log_key) else { return };
+        if state.log_opts.group >= source.groups.len() {
+            state.log_opts = log_defaults(source);
+        }
+        if let Some(current) = source.groups.get(state.log_opts.group) {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("通道分组:");
                 egui::ComboBox::from_id_source("log_grp_combo")
-                    .selected_text(&source.groups[g_idx].name)
+                    .selected_text(&current.name)
                     .show_ui(ui, |ui| {
                         for (idx, g) in source.groups.iter().enumerate() {
                             if ui.selectable_value(&mut state.log_opts.group, idx, &g.name).changed() {
-                                state.log_opts.channels.clear();
+                                state.log_opts.channels.clone_from(&g.indices);
                             }
                         }
                     });
-            }
-        });
+            });
+        }
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -394,7 +477,7 @@ fn render_log_groups(
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(!state.log_opts.channels.is_empty(), |ui| {
+                ui.add_enabled_ui(!snapshot.busy && !state.log_opts.channels.is_empty(), |ui| {
                     if theme::primary_button(ui, "投送到上图", p).clicked() {
                         runtime.request(Request::PlotLog {
                             source: state.selected_log_key.clone(),
@@ -417,16 +500,23 @@ fn render_log_groups(
     });
 }
 
+fn log_defaults(source: &logs::Source) -> logs::Options {
+    logs::Options { channels: source.groups.first().map_or_else(Vec::new, |group| group.indices.clone()), ..Default::default() }
+}
+
 fn render_batch_readme(ui: &mut egui::Ui, snapshot: &Snapshot, p: Palette) {
     ui.columns(2, |cols| {
         cols[0].vertical(|ui| {
             theme::card_frame(p).show(ui, |ui| {
-                theme::section_title(ui, "批量导入结果报告", None, p);
+                let title = if snapshot.load_report.as_ref().is_some_and(|report| report.refreshing) {
+                    "刷新结果报告"
+                } else { "批量导入结果报告" };
+                theme::section_title(ui, title, None, p);
                 ui.add_space(6.0);
                 if let Some(rep) = &snapshot.load_report {
                     ui.label(egui::RichText::new(rep.summary()).strong().color(p.accent));
                     ui.add_space(4.0);
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_source("load-results").max_height(360.0).show(ui, |ui| {
                         for item in &rep.outcomes {
                             ui.horizontal(|ui| {
                                 let name = item.path.file_name().unwrap_or_default().to_string_lossy();
@@ -459,7 +549,7 @@ fn render_batch_readme(ui: &mut egui::Ui, snapshot: &Snapshot, p: Palette) {
                     }
                     ui.add_space(4.0);
                     let mut text = readme.text.clone();
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_source("condition-readme").max_height(360.0).show(ui, |ui| {
                         ui.add(egui::TextEdit::multiline(&mut text).desired_width(f32::INFINITY).interactive(false));
                     });
                 } else {

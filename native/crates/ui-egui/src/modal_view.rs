@@ -6,17 +6,23 @@ use crate::{
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use egui_plot::{Corner, Legend, Line, LineStyle, MarkerShape, Plot, PlotPoints, Points};
 use num_complex::Complex64;
-use std::{collections::BTreeSet, f64::consts::PI};
+use std::{collections::BTreeSet, f64::consts::{PI, TAU}, path::Path, sync::{Arc, Weak}};
 use vna_core::{
     modal::{
         candidates::{Curve as CandidateCurve, Method as CandidateMethod, Request as CandidateRequest, Settings as CandidateSettings},
         shape::{self, Camera, Shape},
         Measurement, Request as ModalRequest, Settings as ModalSettings,
     },
-    traces::TraceKind,
-    workspace::CurveData,
+    Error, Result,
+};
+use vna_formats::{
+    modal::{Document as ModalDocument, PreviewPlayback, PreviewResult, PreviewViews, ResponseQuantity, SingleFrequencyPreview},
+    point_map::{self, Row as GeometryPoint},
+    project::ModalDraft,
 };
 use vna_ui::runtime::{Request, Runtime, Snapshot};
+
+const AMPLITUDE_PER_GAIN: f64 = 0.2 / 3.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ModalVisualTab {
@@ -29,17 +35,7 @@ pub enum ModalVisualTab {
 #[derive(Clone)]
 pub struct ModalRow {
     pub enabled: bool,
-    pub point: String,
-    pub coords: [f64; 3],
-    pub axis: usize,
-    pub response_unit: String,
-    pub force_unit: String,
-    pub response_factor: f64,
-    pub force_factor: f64,
-    pub curve_id: Option<u64>,
-    pub label: String,
-    pub frequency_hz: Vec<f64>,
-    pub values: Vec<Option<Complex64>>,
+    pub measurement: Measurement,
 }
 
 pub struct ModalViewState {
@@ -57,12 +53,27 @@ pub struct ModalViewState {
     pub visual_tab: ModalVisualTab,
     pub recon_channel: usize,
     pub recon_phase: bool,
+    recon_quantity: ResponseQuantity,
     pub preview_shape: Option<Shape>,
     pub camera: Camera,
+    skeleton: Option<Shape>,
+    skeleton_camera: Option<Camera>,
+    showing_skeleton: bool,
+    has_mode_camera: bool,
+    geometry_points: Vec<GeometryPoint>,
+    single_frequency: Option<SingleFrequencyPreview>,
+    preview_result: Option<PreviewResult>,
+    last_document: Option<Weak<ModalDocument>>,
+    pending_identification: Option<ModalRequest>,
+    fit_stale: bool,
+    candidates_stale: bool,
+    local_stale: bool,
+    last_candidates: Option<Weak<vna_core::modal::candidates::SearchResult>>,
     pub playing: bool,
     pub phase: f64,
     pub speed: f64,
     pub amplitude: f64,
+    gif_frames: usize,
     pub show_undeformed: bool,
     pub show_labels: bool,
     pub last_result_ptr: usize,
@@ -86,6 +97,7 @@ impl Default for ModalViewState {
             visual_tab: ModalVisualTab::Shape3D,
             recon_channel: 0,
             recon_phase: false,
+            recon_quantity: ResponseQuantity::Acceleration,
             preview_shape: None,
             camera: Camera {
                 center: [0.0; 3],
@@ -97,10 +109,24 @@ impl Default for ModalViewState {
                 zoom: 1.0,
                 legacy_projection: false,
             },
+            skeleton: None,
+            skeleton_camera: None,
+            showing_skeleton: true,
+            has_mode_camera: false,
+            geometry_points: Vec::new(),
+            single_frequency: None,
+            preview_result: None,
+            last_document: None,
+            pending_identification: None,
+            fit_stale: false,
+            candidates_stale: false,
+            local_stale: false,
+            last_candidates: None,
             playing: true,
             phase: 0.0,
             speed: 1.0,
-            amplitude: 0.28,
+            amplitude: PreviewPlayback::default().gain,
+            gif_frames: PreviewPlayback::default().gif_frames,
             show_undeformed: true,
             show_labels: true,
             last_result_ptr: 0,
@@ -110,6 +136,10 @@ impl Default for ModalViewState {
 }
 
 impl ModalViewState {
+    pub(crate) fn result_is_stale(&self) -> bool {
+        self.fit_stale
+    }
+
     pub fn load_demo_plate(&mut self) {
         let mut points = Vec::new();
         let mut lines = Vec::new();
@@ -145,98 +175,289 @@ impl ModalViewState {
             frequency_hz: 42.6,
             preview_only: true,
         };
-        self.camera = Camera::fit_animation(&demo, self.amplitude);
+        self.single_frequency = None;
+        self.preview_result = None;
+        self.camera = Camera::fit_animation(&demo, self.amplitude * AMPLITUDE_PER_GAIN);
+        self.has_mode_camera = true;
         self.preview_shape = Some(demo);
+        self.showing_skeleton = false;
         self.playing = true;
         self.visual_tab = ModalVisualTab::Shape3D;
     }
 
     pub fn load_from_workspace(&mut self, snapshot: &Snapshot) -> usize {
-        self.rows.clear();
-        let mut idx = 0usize;
-        for curve in &snapshot.workspace.curves {
-            if curve.trace != TraceKind::Frf {
-                continue;
-            }
-            let CurveData::Complex { x, y } = &curve.data else { continue };
-            let (resp_unit, force_unit) = if let Some((r, f)) = curve.unit.split_once('/') {
-                (r.trim().to_string(), f.trim().to_string())
-            } else {
-                ("m/s^2".to_string(), "N".to_string())
-            };
-            let gx = (idx % 4) as f64;
-            let gy = (idx / 4) as f64;
-            self.rows.push(ModalRow {
-                enabled: true,
-                point: format!("P{}", idx + 1),
-                coords: [gx, gy, 0.0],
-                axis: 2,
-                response_unit: if resp_unit.is_empty() { "m/s^2".into() } else { resp_unit },
-                force_unit: if force_unit.is_empty() { "N".into() } else { force_unit },
-                response_factor: 1.0,
-                force_factor: 1.0,
-                curve_id: Some(curve.id),
-                label: curve.name.clone(),
-                frequency_hz: x.clone(),
-                values: y.clone(),
-            });
-            idx += 1;
-        }
+        let measurements = vna_ui::modal_inputs::workspace_measurements(&snapshot.workspace.curves);
+        if measurements.is_empty() { return 0; }
+        self.rows = measurements.into_iter().map(|measurement| ModalRow { enabled: true, measurement }).collect();
         self.driving_index = 0;
         self.lines.clear();
+        self.geometry_points.clear();
+        self.reset_preview();
+        self.mark_input_changed();
         self.rebuild_skeleton(true);
         self.rows.len()
     }
 
     fn measurements(&self) -> (Vec<Measurement>, Vec<bool>) {
-        let mut ms = Vec::new();
-        let mut inc = Vec::new();
-        let force_axis = self.rows.get(self.driving_index).map(|r| r.axis);
-        for (i, r) in self.rows.iter().enumerate() {
-            ms.push(Measurement {
-                label: r.label.clone(),
-                file_name: "workspace".into(),
-                force_key: "ref".into(),
-                response_key: format!("ch{i}"),
-                point: r.point.clone(),
-                axis: r.axis,
-                coordinates: r.coords,
-                frequency_hz: r.frequency_hz.clone(),
-                values: r.values.clone(),
-                response_unit: r.response_unit.clone(),
-                force_unit: r.force_unit.clone(),
-                response_factor: r.response_factor,
-                force_factor: r.force_factor,
-                coherence: Vec::new(),
-                force_axis,
-                mass_warning: String::new(),
-            });
-            inc.push(r.enabled);
-        }
-        (ms, inc)
+        self.rows.iter().map(|row| (row.measurement.clone(), row.enabled)).unzip()
     }
 
     fn active_modal_request(&self) -> Option<ModalRequest> {
-        let (ms, inc) = self.measurements();
-        let active: Vec<_> = ms.into_iter().zip(inc).filter(|(_, e)| *e).map(|(m, _)| m).collect();
-        if active.is_empty() {
+        if !self.rows.get(self.driving_index)?.enabled {
             return None;
         }
-        let driving = self.driving_index.min(active.len() - 1);
+        let driving = self.rows[..self.driving_index].iter().filter(|row| row.enabled).count();
         Some(ModalRequest {
-            measurements: active,
+            measurements: self.rows.iter().filter(|row| row.enabled).map(|row| row.measurement.clone()).collect(),
             driving_index: driving,
             settings: self.settings.clone(),
             selected_poles: None,
         })
     }
 
-    pub fn rebuild_skeleton(&mut self, auto_fill_lines: bool) {
-        let (ms, inc) = self.measurements();
-        if ms.is_empty() {
-            return;
+    fn reset_preview(&mut self) {
+        self.preview_shape = None;
+        self.skeleton = None;
+        self.skeleton_camera = None;
+        self.has_mode_camera = false;
+        self.single_frequency = None;
+        self.preview_result = None;
+        self.showing_skeleton = true;
+    }
+
+    fn mark_input_changed(&mut self) {
+        self.candidates_stale = true;
+        self.mark_fit_changed();
+        self.drop_preview();
+    }
+
+    fn mark_fit_changed(&mut self) {
+        self.fit_stale = true;
+        self.local_stale = true;
+        self.pending_identification = None;
+        self.checked_modes_for_delete.clear();
+        self.selected_pole_indices.clear();
+        if self.preview_result.is_some() { self.drop_preview(); }
+    }
+
+    fn drop_preview(&mut self) {
+        self.single_frequency = None;
+        self.preview_result = None;
+        self.preview_shape = None;
+        self.showing_skeleton = true;
+    }
+
+    fn set_target_frequency(&mut self, frequency: f64) {
+        if self.target_freq_hz == frequency { return; }
+        self.target_freq_hz = frequency;
+        self.local_stale = true;
+        if self.single_frequency.is_some() || matches!(self.preview_result, Some(PreviewResult::Local)) {
+            self.drop_preview();
         }
-        if let Ok(skel) = Shape::from_skeleton(&ms, &inc, &self.lines) {
+    }
+
+    fn candidate_request(&self) -> CandidateRequest {
+        let mut settings = self.candidate_settings.clone();
+        settings.minimum_hz = self.settings.minimum_hz;
+        settings.maximum_hz = self.settings.maximum_hz;
+        let curves = self.rows.iter().filter(|row| row.enabled).map(|row| {
+            let m = &row.measurement;
+            CandidateCurve {
+                label: m.label.clone(), frequency_hz: m.frequency_hz.clone(),
+                values: m.values.iter().map(|value| value.map(|value| value * m.response_factor / m.force_factor)).collect(),
+            }
+        }).collect();
+        CandidateRequest { curves, settings }
+    }
+
+    fn geometry(&self) -> impl Iterator<Item = (&str, [f64; 3], bool)> {
+        self.geometry_points.iter().map(|row| (row.point.as_str(), row.coordinates, row.enabled))
+    }
+
+    fn playback(&self) -> PreviewPlayback {
+        PreviewPlayback {
+            gain: self.amplitude, gif_frames: self.gif_frames, phase_turns: (self.phase / TAU).rem_euclid(1.),
+            animate: self.playing, original: self.show_undeformed,
+        }
+    }
+
+    pub fn for_project(&self) -> Option<ModalDraft> {
+        if self.rows.is_empty() && self.geometry_points.is_empty() { return None; }
+        let (measurements, included) = self.measurements();
+        Some(ModalDraft {
+            measurements, included, driving: self.driving_index, settings: self.settings.clone(),
+            candidate_settings: self.candidate_settings.clone(),
+            lines: self.lines.iter().map(|[a, b]| format!("{a}\t{b}")).collect::<Vec<_>>().join("\n"),
+            camera: None,
+            preview_views: PreviewViews {
+                skeleton: self.skeleton_camera.clone(),
+                mode_shape: self.has_mode_camera.then(|| self.camera.clone()),
+                mode_selected: !self.showing_skeleton,
+                playback: Some(self.playback()),
+                single_frequency: self.single_frequency.clone(),
+                result_selection: self.preview_result.filter(|source| match source {
+                    PreviewResult::Fitted(_) => !self.fit_stale,
+                    PreviewResult::Local => !self.local_stale,
+                }),
+                playback_speed: Some(self.speed),
+                show_labels: Some(self.show_labels),
+            },
+            local_frequency_hz: Some(self.target_freq_hz),
+            geometry_points: self.geometry_points.clone(),
+        })
+    }
+
+    pub fn restore_project(&mut self, draft: Option<&ModalDraft>, snapshot: &Snapshot) {
+        *self = Self::default();
+        let Some(draft) = draft else { return };
+        self.restore(
+            &draft.measurements, &draft.included, draft.driving,
+            &draft.settings, &draft.candidate_settings, draft.local_frequency_hz,
+            draft.lines.lines().filter_map(|line| {
+                let (a, b) = if let Some(pair) = line.split_once('\t').or_else(|| line.split_once(','))
+                    .or_else(|| line.split_once('，')).or_else(|| line.split_once(';')) {
+                    pair
+                } else {
+                    let mut parts = line.split_whitespace();
+                    let a = parts.next()?;
+                    let b = parts.next()?;
+                    if parts.next().is_some() { return None; }
+                    (a, b)
+                };
+                Some([a.trim().into(), b.trim().into()])
+            }).collect(),
+            &draft.geometry_points, &draft.preview_views, draft.camera.as_ref(), snapshot,
+        );
+    }
+
+    fn restore(
+        &mut self, measurements: &[Measurement], included: &[bool], driving: usize,
+        settings: &ModalSettings, candidates: &CandidateSettings, local_frequency: Option<f64>,
+        lines: Vec<[String; 2]>, geometry: &[GeometryPoint], views: &PreviewViews,
+        legacy_camera: Option<&Camera>, snapshot: &Snapshot,
+    ) {
+        self.reset_preview();
+        self.rows = measurements.iter().cloned().zip(included.iter().copied())
+            .map(|(measurement, enabled)| ModalRow { measurement, enabled }).collect();
+        self.driving_index = driving;
+        self.settings = settings.clone();
+        self.candidate_settings = candidates.clone();
+        self.target_freq_hz = local_frequency.unwrap_or(20.);
+        self.lines = lines;
+        self.geometry_points = geometry.to_vec();
+        self.selected_mode = 0;
+        self.checked_modes_for_delete.clear();
+        self.selected_pole_indices.clear();
+        self.pending_identification = None;
+        self.visual_tab = ModalVisualTab::Shape3D;
+        self.rebuild_skeleton(false);
+        if let Some(playback) = views.playback {
+            self.amplitude = playback.gain;
+            self.gif_frames = playback.gif_frames;
+            self.phase = playback.phase_turns * TAU;
+            self.playing = playback.animate;
+            self.show_undeformed = playback.original;
+        }
+        self.speed = views.playback_speed.unwrap_or(1.);
+        self.show_labels = views.show_labels.unwrap_or(true);
+        self.skeleton_camera = views.skeleton.clone()
+            .or_else(|| legacy_camera.cloned().filter(|_| !views.mode_selected))
+            .or_else(|| self.skeleton_camera.take());
+        self.preview_shape = if let Some(preview) = &views.single_frequency {
+            self.single_frequency = Some(preview.clone());
+            Some(preview.shape.clone())
+        } else {
+            let default = if snapshot.modal_local.is_some() { PreviewResult::Local } else { PreviewResult::Fitted(0) };
+            let selection = views.result_selection.unwrap_or(default);
+            let shape = self.result_shape(snapshot, selection);
+            if shape.is_some() {
+                self.preview_result = Some(selection);
+                if let PreviewResult::Fitted(index) = selection {
+                    self.selected_mode = index;
+                }
+            }
+            shape
+        };
+        if let Some(shape) = &self.preview_shape {
+            self.camera = views.mode_shape.clone().or_else(|| legacy_camera.cloned().filter(|_| views.mode_selected))
+                .unwrap_or_else(|| Camera::fit_animation(shape, self.display_amplitude()));
+            self.has_mode_camera = true;
+        }
+        self.showing_skeleton = self.preview_shape.is_none() || (!views.mode_selected && self.skeleton.is_some());
+        self.last_local_ptr = snapshot.modal_local.as_ref().map_or(0, |result| Arc::as_ptr(result) as usize);
+        self.last_result_ptr = snapshot.modal_result.as_ref().map_or(0, |result| Arc::as_ptr(result) as usize);
+        self.fit_stale = snapshot.modal_result.as_ref().is_some_and(|result| result.is_historical());
+        self.last_candidates = snapshot.modal_candidates.as_ref().map(Arc::downgrade);
+    }
+
+    fn display_amplitude(&self) -> f64 {
+        self.amplitude * self.single_frequency.as_ref()
+            .map_or(AMPLITUDE_PER_GAIN, SingleFrequencyPreview::amplitude_per_gain)
+    }
+
+    fn result_shape(&self, snapshot: &Snapshot, source: PreviewResult) -> Option<Shape> {
+        let lines = |input: &vna_core::modal::Input| {
+            let points: BTreeSet<_> = input.measurements.iter().map(|measurement| measurement.point.to_uppercase()).collect();
+            self.lines.iter().filter(|[a, b]| points.contains(&a.to_uppercase()) && points.contains(&b.to_uppercase()))
+                .cloned().collect::<Vec<_>>()
+        };
+        match source {
+            PreviewResult::Local => {
+                let input = snapshot.modal_local_input.as_deref()?;
+                Shape::from_local(input, snapshot.modal_local.as_deref()?, &lines(input)).ok()
+            }
+            PreviewResult::Fitted(index) => {
+                let input = snapshot.modal_input.as_deref()?;
+                let mode = snapshot.modal_result.as_ref()?.modes.get(index)?;
+                Shape::from_mode(input, mode, &lines(input)).ok()
+            }
+        }
+    }
+
+    fn refresh_preview_lines(&mut self, snapshot: &Snapshot) {
+        if let Some(preview) = &mut self.single_frequency {
+            let points = &preview.shape.points;
+            let index = |name: &str| points.iter().position(|point| point.label.eq_ignore_ascii_case(name));
+            let mut edges = BTreeSet::new();
+            preview.shape.lines = self.lines.iter().filter_map(|[left, right]| {
+                let (left, right) = (index(left)?, index(right)?);
+                (left != right && edges.insert((left.min(right), left.max(right)))).then_some([left, right])
+            }).collect();
+            self.preview_shape = Some(preview.shape.clone());
+        } else if let Some(selection) = self.preview_result {
+            self.preview_shape = self.result_shape(snapshot, selection);
+        }
+    }
+
+    fn camera_mut(&mut self) -> &mut Camera {
+        if self.showing_skeleton {
+            self.skeleton_camera.get_or_insert_with(|| self.camera.clone())
+        } else {
+            &mut self.camera
+        }
+    }
+
+    fn export_scene(&self) -> Option<vna_ui::ModalShapeScene> {
+        let (shape, camera) = if self.showing_skeleton {
+            (self.skeleton.as_ref()?, self.skeleton_camera.as_ref()?)
+        } else {
+            (self.preview_shape.as_ref()?, &self.camera)
+        };
+        Some(vna_ui::ModalShapeScene {
+            shape: shape.clone(), camera: camera.clone(),
+            amplitude: if self.showing_skeleton { 0. } else { self.display_amplitude() },
+            original: self.show_undeformed && !self.showing_skeleton,
+            labels: self.show_labels,
+        })
+    }
+
+    fn build_skeleton(&self) -> Result<Shape> {
+        let rows = self.rows.iter().map(|row| (row.measurement.point.as_str(), row.measurement.coordinates, row.enabled));
+        Shape::from_skeleton_with_geometry(&[], &[], rows.chain(self.geometry()), &self.lines)
+    }
+
+    pub fn rebuild_skeleton(&mut self, auto_fill_lines: bool) {
+        if let Ok(skel) = self.build_skeleton() {
             if auto_fill_lines {
                 if let Ok(auto) = shape::infer_lines(&skel) {
                     for edge in auto {
@@ -246,44 +467,123 @@ impl ModalViewState {
                     }
                 }
             }
-            if let Ok(skel2) = Shape::from_skeleton(&ms, &inc, &self.lines) {
-                self.camera = Camera::fit(&skel2);
-                self.preview_shape = Some(skel2);
+            let updated = if auto_fill_lines { self.build_skeleton() } else { Ok(skel) };
+            if let Ok(skeleton) = updated {
+                self.skeleton_camera.get_or_insert_with(|| Camera::fit(&skeleton));
+                self.skeleton = Some(skeleton);
             }
+        } else {
+            self.skeleton = None;
         }
     }
 
-    fn sync_from_snapshot(&mut self, snapshot: &Snapshot) {
-        let ptr = snapshot.modal_result.as_ref().map_or(0, |r| std::sync::Arc::as_ptr(r) as usize);
-        if ptr != 0 && ptr != self.last_result_ptr {
+    pub fn sync_from_snapshot(&mut self, snapshot: &Snapshot) {
+        if let Some(document) = &snapshot.modal_document {
+            let identity = Arc::downgrade(document);
+            if !self.last_document.as_ref().is_some_and(|previous| previous.ptr_eq(&identity)) {
+                *self = Self::default();
+                self.restore(
+                    &document.measurements, &document.included, document.driving, &document.settings,
+                    &document.candidate_settings, document.local_frequency_hz, document.lines.clone(),
+                    &document.geometry_points, &document.preview_views, document.camera.as_ref(), snapshot,
+                );
+                self.last_document = Some(identity);
+            }
+        }
+        let ptr = snapshot.modal_result.as_ref().map_or(0, |r| Arc::as_ptr(r) as usize);
+        if ptr != self.last_result_ptr {
             self.last_result_ptr = ptr;
+            self.fit_stale = snapshot.modal_result.as_ref().is_some_and(|result| result.is_historical());
             self.selected_mode = 0;
             self.checked_modes_for_delete.clear();
             self.selected_pole_indices.clear();
-            self.select_mode_shape(snapshot, 0);
-        }
-        let lptr = snapshot.modal_local.as_ref().map_or(0, |r| std::sync::Arc::as_ptr(r) as usize);
-        if lptr != 0 && lptr != self.last_local_ptr {
-            self.last_local_ptr = lptr;
-            if let (Some(inp), Some(local)) = (&snapshot.modal_local_input, &snapshot.modal_local) {
-                if let Ok(s) = Shape::from_local(inp, local, &self.lines) {
-                    self.camera = Camera::fit_animation(&s, self.amplitude);
-                    self.preview_shape = Some(s);
-                    self.visual_tab = ModalVisualTab::Shape3D;
-                }
+            if ptr != 0 {
+                self.select_mode_shape(snapshot, 0);
+            } else if matches!(self.preview_result, Some(PreviewResult::Fitted(_))) {
+                self.preview_result = None;
+                self.preview_shape = None;
+                self.showing_skeleton = true;
             }
         }
+        let lptr = snapshot.modal_local.as_ref().map_or(0, |r| Arc::as_ptr(r) as usize);
+        if lptr != self.last_local_ptr {
+            self.last_local_ptr = lptr;
+            self.local_stale = false;
+            if let Some(shape) = self.result_shape(snapshot, PreviewResult::Local) {
+                self.set_result_shape(shape, PreviewResult::Local);
+                self.visual_tab = ModalVisualTab::Shape3D;
+            } else if matches!(self.preview_result, Some(PreviewResult::Local)) {
+                self.drop_preview();
+            }
+        }
+        let candidates = snapshot.modal_candidates.as_ref().map(Arc::downgrade);
+        if let Some(candidate) = &candidates {
+            if !self.last_candidates.as_ref().is_some_and(|old| old.ptr_eq(candidate)) {
+                self.candidates_stale = false;
+            }
+        }
+        self.last_candidates = candidates;
     }
 
     fn select_mode_shape(&mut self, snapshot: &Snapshot, index: usize) {
-        if let (Some(input), Some(result)) = (&snapshot.modal_input, &snapshot.modal_result) {
-            if let Some(mode) = result.modes.get(index) {
-                if let Ok(s) = Shape::from_mode(input, mode, &self.lines) {
-                    self.camera = Camera::fit_animation(&s, self.amplitude);
-                    self.preview_shape = Some(s);
-                }
-            }
+        let selection = PreviewResult::Fitted(index);
+        if let Some(shape) = self.result_shape(snapshot, selection) {
+            self.set_result_shape(shape, selection);
+        } else if matches!(self.preview_result, Some(PreviewResult::Fitted(_))) {
+            self.preview_result = None;
+            self.preview_shape = None;
+            self.showing_skeleton = true;
         }
+    }
+
+    fn set_result_shape(&mut self, shape: Shape, source: PreviewResult) {
+        self.single_frequency = None;
+        self.preview_result = Some(source);
+        if !self.has_mode_camera {
+            self.camera = Camera::fit_animation(&shape, self.display_amplitude());
+            self.has_mode_camera = true;
+        }
+        self.preview_shape = Some(shape);
+        self.showing_skeleton = false;
+    }
+
+    fn load_mapping(&mut self, path: &Path, snapshot: &Snapshot) -> Result<(usize, usize)> {
+        let (geometry, bound): (Vec<_>, Vec<_>) = point_map::load(path)?.into_iter().partition(GeometryPoint::is_geometry_only);
+        let workspace = vna_ui::modal_inputs::workspace_measurements(&snapshot.workspace.curves);
+        let existing;
+        let sources = if workspace.iter().any(|measurement| measurement.response_key.starts_with("ai")) {
+            &workspace
+        } else {
+            existing = self.measurements().0;
+            &existing
+        };
+        let (measurements, included, _) = point_map::bind(&bound, sources)?;
+        if measurements.len() > 256 {
+            return Err(Error::Invalid("模态识别最多支持 256 条测点响应".into()));
+        }
+        let previous_driver = self.rows.get(self.driving_index).map(|row| &row.measurement);
+        let driving = measurements.iter().enumerate().position(|(index, measurement)| included[index]
+            && previous_driver.is_some_and(|previous| previous.file_name == measurement.file_name
+                && previous.force_key == measurement.force_key && previous.response_key == measurement.response_key
+                && previous.axis == measurement.axis))
+            .or_else(|| included.iter().position(|&enabled| enabled)).unwrap_or(0);
+        let points: BTreeSet<_> = measurements.iter().map(|measurement| measurement.point.to_uppercase())
+            .chain(geometry.iter().map(|point| point.point.to_uppercase())).collect();
+        let mut lines = self.lines.clone();
+        lines.retain(|line| line.iter().all(|point| points.contains(&point.to_uppercase())));
+        if included.iter().any(|&enabled| enabled) || geometry.iter().any(|point| point.enabled) {
+            Shape::from_skeleton_with_geometry(&measurements, &included,
+                geometry.iter().map(|point| (point.point.as_str(), point.coordinates, point.enabled)), &lines)?;
+        }
+        self.rows = measurements.into_iter().zip(included)
+            .map(|(measurement, enabled)| ModalRow { measurement, enabled }).collect();
+        self.geometry_points = geometry;
+        self.driving_index = driving;
+        self.lines = lines;
+        self.reset_preview();
+        self.mark_input_changed();
+        self.rebuild_skeleton(true);
+        Ok((self.rows.len(), self.geometry_points.len()))
     }
 }
 
@@ -346,29 +646,34 @@ fn render_3d_canvas(ui: &mut egui::Ui, state: &mut ModalViewState, p: Palette, h
         gy += step;
     }
 
+    let amplitude = state.display_amplitude();
+    let camera = if state.showing_skeleton {
+        state.skeleton_camera.as_mut().unwrap_or(&mut state.camera)
+    } else { &mut state.camera };
     if response.dragged_by(egui::PointerButton::Primary) {
         let d = response.drag_delta();
-        state.camera.azimuth = (state.camera.azimuth - d.x as f64 * 0.55) % 360.0;
-        state.camera.elevation = (state.camera.elevation + d.y as f64 * 0.45).clamp(-89.0, 89.0);
+        camera.azimuth = (camera.azimuth - d.x as f64 * 0.55) % 360.0;
+        camera.elevation = (camera.elevation + d.y as f64 * 0.45).clamp(-89.0, 89.0);
     }
     if response.dragged_by(egui::PointerButton::Secondary) || response.dragged_by(egui::PointerButton::Middle) {
         let d = response.drag_delta();
-        state.camera.pan[0] += d.x as f64 / rect.width().max(1.0) as f64;
-        state.camera.pan[1] += d.y as f64 / rect.height().max(1.0) as f64;
+        camera.pan[0] += d.x as f64 / rect.width().max(1.0) as f64;
+        camera.pan[1] += d.y as f64 / rect.height().max(1.0) as f64;
     }
     if response.hovered() {
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        let scroll = ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta.y));
         if scroll.abs() > 0.1 {
             let factor = (1.0 + scroll as f64 * 0.002).clamp(0.7, 1.4);
-            state.camera.zoom = (state.camera.zoom * factor).clamp(0.2, 8.0);
+            camera.zoom = (camera.zoom * factor).clamp(0.2, 8.0);
         }
     }
 
-    let Some(shape) = &state.preview_shape else {
+    let shape = if state.showing_skeleton { &state.skeleton } else { &state.preview_shape };
+    let Some(shape) = shape else {
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "暂无三维骨架或振型\n点击左侧「从工作区载入 FRF」或「加载 3D 演示振型」",
+            "暂无三维骨架或振型",
             egui::FontId::proportional(14.0),
             p.muted_text,
         );
@@ -387,7 +692,7 @@ fn render_3d_canvas(ui: &mut egui::Ui, state: &mut ModalViewState, p: Palette, h
 
     let base_coords: Vec<[f64; 3]> = shape.points.iter().map(|pt| pt.coordinates).collect();
     if state.show_undeformed {
-        if let Ok(proj) = state.camera.project(&base_coords, w, h) {
+        if let Ok(proj) = camera.project(&base_coords, w, h) {
             let ghost_color = if p.dark {
                 Color32::from_rgba_unmultiplied(130, 165, 180, 70)
             } else {
@@ -402,12 +707,12 @@ fn render_3d_canvas(ui: &mut egui::Ui, state: &mut ModalViewState, p: Palette, h
     }
 
     let deformed = shape
-        .positions(state.phase, state.amplitude)
+        .positions(state.phase, amplitude)
         .unwrap_or_else(|_| base_coords.clone());
     let max_disp = shape.maximum_displacement().max(1e-12);
     let harmonic = Complex64::from_polar(1.0, state.phase);
 
-    if let Ok(proj) = state.camera.project(&deformed, w, h) {
+    if let Ok(proj) = camera.project(&deformed, w, h) {
         for &[a, b] in &shape.lines {
             if let (Some(pa), Some(pb)) = (proj.get(a).copied().flatten(), proj.get(b).copied().flatten()) {
                 let da = shape.points[a].displacement.iter().map(|c| (c * harmonic).re.abs()).fold(0.0, f64::hypot);
@@ -443,8 +748,8 @@ fn render_3d_canvas(ui: &mut egui::Ui, state: &mut ModalViewState, p: Palette, h
     let triad_cam = Camera {
         center: [0.0; 3],
         distance: 4.0,
-        azimuth: state.camera.azimuth,
-        elevation: state.camera.elevation,
+        azimuth: camera.azimuth,
+        elevation: camera.elevation,
         fov: 40.0,
         pan: [0.0; 2],
         zoom: 1.0,
@@ -469,7 +774,7 @@ fn render_3d_canvas(ui: &mut egui::Ui, state: &mut ModalViewState, p: Palette, h
 
     let hud = if shape.frequency_hz > 0.0 {
         format!(
-            "频率 {:.2} Hz · 相位 {:>3.0}° · 测点 {} · 骨架边 {} · 左键旋转 / 右键平移 / 滚轮缩放",
+            "{:.2} Hz · {:>3.0}° · {} 点 · {} 边",
             shape.frequency_hz,
             state.phase.to_degrees(),
             shape.points.len(),
@@ -477,7 +782,7 @@ fn render_3d_canvas(ui: &mut egui::Ui, state: &mut ModalViewState, p: Palette, h
         )
     } else {
         format!(
-            "三维测点骨架预览 · 测点 {} · 骨架边 {} · 左键旋转 / 右键平移 / 滚轮缩放",
+            "测点骨架 · {} 点 · {} 边",
             shape.points.len(),
             shape.lines.len()
         )
@@ -495,12 +800,30 @@ fn render_stability_diagram(
     ui: &mut egui::Ui,
     state: &mut ModalViewState,
     snapshot: &Snapshot,
-    runtime: &Runtime,
     p: Palette,
     height: f32,
 ) {
     let Some(res) = &snapshot.modal_result else {
-        ui.label(egui::RichText::new("执行 LSCF/LSFD 识别后将在此显示稳定图（频率 vs 模型阶次）。").color(p.muted_text));
+        if let Some(candidates) = &snapshot.modal_candidates {
+            ui.label(if state.candidates_stale || candidates.stale { "历史候选指标" } else { "候选指标" });
+            let frequencies = &candidates.frequency_hz;
+            let indicator: Vec<_> = candidates.indicator_db.iter().map(|value| value.unwrap_or(f64::NAN)).collect();
+            let segments = crate::plot::draw_segments(frequencies, &indicator, [false, false], 3000);
+            Plot::new("modal_candidate_indicator")
+                .height((height - 35.).max(190.))
+                .x_axis_label("频率 (Hz)").y_axis_label("候选指标 (dB)")
+                .show(ui, |plot| {
+                    for points in segments {
+                        plot.line(Line::new(PlotPoints::new(points)).color(p.accent));
+                    }
+                    for candidate in &candidates.candidates {
+                        plot.vline(egui_plot::VLine::new(candidate.frequency_hz)
+                            .color(p.warning).style(LineStyle::Dashed { length: 6. }));
+                    }
+                });
+        } else {
+            ui.label(egui::RichText::new("执行联合识别后显示稳定图。").color(p.muted_text));
+        }
         return;
     };
 
@@ -510,7 +833,7 @@ fn render_stability_diagram(
             res.poles.iter().filter(|pole| pole.stable).count(),
             state.selected_pole_indices.len()
         )).color(p.muted_text));
-        ui.add_enabled_ui(!state.selected_pole_indices.is_empty(), |ui| {
+        ui.add_enabled_ui(!snapshot.busy && !state.fit_stale && !state.selected_pole_indices.is_empty(), |ui| {
             if theme::primary_button(ui, "按选中极点手动拟合", p).clicked() {
                 if let Some(mut req) = state.active_modal_request() {
                     let poles: Vec<_> = state
@@ -519,7 +842,7 @@ fn render_stability_diagram(
                         .filter_map(|&idx| res.poles.get(idx).cloned())
                         .collect();
                     req.selected_poles = Some(poles);
-                    runtime.request(Request::Modal { request: req });
+                    state.pending_identification = Some(req);
                 }
             }
             if ui.small_button("清空勾选").clicked() {
@@ -588,7 +911,7 @@ fn render_stability_diagram(
             }
         });
 
-    if let Some([fx, oy]) = clicked {
+    if let Some([fx, oy]) = clicked.filter(|_| !snapshot.busy && !state.fit_stale) {
         if let Some((best_idx, _)) = res.poles.iter().enumerate().min_by(|(_, a), (_, b)| {
             let da = ((a.frequency_hz - fx) / fx.abs().max(1.0)).hypot((a.order as f64 - oy) * 0.05);
             let db = ((b.frequency_hz - fx) / fx.abs().max(1.0)).hypot((b.order as f64 - oy) * 0.05);
@@ -672,6 +995,7 @@ fn render_reconstruction_plot(
     ui: &mut egui::Ui,
     state: &mut ModalViewState,
     snapshot: &Snapshot,
+    runtime: &Runtime,
     p: Palette,
     height: f32,
 ) {
@@ -708,6 +1032,19 @@ fn render_reconstruction_plot(
             });
         ui.selectable_value(&mut state.recon_phase, false, "幅值 (dB)");
         ui.selectable_value(&mut state.recon_phase, true, "相位 (°)");
+        egui::ComboBox::from_id_source("modal_recon_quantity")
+            .selected_text(state.recon_quantity.unit()).show_ui(ui, |ui| {
+                for quantity in ResponseQuantity::ALL {
+                    ui.selectable_value(&mut state.recon_quantity, quantity, quantity.unit());
+                }
+            });
+        if ui.add_enabled(!snapshot.busy && !state.fit_stale && res.reconstructed.is_some(), egui::Button::new("导出复数 CSV")).clicked() {
+            if let Some(path) = dialogs::save_file("导出实测和重构 FRF", "modal-reconstruction.csv", "csv", dialogs::CSV_FILTERS) {
+                runtime.request(Request::ExportModalReconstruction {
+                    path, channel: state.recon_channel, quantity: state.recon_quantity, expected: res.clone(),
+                });
+            }
+        }
         if let Some(errs) = &res.channel_errors {
             if let Some(&err) = errs.get(state.recon_channel) {
                 theme::pill_badge(ui, &format!("通道拟合误差 {:.2}%", err * 100.0), p.accent_soft, p.accent);
@@ -716,7 +1053,8 @@ fn render_reconstruction_plot(
     });
     ui.add_space(4.0);
 
-    let eval_y = |c: Complex64, phase_mode: bool| -> f64 {
+    let eval_y = |f: f64, c: Complex64, phase_mode: bool| -> f64 {
+        let c = state.recon_quantity.convert(f, c);
         if phase_mode {
             c.arg().to_degrees()
         } else {
@@ -728,7 +1066,7 @@ fn render_reconstruction_plot(
         .frequency_hz
         .iter()
         .zip(&res.measured)
-        .map(|(&f, row)| [f, eval_y(row[ch], state.recon_phase)])
+        .map(|(&f, row)| [f, eval_y(f, row[ch], state.recon_phase)])
         .collect();
     let recon_pts: Vec<[f64; 2]> = res
         .reconstructed
@@ -737,7 +1075,7 @@ fn render_reconstruction_plot(
             res.frequency_hz
                 .iter()
                 .zip(rec)
-                .map(|(&f, row)| [f, eval_y(row[ch], state.recon_phase)])
+                .map(|(&f, row)| [f, eval_y(f, row[ch], state.recon_phase)])
                 .collect()
         })
         .unwrap_or_default();
@@ -745,7 +1083,7 @@ fn render_reconstruction_plot(
     Plot::new("modal_recon_plot")
         .height((height - 40.0).max(240.0))
         .x_axis_label("频率 (Hz)")
-        .y_axis_label(if state.recon_phase { "相位 (°)" } else { "柔度幅值 (dB)" })
+        .y_axis_label(if state.recon_phase { "相位 (°)".into() } else { format!("幅值 (dB re 1 {})", state.recon_quantity.unit()) })
         .legend(Legend::default().position(Corner::RightTop))
         .show(ui, |plot_ui| {
             plot_ui.line(Line::new(PlotPoints::new(meas_pts)).name("实测 FRF").color(p.accent).width(1.9));
@@ -761,6 +1099,67 @@ fn render_reconstruction_plot(
         });
 }
 
+fn render_fit_settings(ui: &mut egui::Ui, state: &mut ModalViewState) {
+    let mut changed = false;
+    ui.menu_button("拟合质量参数", |ui| {
+        let settings = &mut state.settings;
+        for (label, value, low, high) in [
+            ("频率稳定容差", &mut settings.frequency_tolerance, 0.000001, 0.999999),
+            ("阻尼稳定容差", &mut settings.damping_tolerance, 0.000001, 0.999999),
+            ("振型 MAC 下限", &mut settings.mac_tolerance, 0.000001, 1.),
+            ("拟合误差上限", &mut settings.maximum_fit_error, 0.000001, 0.999999),
+            ("振型复杂度上限", &mut settings.maximum_complexity, 0.000001, 0.999999),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                changed |= ui.add(egui::DragValue::new(value).speed(0.001).clamp_range(low..=high)).changed();
+            });
+        }
+    });
+    if changed { state.mark_fit_changed(); }
+
+    let before = state.candidate_settings.clone();
+    ui.menu_button("候选搜索参数", |ui| {
+        let settings = &mut state.candidate_settings;
+        for (label, value, limit) in [
+            ("峰值突出度 dB", &mut settings.prominence_db, 100.),
+            ("最小间距 Hz", &mut settings.minimum_spacing_hz, 50000.),
+            ("相对间距", &mut settings.relative_spacing, 1.),
+            ("分段宽度 Hz", &mut settings.band_width_hz, 50000.),
+            ("分段重叠比例", &mut settings.band_overlap, 0.7999),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                ui.add(egui::DragValue::new(value).speed(0.01).clamp_range(0.0..=limit));
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label("候选数量");
+            ui.add(egui::DragValue::new(&mut settings.maximum_candidates).clamp_range(1..=200));
+        });
+        ui.horizontal(|ui| {
+            ui.label("极点最大阶次");
+            if ui.add(egui::DragValue::new(&mut settings.maximum_order).speed(2).clamp_range(6..=40)).changed() {
+                settings.maximum_order -= settings.maximum_order % 2;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("稳定阶数");
+            ui.add(egui::DragValue::new(&mut settings.stable_orders).clamp_range(3..=10));
+        });
+        for (label, value) in [
+            ("频率稳定容差", &mut settings.frequency_tolerance),
+            ("阻尼稳定容差", &mut settings.damping_tolerance),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                ui.add(egui::DragValue::new(value).speed(0.001).clamp_range(0.000001..=0.999999));
+            });
+        }
+    });
+    state.candidates_stale |= before != state.candidate_settings;
+}
+
 pub fn render_modal_page(
     ui: &mut egui::Ui,
     state: &mut ModalViewState,
@@ -769,17 +1168,29 @@ pub fn render_modal_page(
     p: Palette,
     status_toast: &mut Option<String>,
 ) {
-    state.sync_from_snapshot(snapshot);
-
+    if snapshot.busy {
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            ui.label(&snapshot.status);
+            if ui.button("取消").clicked() {
+                runtime.request(Request::Stop);
+            }
+        });
+    }
+    if state.fit_stale && snapshot.modal_result.is_some() {
+        ui.colored_label(p.warning, "历史识别结果仅供比较，请重新识别后导出。");
+    }
     ui.columns(2, |cols| {
         // LEFT COLUMN
         cols[0].vertical(|ui| {
-            egui::ScrollArea::vertical().id_source("modal_left_scroll").show(ui, |ui| {
+            egui::ScrollArea::both().id_source("modal_left_scroll")
+                .max_width(ui.available_width()).max_height(ui.available_height())
+                .auto_shrink([false, false]).show(ui, |ui| {
                 theme::card_frame(p).show(ui, |ui| {
-                    theme::section_title(ui, "模态输入与测点映射", Some("LSCF / LSFD 联合识别 · 候选搜索 · 局部拟合"), p);
+                    theme::section_title(ui, "模态输入与测点映射", None, p);
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        if theme::primary_button(ui, "从工作区载入 FRF", p).clicked() {
+                        if ui.add_enabled(!snapshot.busy, egui::Button::new("从工作区载入 FRF").fill(p.accent_soft)).clicked() {
                             let count = state.load_from_workspace(snapshot);
                             *status_toast = Some(if count > 0 {
                                 format!("已从曲线工作区载入 {count} 条复数 FRF")
@@ -787,36 +1198,28 @@ pub fn render_modal_page(
                                 "当前曲线工作区没有复数 FRF，可先在分析页加入 FRF 或体验演示振型".into()
                             });
                         }
-                        if ui.button("加载 3D 演示振型").clicked() {
+                        if ui.add_enabled(!snapshot.busy, egui::Button::new("加载 3D 演示振型")).clicked() {
                             state.load_demo_plate();
+                            state.fit_stale = true;
+                            state.candidates_stale = true;
+                            state.local_stale = true;
                             *status_toast = Some("已加载 5×3 悬臂板复数模态演示".into());
                         }
-                        if ui.button("导入 PointMap").clicked() {
-                            if let Some(path) = dialogs::open_file("导入测点映射", &[("CSV/Excel (*.csv;*.xlsx;*.xls)", "*.csv;*.xlsx;*.xls")]) {
-                                match vna_formats::point_map::load(&path) {
-                                    Ok(map_rows) => {
-                                        let (ms, _) = state.measurements();
-                                        if let Ok((bound, inc, _)) = vna_formats::point_map::bind(&map_rows, &ms) {
-                                            for (dst, (m, en)) in state.rows.iter_mut().zip(bound.into_iter().zip(inc)) {
-                                                dst.point = m.point;
-                                                dst.coords = m.coordinates;
-                                                dst.axis = m.axis;
-                                                dst.response_factor = m.response_factor;
-                                                dst.enabled = en;
-                                            }
-                                            state.rebuild_skeleton(true);
-                                            *status_toast = Some("已应用 PointMap 测点映射".into());
-                                        }
-                                    }
-                                    Err(e) => *status_toast = Some(format!("导入 PointMap 失败：{e}")),
-                                }
+                        if ui.add_enabled(!snapshot.busy, egui::Button::new("导入 PointMap")).clicked() {
+                            if let Some(path) = dialogs::open_file("导入测点映射", &[("CSV/Excel (*.csv;*.xlsx)", "*.csv;*.xlsx")]) {
+                                *status_toast = Some(match state.load_mapping(&path, snapshot) {
+                                    Ok((mapped, geometry)) => format!("已绑定 {mapped} 条 FRF，保留 {geometry} 个骨架测点"),
+                                    Err(error) => format!("导入 PointMap 失败：{error}"),
+                                });
                             }
                         }
-                        if !state.rows.is_empty() && ui.button("导出 PointMap").clicked() {
+                        if (!state.rows.is_empty() || !state.geometry_points.is_empty()) && ui.button("导出 PointMap").clicked() {
                             if let Some(path) = dialogs::save_file("导出测点映射", "point_map.csv", "csv", &[("CSV (*.csv)", "*.csv"), ("Excel (*.xlsx)", "*.xlsx")]) {
                                 let (ms, inc) = state.measurements();
-                                let res = vna_formats::point_map::from_measurements(&ms, &inc)
-                                    .and_then(|rows| vna_formats::point_map::save(&path, &rows));
+                                let res = point_map::from_measurements(&ms, &inc).and_then(|mut rows| {
+                                    rows.extend(state.geometry_points.iter().cloned());
+                                    point_map::save(&path, &rows)
+                                });
                                 *status_toast = Some(match res {
                                     Ok(()) => format!("已导出 PointMap：{}", path.display()),
                                     Err(e) => format!("导出失败：{e}"),
@@ -828,7 +1231,16 @@ pub fn render_modal_page(
                                 runtime.request(Request::LoadModalSession { path });
                             }
                         }
-                        if ui.button("导出汇总 CSV").clicked() {
+                        if ui.add_enabled(!snapshot.busy && (!state.rows.is_empty() || !state.geometry_points.is_empty()),
+                            egui::Button::new("保存 .vnamodal")).clicked() {
+                            if let Some(path) = dialogs::save_file("保存模态会话", "modal-session.vnamodal", "vnamodal", dialogs::MODAL_FILTERS) {
+                                if let Some(draft) = state.for_project() {
+                                    runtime.request(Request::SaveModalSession { path, draft, lines: state.lines.clone() });
+                                }
+                            }
+                        }
+                        if ui.add_enabled(!snapshot.busy && !state.fit_stale && snapshot.modal_result.as_ref().is_some_and(|result| !result.modes.is_empty()),
+                            egui::Button::new("导出汇总 CSV")).clicked() {
                             if let Some(path) = dialogs::save_file("导出模态汇总", "modal_summary.csv", "csv", dialogs::CSV_FILTERS) {
                                 runtime.request(Request::SaveModalResult { path });
                             }
@@ -837,6 +1249,9 @@ pub fn render_modal_page(
 
                     ui.add_space(6.0);
                     theme::soft_panel_frame(p).show(ui, |ui| {
+                        ui.set_enabled(!snapshot.busy);
+                        let band_before = (state.settings.minimum_hz, state.settings.maximum_hz);
+                        let order_before = (state.settings.maximum_order, state.settings.stable_orders);
                         ui.horizontal_wrapped(|ui| {
                             ui.label("频段 Hz:");
                             ui.add(egui::DragValue::new(&mut state.settings.minimum_hz).speed(0.5).clamp_range(0.0..=50000.0).prefix("起 "));
@@ -847,17 +1262,25 @@ pub fn render_modal_page(
                                 state.settings.maximum_order = ((order / 2) * 2).clamp(6, 80) as usize;
                             }
                             ui.label("稳定阶:");
-                            ui.add(egui::DragValue::new(&mut state.settings.stable_orders).clamp_range(3..=20));
+                            ui.add(egui::DragValue::new(&mut state.settings.stable_orders).clamp_range(3..=40));
                         });
+                        if band_before != (state.settings.minimum_hz, state.settings.maximum_hz) {
+                            state.mark_input_changed();
+                        } else if order_before != (state.settings.maximum_order, state.settings.stable_orders) {
+                            state.mark_fit_changed();
+                        }
+                        ui.horizontal_wrapped(|ui| render_fit_settings(ui, state));
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             let enabled = !state.rows.is_empty() && !snapshot.busy;
                             ui.add_enabled_ui(enabled, |ui| {
                                 if theme::primary_button(ui, "执行联合识别", p).clicked() {
-                                    if let Some(req) = state.active_modal_request() {
-                                        runtime.request(Request::Modal { request: req });
+                                    match state.active_modal_request() {
+                                        Some(request) => state.pending_identification = Some(request),
+                                        None => *status_toast = Some("选定的驱动点必须包含在启用的测点中".into()),
                                     }
                                 }
+                                let method = state.candidate_settings.method;
                                 egui::ComboBox::from_id_source("cand_method")
                                     .width(86.0)
                                     .selected_text(match state.candidate_settings.method {
@@ -872,24 +1295,11 @@ pub fn render_modal_page(
                                         ui.selectable_value(&mut state.candidate_settings.method, CandidateMethod::Segmented, "分频段极点");
                                         ui.selectable_value(&mut state.candidate_settings.method, CandidateMethod::Consensus, "共识搜索");
                                     });
+                                if method != state.candidate_settings.method { state.candidates_stale = true; }
                                 if ui.button("候选搜索").clicked() {
-                                    let curves: Vec<_> = state
-                                        .rows
-                                        .iter()
-                                        .filter(|r| r.enabled)
-                                        .map(|r| CandidateCurve {
-                                            label: r.label.clone(),
-                                            frequency_hz: r.frequency_hz.clone(),
-                                            values: r.values.clone(),
-                                        })
-                                        .collect();
-                                    if !curves.is_empty() {
-                                        let mut cs = state.candidate_settings.clone();
-                                        cs.minimum_hz = state.settings.minimum_hz;
-                                        cs.maximum_hz = state.settings.maximum_hz;
-                                        runtime.request(Request::ModalCandidates {
-                                            request: CandidateRequest { curves, settings: cs },
-                                        });
+                                    let request = state.candidate_request();
+                                    if !request.curves.is_empty() {
+                                        runtime.request(Request::ModalCandidates { request });
                                     }
                                 }
                             });
@@ -897,7 +1307,10 @@ pub fn render_modal_page(
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.label("目标频率 Hz:");
-                            ui.add(egui::DragValue::new(&mut state.target_freq_hz).speed(0.5).clamp_range(0.05..=50000.0));
+                            let mut frequency = state.target_freq_hz;
+                            if ui.add(egui::DragValue::new(&mut frequency).speed(0.5).clamp_range(0.05..=50000.0)).changed() {
+                                state.set_target_frequency(frequency);
+                            }
                             ui.add_enabled_ui(!state.rows.is_empty() && !snapshot.busy, |ui| {
                                 if ui.button("局部单模态拟合").clicked() {
                                     if let Some(req) = state.active_modal_request() {
@@ -905,14 +1318,26 @@ pub fn render_modal_page(
                                             request: req,
                                             frequency: state.target_freq_hz,
                                         });
+                                    } else {
+                                        *status_toast = Some("选定的驱动点必须包含在启用的测点中".into());
                                     }
                                 }
                                 if ui.button("单频点振型预览").clicked() {
                                     let (ms, inc) = state.measurements();
-                                    match Shape::from_frequency(&ms, &inc, state.target_freq_hz, std::iter::empty(), &state.lines) {
-                                        Ok((s, _)) => {
-                                            state.camera = Camera::fit_animation(&s, state.amplitude);
+                                    let geometry = state.geometry().filter_map(|(point, coordinates, enabled)|
+                                        enabled.then_some((point, coordinates)));
+                                    let preview = Shape::from_frequency(&ms, &inc, state.target_freq_hz, geometry, &state.lines);
+                                    match preview {
+                                        Ok((s, base_scale)) => {
+                                            state.single_frequency = Some(SingleFrequencyPreview {
+                                                shape: s.clone(), requested_frequency_hz: state.target_freq_hz, base_scale,
+                                                historical_fit: None,
+                                            });
+                                            state.preview_result = None;
+                                            state.camera = Camera::fit_animation(&s, state.display_amplitude());
+                                            state.has_mode_camera = true;
                                             state.preview_shape = Some(s);
+                                            state.showing_skeleton = false;
                                             state.visual_tab = ModalVisualTab::Shape3D;
                                             *status_toast = Some(format!("已生成 {:.2} Hz 单频点振型预览", state.target_freq_hz));
                                         }
@@ -924,8 +1349,12 @@ pub fn render_modal_page(
                     });
 
                     ui.add_space(6.0);
-                    egui::ScrollArea::vertical().id_source("modal_rows_scroll").max_height(210.0).show(ui, |ui| {
-                        if state.rows.is_empty() {
+                    let mut geometry_edited = false;
+                    let mut input_edited = false;
+                    let mut candidate_edited = false;
+                    egui::ScrollArea::both().id_source("modal_rows_scroll").max_height(210.0).show(ui, |ui| {
+                        ui.set_enabled(!snapshot.busy);
+                        if state.rows.is_empty() && state.geometry_points.is_empty() {
                             ui.label(egui::RichText::new("尚未载入测点 FRF。请先载入工作区复数 FRF，或点击「加载 3D 演示振型」。").color(p.muted_text));
                         } else {
                             egui::Grid::new("modal_rows_grid").striped(true).spacing([6.0, 4.0]).show(ui, |ui| {
@@ -936,48 +1365,88 @@ pub fn render_modal_page(
                                 ui.strong("X");
                                 ui.strong("Y");
                                 ui.strong("Z");
-                                ui.strong("单位");
+                                ui.strong("响应单位");
+                                ui.strong("力单位");
+                                ui.strong("力方向");
+                                ui.strong("响应系数");
+                                ui.strong("力系数");
                                 ui.end_row();
                                 for (i, row) in state.rows.iter_mut().enumerate() {
-                                    ui.checkbox(&mut row.enabled, "");
-                                    ui.radio_value(&mut state.driving_index, i, "");
-                                    ui.add(egui::TextEdit::singleline(&mut row.point).desired_width(48.0));
+                                    let m = &mut row.measurement;
+                                    let enabled_changed = ui.checkbox(&mut row.enabled, "").changed();
+                                    geometry_edited |= enabled_changed;
+                                    candidate_edited |= enabled_changed;
+                                    ui.add_enabled_ui(row.enabled, |ui| {
+                                        input_edited |= ui.radio_value(&mut state.driving_index, i, "").changed();
+                                    });
+                                    let point = ui.add(egui::TextEdit::singleline(&mut m.point).desired_width(48.0))
+                                        .on_hover_text(&m.label);
+                                    geometry_edited |= point.changed();
+                                    let axis = m.axis;
                                     egui::ComboBox::from_id_source(("modal_ax", i))
                                         .width(42.0)
-                                        .selected_text(["X", "Y", "Z"][row.axis.min(2)])
+                                        .selected_text(["X", "Y", "Z"][m.axis.min(2)])
                                         .show_ui(ui, |ui| {
-                                            ui.selectable_value(&mut row.axis, 0, "X");
-                                            ui.selectable_value(&mut row.axis, 1, "Y");
-                                            ui.selectable_value(&mut row.axis, 2, "Z");
+                                            ui.selectable_value(&mut m.axis, 0, "X");
+                                            ui.selectable_value(&mut m.axis, 1, "Y");
+                                            ui.selectable_value(&mut m.axis, 2, "Z");
                                         });
-                                    ui.add(egui::DragValue::new(&mut row.coords[0]).speed(0.1).max_decimals(2));
-                                    ui.add(egui::DragValue::new(&mut row.coords[1]).speed(0.1).max_decimals(2));
-                                    ui.add(egui::DragValue::new(&mut row.coords[2]).speed(0.1).max_decimals(2));
-                                    ui.add(egui::TextEdit::singleline(&mut row.response_unit).desired_width(54.0));
+                                    input_edited |= axis != m.axis;
+                                    for coordinate in &mut m.coordinates {
+                                        geometry_edited |= ui.add(egui::DragValue::new(coordinate).speed(0.1).max_decimals(2)).changed();
+                                    }
+                                    input_edited |= ui.add(egui::TextEdit::singleline(&mut m.response_unit).desired_width(64.0)).changed();
+                                    input_edited |= ui.add(egui::TextEdit::singleline(&mut m.force_unit).desired_width(42.0)).changed();
+                                    let force_axis = m.force_axis;
+                                    egui::ComboBox::from_id_source(("modal_force_ax", i))
+                                        .selected_text(m.force_axis.and_then(|axis| ["X", "Y", "Z"].get(axis).copied()).unwrap_or("未确认"))
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut m.force_axis, None, "未确认");
+                                            for (axis, label) in ["X", "Y", "Z"].into_iter().enumerate() {
+                                                ui.selectable_value(&mut m.force_axis, Some(axis), label);
+                                            }
+                                        });
+                                    input_edited |= force_axis != m.force_axis;
+                                    candidate_edited |= ui.add(egui::DragValue::new(&mut m.response_factor).speed(0.01)).changed();
+                                    candidate_edited |= ui.add(egui::DragValue::new(&mut m.force_factor).speed(0.01)).changed();
+                                    ui.end_row();
+                                }
+                                for row in &mut state.geometry_points {
+                                    geometry_edited |= ui.checkbox(&mut row.enabled, "").changed();
+                                    ui.label("");
+                                    geometry_edited |= ui.add(egui::TextEdit::singleline(&mut row.point).desired_width(48.0)).changed();
+                                    ui.label("骨架");
+                                    for coordinate in &mut row.coordinates {
+                                        geometry_edited |= ui.add(egui::DragValue::new(coordinate).speed(0.1).max_decimals(2)).changed();
+                                    }
                                     ui.end_row();
                                 }
                             });
                         }
                     });
+                    if geometry_edited || input_edited || candidate_edited {
+                        let previous_candidates = state.candidates_stale;
+                        state.mark_input_changed();
+                        state.candidates_stale = previous_candidates || candidate_edited;
+                        if geometry_edited { state.rebuild_skeleton(false); }
+                    }
                 });
 
                 // Candidate search results (when present)
                 if let Some(cands) = &snapshot.modal_candidates {
                     ui.add_space(8.0);
                     theme::card_frame(p).show(ui, |ui| {
-                        theme::section_title(ui, "候选模态列表", Some(&format!("{} 个候选 · 点击即局部拟合", cands.candidates.len())), p);
+                        theme::section_title(ui, &format!("候选模态（{}）", cands.candidates.len()), None, p);
+                        if state.candidates_stale || cands.stale {
+                            ui.colored_label(p.warning, "历史候选仅供比较，请重新搜索后拟合。");
+                        }
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             for c in &cands.candidates {
                                 let txt = format!("{:.2} Hz ({:.1})", c.frequency_hz, c.score);
-                                if ui.small_button(txt).clicked() {
-                                    state.target_freq_hz = c.frequency_hz;
-                                    if let Some(req) = state.active_modal_request() {
-                                        runtime.request(Request::ModalLocal {
-                                            request: req,
-                                            frequency: c.frequency_hz,
-                                        });
-                                    }
+                                if ui.add_enabled(!snapshot.busy && !cands.stale && !state.candidates_stale,
+                                    egui::SelectableLabel::new(state.target_freq_hz == c.frequency_hz, txt)).clicked() {
+                                    state.set_target_frequency(c.frequency_hz);
                                 }
                             }
                         });
@@ -988,24 +1457,28 @@ pub fn render_modal_page(
 
                 // Identified modes table with multi-delete refit
                 theme::card_frame(p).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        theme::section_title(ui, "识别模态汇总", Some("点击行看振型 · 勾选可删模态重拟合"), p);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !state.checked_modes_for_delete.is_empty() {
-                                if let Some(expected) = snapshot.modal_result.clone() {
-                                    if theme::danger_button(ui, "删除选中并重拟合", p).clicked() {
-                                        if let Some(req) = state.active_modal_request() {
-                                            let rows: Vec<_> = state.checked_modes_for_delete.iter().copied().collect();
-                                            state.checked_modes_for_delete.clear();
-                                            runtime.request(Request::RemoveModalModes { request: req, expected, rows });
-                                        }
+                    ui.horizontal_wrapped(|ui| {
+                        theme::section_title(ui, "识别模态汇总", None, p);
+                        if !state.fit_stale && !state.checked_modes_for_delete.is_empty() && !snapshot.busy {
+                            if let Some(expected) = snapshot.modal_result.clone() {
+                                if theme::danger_button(ui, "删除选中并重拟合", p).clicked() {
+                                    if let Some(req) = state.active_modal_request() {
+                                        let rows: Vec<_> = state.checked_modes_for_delete.iter().copied().collect();
+                                        state.checked_modes_for_delete.clear();
+                                        runtime.request(Request::RemoveModalModes { request: req, expected, rows });
                                     }
                                 }
                             }
-                        });
+                        }
                     });
                     ui.add_space(4.0);
                     if let Some(res) = &snapshot.modal_result {
+                        if !res.warnings.is_empty() || !res.diagnostics.is_empty() {
+                            egui::CollapsingHeader::new("识别诊断").default_open(res.modes.is_empty()).show(ui, |ui| {
+                                for warning in &res.warnings { ui.colored_label(p.warning, warning); }
+                                for note in &res.diagnostics { ui.label(note); }
+                            });
+                        }
                         if res.modes.is_empty() {
                             ui.label(egui::RichText::new("未识别到满足条件的稳定模态").color(p.muted_text));
                         } else {
@@ -1021,7 +1494,7 @@ pub fn render_modal_page(
                                     ui.end_row();
                                     for (idx, m) in res.modes.iter().enumerate() {
                                         let mut del = state.checked_modes_for_delete.contains(&idx);
-                                        if ui.checkbox(&mut del, "").changed() {
+                                        if ui.add_enabled(!state.fit_stale && !snapshot.busy, egui::Checkbox::new(&mut del, "")).changed() {
                                             if del {
                                                 state.checked_modes_for_delete.insert(idx);
                                             } else {
@@ -1029,16 +1502,24 @@ pub fn render_modal_page(
                                             }
                                         }
                                         let selected = state.selected_mode == idx;
-                                        if ui.selectable_label(selected, format!("M{}", idx + 1)).clicked() {
+                                        if ui.add_enabled(!state.fit_stale, egui::SelectableLabel::new(selected, format!("M{}", idx + 1))).clicked() {
                                             state.selected_mode = idx;
                                             state.select_mode_shape(snapshot, idx);
                                             state.visual_tab = ModalVisualTab::Shape3D;
                                         }
                                         ui.label(format!("{:.3}", m.frequency_hz));
                                         ui.label(format!("{:.3}%", m.damping_ratio * 100.0));
-                                        ui.label(m.mass_kg.map_or("-".into(), |v| format_eng(v)));
-                                        ui.label(format!("{:.4}", m.fit_error));
-                                        ui.label(egui::RichText::new(&m.status).size(10.5).color(p.muted_text));
+                                        ui.label(m.mass_kg.map_or("—".into(), format_eng)).on_hover_text(format!(
+                                            "刚度：{} N/m\n阻尼系数：{} N·s/m",
+                                            m.stiffness_n_m.map_or("—".into(), format_eng),
+                                            m.damping_n_s_m.map_or("—".into(), format_eng),
+                                        ));
+                                        ui.label(format!("{:.2}%", m.fit_error * 100.0)).on_hover_text(format!(
+                                            "局部拟合误差：{:.2}%\n驱动点相干性：{}",
+                                            m.local_error * 100.0,
+                                            m.coherence.map_or("未提供".into(), |value| format!("{value:.3}")),
+                                        ));
+                                        modal_mode_status(ui, m, p);
                                         ui.end_row();
                                     }
                                 });
@@ -1053,6 +1534,9 @@ pub fn render_modal_page(
 
         // RIGHT COLUMN: 4-tab Visual Viewport (3D Shape | Stability | AutoMAC | Reconstruction)
         cols[1].vertical(|ui| {
+            egui::ScrollArea::both().id_source("modal_plot_scroll")
+                .max_width(ui.available_width()).max_height(ui.available_height())
+                .auto_shrink([false, false]).show(ui, |ui| {
             theme::card_frame(p).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut state.visual_tab, ModalVisualTab::Shape3D, "3D 振型视口");
@@ -1065,83 +1549,259 @@ pub fn render_modal_page(
                 match state.visual_tab {
                     ModalVisualTab::Shape3D => {
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button(if state.playing { "暂停动画" } else { "播放动画" }).clicked() {
-                                state.playing = !state.playing;
-                            }
-                            ui.add(egui::Slider::new(&mut state.amplitude, 0.05..=0.8).text("幅值").fixed_decimals(2));
-                            ui.add(egui::Slider::new(&mut state.speed, 0.2..=2.5).text("速度").fixed_decimals(1));
+                            ui.add_enabled_ui(state.skeleton.is_some(), |ui| {
+                                ui.selectable_value(&mut state.showing_skeleton, true, "测点骨架");
+                            });
+                            ui.add_enabled_ui(state.preview_shape.is_some(), |ui| {
+                                ui.selectable_value(&mut state.showing_skeleton, false, "振型");
+                            });
                         });
+                        if !state.showing_skeleton && state.preview_shape.is_some() {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button(if state.playing { "暂停动画" } else { "播放动画" }).clicked() {
+                                    state.playing = !state.playing;
+                                }
+                                ui.add(egui::Slider::new(&mut state.amplitude, 0.1..=20.).text("幅值倍率").fixed_decimals(1));
+                                ui.add(egui::Slider::new(&mut state.speed, 0.2..=2.5).text("速度").fixed_decimals(1));
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                let mut deg = state.phase.to_degrees();
+                                if ui.add(egui::Slider::new(&mut deg, 0.0..=360.0).text("相位°").fixed_decimals(0)).changed() {
+                                    state.phase = deg.to_radians();
+                                    state.playing = false;
+                                }
+                                ui.checkbox(&mut state.show_undeformed, "原骨架");
+                            });
+                        }
+                        ui.checkbox(&mut state.show_labels, "测点号");
                         ui.horizontal_wrapped(|ui| {
-                            let mut deg = state.phase.to_degrees();
-                            if ui.add(egui::Slider::new(&mut deg, 0.0..=360.0).text("相位°").fixed_decimals(0)).changed() {
-                                state.phase = deg.to_radians();
-                                state.playing = false;
+                            let has_shape = if state.showing_skeleton { state.skeleton.is_some() } else { state.preview_shape.is_some() };
+                            if ui.add_enabled(!snapshot.busy && has_shape, egui::Button::new("导出 BMP")).clicked() {
+                                if let Some(path) = dialogs::save_file("导出模态图像", "modal-shape.bmp", "bmp", &[("BMP (*.bmp)", "*.bmp")]) {
+                                    if let Some(scene) = state.export_scene() {
+                                        runtime.request(Request::ExportModalShape { path, scene, phase: state.phase, gif_frames: None });
+                                    }
+                                }
                             }
-                            ui.checkbox(&mut state.show_undeformed, "原骨架");
-                            ui.checkbox(&mut state.show_labels, "测点号");
+                            if !state.showing_skeleton && state.preview_shape.is_some() {
+                                ui.add(egui::DragValue::new(&mut state.gif_frames).clamp_range(8..=96).suffix(" 帧"));
+                                if ui.add_enabled(!snapshot.busy, egui::Button::new("导出 GIF")).clicked() {
+                                    if let Some(path) = dialogs::save_file("导出振型动画", "modal-shape.gif", "gif", &[("GIF (*.gif)", "*.gif")]) {
+                                        if let Some(scene) = state.export_scene() {
+                                            runtime.request(Request::ExportModalShape {
+                                                path, scene, phase: state.phase, gif_frames: Some(state.gif_frames),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
                         });
                         ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new("视角:").color(p.muted_text));
-                            if ui.small_button("等轴测").clicked() {
-                                state.camera.azimuth = -38.0;
-                                state.camera.elevation = 26.0;
-                            }
-                            if ui.small_button("XY").clicked() {
-                                state.camera.azimuth = 0.0;
-                                state.camera.elevation = 89.0;
-                            }
-                            if ui.small_button("XZ").clicked() {
-                                state.camera.azimuth = 0.0;
-                                state.camera.elevation = 0.0;
-                            }
-                            if ui.small_button("YZ").clicked() {
-                                state.camera.azimuth = -90.0;
-                                state.camera.elevation = 0.0;
+                            let mut lines_changed = false;
+                            for (label, azimuth, elevation) in [
+                                ("等轴测", -38., 26.), ("XY", 0., 89.), ("XZ", 0., 0.), ("YZ", -90., 0.),
+                            ] {
+                                if ui.small_button(label).clicked() {
+                                    let camera = state.camera_mut();
+                                    camera.azimuth = azimuth;
+                                    camera.elevation = elevation;
+                                }
                             }
                             if ui.small_button("自适应").clicked() {
-                                if let Some(s) = &state.preview_shape {
-                                    state.camera = Camera::fit_animation(s, state.amplitude);
+                                if state.showing_skeleton {
+                                    state.skeleton_camera = state.skeleton.as_ref().map(Camera::fit);
+                                } else if let Some(s) = &state.preview_shape {
+                                    state.camera = Camera::fit_animation(s, state.display_amplitude());
                                 }
                             }
                             ui.separator();
                             if ui.small_button("补齐自动连线").clicked() {
                                 state.rebuild_skeleton(true);
+                                lines_changed = true;
                             }
                             if !state.lines.is_empty() && ui.small_button("清连线").clicked() {
                                 state.lines.clear();
                                 state.rebuild_skeleton(false);
+                                lines_changed = true;
                             }
                             ui.menu_button("+ 手工连线", |ui| {
                                 ui.horizontal(|ui| {
                                     ui.add(egui::TextEdit::singleline(&mut state.edge_a).desired_width(50.0).hint_text("P1"));
                                     ui.label("—");
                                     ui.add(egui::TextEdit::singleline(&mut state.edge_b).desired_width(50.0).hint_text("P2"));
-                                    if ui.button("添加").clicked() && !state.edge_a.trim().is_empty() && !state.edge_b.trim().is_empty() {
-                                        state.lines.push([state.edge_a.trim().into(), state.edge_b.trim().into()]);
+                                    if ui.button("添加").clicked() {
+                                        let a = state.edge_a.trim();
+                                        let b = state.edge_b.trim();
+                                        let has_point = |name: &str| state.rows.iter().any(|row| row.measurement.point.eq_ignore_ascii_case(name))
+                                            || state.geometry_points.iter().any(|row| row.point.eq_ignore_ascii_case(name));
+                                        if a.eq_ignore_ascii_case(b) || !has_point(a) || !has_point(b) {
+                                            *status_toast = Some("请选择两个不同的已有测点".into());
+                                        } else if !state.lines.iter().any(|[x, y]|
+                                            (a.eq_ignore_ascii_case(x) && b.eq_ignore_ascii_case(y))
+                                                || (a.eq_ignore_ascii_case(y) && b.eq_ignore_ascii_case(x))) {
+                                            state.lines.push([a.into(), b.into()]);
+                                            lines_changed = true;
+                                        }
                                         state.rebuild_skeleton(false);
                                         ui.close_menu();
                                     }
                                 });
                             });
+                            if lines_changed { state.refresh_preview_lines(snapshot); }
                         });
                         ui.add_space(6.0);
-                        let avail = ui.available_height().max(360.0);
+                        let avail = ui.available_height().max(100.0);
                         render_3d_canvas(ui, state, p, avail);
                     }
                     ModalVisualTab::Stability => {
-                        let avail = ui.available_height().max(380.0);
-                        render_stability_diagram(ui, state, snapshot, runtime, p, avail);
+                        let avail = ui.available_height().max(100.0);
+                        render_stability_diagram(ui, state, snapshot, p, avail);
                     }
                     ModalVisualTab::AutoMac => {
-                        let avail = ui.available_height().max(380.0);
+                        let avail = ui.available_height().max(100.0);
                         render_automac_heatmap(ui, snapshot, p, avail);
                     }
                     ModalVisualTab::Reconstruction => {
-                        let avail = ui.available_height().max(380.0);
-                        render_reconstruction_plot(ui, state, snapshot, p, avail);
+                        let avail = ui.available_height().max(100.0);
+                        render_reconstruction_plot(ui, state, snapshot, runtime, p, avail);
                     }
                 }
             });
+            });
         });
     });
+
+    if let Some(request) = state.pending_identification.as_ref() {
+        let driving = &request.measurements[request.driving_index];
+        let mut accepted = false;
+        let mut cancelled = false;
+        let mut open = true;
+        egui::Window::new("确认模态识别输入").open(&mut open).collapsible(false).resizable(false).show(ui.ctx(), |ui| {
+            ui.label(format!("驱动点 {} · 响应方向 {} · 参考通道 {}",
+                driving.point, ["X", "Y", "Z"][driving.axis], driving.force_key));
+            ui.label("请确认激励力已标定，各次施力位置、方向及工况一致，当前驱动点为同点同向的响应。");
+            ui.horizontal(|ui| {
+                accepted = ui.add_enabled(!snapshot.busy, egui::Button::new("确认并计算")).clicked();
+                cancelled = ui.button("取消").clicked();
+            });
+        });
+        if accepted {
+            if let Some(request) = state.pending_identification.take() {
+                runtime.request(Request::Modal { request });
+            }
+        } else if cancelled || !open {
+            state.pending_identification = None;
+        }
+    }
+}
+
+fn modal_mode_status(ui: &mut egui::Ui, mode: &vna_core::modal::Mode, p: Palette) {
+    if mode.status == "有效" {
+        ui.label(&mode.status);
+    } else {
+        ui.colored_label(p.warning, "待校核").on_hover_text(&mode.status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn measurement(name: &str, x: f64) -> Measurement {
+        Measurement {
+            label: name.into(), file_name: "historical.vna".into(), force_key: "ai0".into(),
+            response_key: "ai1".into(), point: name.into(), axis: 0, coordinates: [x, 0., 0.],
+            frequency_hz: vec![10., 11.], values: vec![Some(Complex64::new(1., 2.)); 2],
+            response_unit: "m/s^2".into(), force_unit: "N".into(), response_factor: 2.,
+            force_factor: 1., coherence: vec![Some(0.8); 2], force_axis: Some(0),
+            mass_warning: "check calibration".into(),
+        }
+    }
+
+    #[test]
+    fn modal_driver_tracks_original_row_through_disabled_measurements() {
+        let mut state = ModalViewState {
+            rows: ["P0", "P1", "P2", "P3"].iter().enumerate().map(|(index, name)| ModalRow {
+                measurement: measurement(name, index as f64), enabled: index != 0,
+            }).collect(),
+            driving_index: 2,
+            ..Default::default()
+        };
+        let request = state.active_modal_request().unwrap();
+        assert_eq!(request.driving_index, 1);
+        let driving = &request.measurements[request.driving_index];
+        assert_eq!(driving.point, "P2");
+        assert_eq!(driving.coherence, [Some(0.8); 2]);
+        assert_eq!(driving.mass_warning, "check calibration");
+        state.rows[2].enabled = false;
+        assert!(state.active_modal_request().is_none());
+    }
+
+    #[test]
+    fn modal_input_changes_drop_stale_previews_and_connections_keep_single_frequency_shape() {
+        let measurements = [measurement("P0", 0.), measurement("P1", 1.)];
+        let (mut shape, base_scale) = Shape::from_frequency(&measurements, &[true; 2], 10.5, [], &[]).unwrap();
+        shape.points[0].displacement[0] *= 2.;
+        let saved_displacement = shape.points[0].displacement;
+        let mut state = ModalViewState {
+            rows: measurements.into_iter().map(|measurement| ModalRow { measurement, enabled: true }).collect(),
+            preview_shape: Some(shape.clone()), showing_skeleton: false,
+            single_frequency: Some(SingleFrequencyPreview {
+                shape, requested_frequency_hz: 10.5, base_scale, historical_fit: None,
+            }),
+            ..Default::default()
+        };
+        state.lines = vec![["P0".into(), "P1".into()]];
+        state.refresh_preview_lines(&Snapshot::default());
+        assert_eq!(state.preview_shape.as_ref().unwrap().lines, [[0, 1]]);
+        assert_eq!(state.preview_shape.as_ref().unwrap().points[0].displacement, saved_displacement);
+        assert_eq!(state.for_project().unwrap().preview_views.single_frequency.unwrap().shape.lines, [[0, 1]]);
+        state.mark_fit_changed();
+        assert!(state.fit_stale && state.local_stale && !state.candidates_stale);
+        assert!(state.preview_shape.is_some());
+        state.mark_input_changed();
+        assert!(state.fit_stale && state.local_stale && state.candidates_stale);
+        assert!(state.showing_skeleton && state.preview_shape.is_none());
+        assert!(state.for_project().unwrap().preview_views.single_frequency.is_none());
+    }
+
+    #[test]
+    fn modal_projects_restore_both_cameras_and_playback_for_single_frequency() {
+        let measurements = [measurement("P0", 0.), measurement("P1", 1.)];
+        let included = [true; 2];
+        let lines = [["P0".into(), "P1".into()]];
+        let (shape, base_scale) = Shape::from_frequency(&measurements, &included, 10.5, [], &lines).unwrap();
+        let skeleton = Camera { azimuth: 23., ..Camera::fit(&shape) };
+        let mode = Camera { zoom: 1.2, azimuth: 51., ..skeleton.clone() };
+        let draft = ModalDraft {
+            measurements: measurements.to_vec(), included: included.to_vec(), driving: 1,
+            lines: "P0 P1".into(), local_frequency_hz: Some(10.5),
+            preview_views: PreviewViews {
+                skeleton: Some(skeleton), mode_shape: Some(mode), mode_selected: true,
+                playback: Some(PreviewPlayback {
+                    gain: 4., gif_frames: 36, phase_turns: 0.25, animate: false, original: false,
+                }),
+                single_frequency: Some(SingleFrequencyPreview {
+                    shape, requested_frequency_hz: 10.5, base_scale, historical_fit: None,
+                }),
+                playback_speed: Some(1.4), show_labels: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut state = ModalViewState::default();
+        state.restore_project(Some(&draft), &Snapshot::default());
+        assert_eq!(state.lines, lines);
+        assert!(!state.showing_skeleton);
+        assert_eq!(state.skeleton.as_ref().unwrap().lines, [[0, 1]]);
+        assert_eq!(state.camera.azimuth, 51.);
+        assert_eq!(state.skeleton_camera.as_ref().unwrap().azimuth, 23.);
+        assert_eq!(state.speed, 1.4);
+        let saved = state.for_project().unwrap();
+        assert_eq!(serde_json::to_value(saved.preview_views).unwrap(),
+            serde_json::to_value(draft.preview_views).unwrap());
+        state.restore_project(None, &Snapshot::default());
+        assert!(state.for_project().is_none());
+    }
 }

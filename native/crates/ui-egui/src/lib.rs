@@ -1,6 +1,9 @@
 mod acquisition_view;
+mod analysis_view;
 mod app;
 mod dialogs;
+mod foundation_view;
+mod mimo_view;
 mod modal_view;
 mod plot;
 mod theme;

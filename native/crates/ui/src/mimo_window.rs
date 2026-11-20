@@ -257,7 +257,7 @@ impl State {
                     let target = if operation == 3 && alternate {
                         MimoTarget::ArchivedChannels(self.channels(OUTPUT))
                     } else if matches!(operation, 1 | 2) && alternate {
-                        MimoTarget::WorkspacePsd(self.psd_target(if operation == 1 { INPUT_PSD } else { OUTPUT_PSD })?)
+                        MimoTarget::workspace_psd(self.psd_target(if operation == 1 { INPUT_PSD } else { OUTPUT_PSD })?)
                     } else {
                         MimoTarget::Channels(self.channels(if operation == 1 { INPUT } else { OUTPUT }))
                     };

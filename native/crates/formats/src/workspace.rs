@@ -2,7 +2,7 @@ use crate::{format_error,session};
 use serde::{Deserialize,Serialize};
 use std::{fs::{self, File},io::{BufRead,BufReader,Write},path::{Path, PathBuf}};
 use vna_core::{curves::{DerivationOptions, Direction, OutputQuantity}, ground::{Quantity, RealCurve},
-    workspace::{CurveData,Document,Provenance,PsdResult,WorkspaceCurve},
+    workspace::{Command,CurveData,Document,Provenance,PsdResult,Workspace,WorkspaceCurve},
     traces::TraceKind,Error,Result};
 
 pub fn save(path:&Path,document:&Document)->Result<()>{
@@ -49,6 +49,11 @@ pub struct DerivationRecipe {
     pub batch: bool,
 }
 
+pub struct PreparedRecipe {
+    pub recipe: DerivationRecipe,
+    pub curves: Vec<WorkspaceCurve>,
+}
+
 impl DerivationRecipe {
     pub fn accepts_target(&self, trace: TraceKind) -> bool {
         trace == self.trace || self.trace == TraceKind::Psd && self.result == PsdResult::ApproximateTime && trace == TraceKind::Time
@@ -91,14 +96,23 @@ impl DerivationRecipe {
     }
 
     pub fn open(path: &Path, workspace: &Document) -> Result<Self> {
+        let prepared = Self::prepare(path, workspace, |_, _| Ok(None))?;
+        if !prepared.curves.is_empty() {
+            return Err(Error::Invalid("此配方需要在曲线工作区导入，以恢复传递率和源曲线".into()));
+        }
+        Ok(prepared.recipe)
+    }
+
+    pub fn prepare(path: &Path, workspace: &Document,
+        mut series: impl FnMut(&str, TraceKind) -> Result<Option<WorkspaceCurve>>) -> Result<PreparedRecipe> {
         let document = Self::read_json(path)?;
-        let recipe = if document.get("format").is_some() {
-            serde_json::from_value(document)?
+        let prepared = if document.get("format").is_some() {
+            PreparedRecipe { recipe: serde_json::from_value(document)?, curves: vec![] }
         } else {
-            LegacyRecipe::translate(serde_json::from_value(document)?, workspace)?
+            LegacyRecipe::prepare(serde_json::from_value(document)?, workspace, &mut series)?
         };
-        recipe.validate()?;
-        Ok(recipe)
+        prepared.recipe.validate()?;
+        Ok(prepared)
     }
 }
 
@@ -107,6 +121,8 @@ struct LegacyCurve {
     name: String,
     #[serde(default)]
     unit: String,
+    #[serde(default)]
+    curve_type: String,
 }
 
 #[derive(Deserialize)]
@@ -136,18 +152,109 @@ struct LegacyEdits {
     frequency_hz: Vec<f64>,
     #[serde(default)]
     values_db: Vec<f64>,
+    #[serde(default)]
+    identity: serde_json::Value,
 }
 
 fn resolve_legacy_curve<'a>(workspace: &'a Document, key: &LegacyCurve, trace: TraceKind) -> Result<&'a WorkspaceCurve> {
     let canonical = |unit: &str| unit.replace('²', "^2").replace(' ', "");
-    workspace.curves.iter().find(|curve| {
-        curve.name == key.name && curve.trace == trace &&
-            (key.unit.is_empty() || canonical(&key.unit) == canonical(&curve.unit)
-                || (trace == TraceKind::Psd && canonical(&vna_core::units::density(&key.unit)) == canonical(&curve.unit)))
-    }).ok_or_else(|| Error::Invalid(format!("请先在工作区载入或重命名配方曲线 {}", key.name)))
+    let specified_unit = if key.curve_type == "vc_reference" { "" } else { &key.unit };
+    let matching_unit = |curve: &&WorkspaceCurve| curve.trace == trace &&
+        (specified_unit.is_empty() || canonical(specified_unit) == canonical(&curve.unit)
+            || (trace == TraceKind::Psd && canonical(&vna_core::units::density(specified_unit)) == canonical(&curve.unit)));
+    if let Some(exact) = workspace.curves.iter().filter(matching_unit).find(|curve| curve.name == key.name) {
+        return Ok(exact);
+    }
+    let mut matches = workspace.curves.iter().filter(matching_unit).filter(|curve|
+        curve.provenance.metadata.get("python_series_label").and_then(serde_json::Value::as_str) == Some(key.name.as_str()));
+    let matched = matches.next().ok_or_else(|| Error::Invalid(format!("请先在工作区载入或重命名配方曲线 {}", key.name)))?;
+    if matches.next().is_some() {
+        return Err(Error::Invalid(format!("有多条曲线匹配配方中的 {}，请明确来源", key.name)));
+    }
+    Ok(matched)
+}
+
+fn ensure_series(workspace: &mut Workspace, key: &LegacyCurve, trace: TraceKind, vc_grid: &[f64],
+    series: &mut impl FnMut(&str, TraceKind) -> Result<Option<WorkspaceCurve>>) -> Result<()> {
+    if resolve_legacy_curve(&workspace.document, key, trace).is_ok() {
+        return Ok(());
+    }
+    let loaded = if key.curve_type == "vc_reference" && trace == TraceKind::Psd {
+        vna_core::vc::LEVELS.into_iter().find(|level| level.name() == key.name)
+            .map(|level| -> Result<_> { Ok(WorkspaceCurve {
+                id: 0, name: key.name.clone(), trace, unit: "(m/s^2)^2/Hz".into(),
+                data: CurveData::real(level.acceleration_on_grid(vc_grid)?),
+                provenance: Provenance { description: "VC 加速度 PSD".into(),
+                    metadata: [("vc_reference".into(), key.name.clone().into())].into(), ..Default::default() },
+                nonpositive_clipped: false,
+            }) }).transpose()?
+    } else if key.curve_type == "vc_reference" { None } else { series(&key.name, trace)? };
+    if let Some(mut curve) = loaded {
+        curve.provenance.metadata.insert("python_series_label".into(), key.name.clone().into());
+        workspace.execute(Command::Add { curve })?;
+    }
+    Ok(())
 }
 
 impl LegacyRecipe {
+    fn prepare(mut self, workspace: &Document,
+        series: &mut impl FnMut(&str, TraceKind) -> Result<Option<WorkspaceCurve>>) -> Result<PreparedRecipe> {
+        if self.targets.is_empty() || self.targets.len() > 128 {
+            return Err(Error::Invalid("旧配方目标数量无效".into()));
+        }
+        let mut candidate = Workspace::from_document(workspace.clone())?;
+        let transfer_name = self.transfer.name.clone();
+        let is_manual = transfer_name.starts_with("手工传递率")
+            || self.curve_edits.identity.get(0).and_then(serde_json::Value::as_str) == Some("manual_transfer");
+        let is_psd_ratio = transfer_name.starts_with("PSD比值 | ");
+        if is_manual || is_psd_ratio {
+            let legacy_points = self.curve_edits.mode == "transfer"
+                && !(self.curve_edits.frequency_hz.is_empty() && self.curve_edits.values_db.is_empty());
+            let command = if is_manual {
+                if !legacy_points && !self.curve_edits.mode.is_empty() && self.curve_edits.mode != "transfer" {
+                    return Err(Error::Invalid("旧配方未记录手工传递率的控制点".into()));
+                }
+                let control = if legacy_points {
+                    RealCurve { x: std::mem::take(&mut self.curve_edits.frequency_hz),
+                        y: std::mem::take(&mut self.curve_edits.values_db) }
+                } else {
+                    RealCurve { x: vec![10., 100.], y: vec![0., 0.] }
+                };
+                Command::ManualTransfer { name: transfer_name, control }
+            } else {
+                let pair = transfer_name.strip_prefix("PSD比值 | ").unwrap();
+                let (base, response) = pair.split_once("->")
+                    .ok_or_else(|| Error::Invalid("旧配方的 PSD 比值缺少参考或响应标签".into()))?;
+                let base = LegacyCurve { name: base.into(), unit: String::new(), curve_type: "series".into() };
+                let response = LegacyCurve { name: response.into(), unit: String::new(), curve_type: "series".into() };
+                ensure_series(&mut candidate, &base, TraceKind::Psd, &[], series)?;
+                ensure_series(&mut candidate, &response, TraceKind::Psd, &[], series)?;
+                let base = resolve_legacy_curve(&candidate.document, &base, TraceKind::Psd)?.id;
+                let response = resolve_legacy_curve(&candidate.document, &response, TraceKind::Psd)?.id;
+                Command::PsdTransfer { base, response, name: transfer_name }
+            };
+            let id = candidate.execute(command)?
+                .ok_or_else(|| Error::Invalid("无法恢复旧配方的传递率".into()))?;
+            let created = candidate.curve(id)?;
+            self.transfer = LegacyCurve { name: created.name.clone(), unit: created.unit.clone(), curve_type: "transfer".into() };
+        }
+        let transfer = resolve_legacy_curve(&candidate.document, &self.transfer, TraceKind::Frf)?;
+        let try_time = self.result_mode == "近似时域" && transfer.has_transfer_phase();
+        let vc_grid = if self.targets.iter().any(|target| target.curve_type == "vc_reference") {
+            transfer.data.axis().to_vec()
+        } else { vec![] };
+        for target in &self.targets {
+            if try_time {
+                ensure_series(&mut candidate, target, TraceKind::Time, &[], series)?;
+                if resolve_legacy_curve(&candidate.document, target, TraceKind::Time).is_ok() { continue; }
+            }
+            ensure_series(&mut candidate, target, TraceKind::Psd, &vc_grid, series)?;
+        }
+        let recipe = self.translate(&candidate.document)?;
+        let curves = candidate.document.curves.into_iter().skip(workspace.curves.len()).collect();
+        Ok(PreparedRecipe { recipe, curves })
+    }
+
     fn translate(self, workspace: &Document) -> Result<DerivationRecipe> {
         let transfer = resolve_legacy_curve(workspace, &self.transfer, TraceKind::Frf)?;
         let (trace, result) = match self.result_mode.as_str() {
@@ -193,7 +300,16 @@ impl LegacyRecipe {
         }
         let input = units[0].as_str();
         let ratio = transfer.unit.replace(' ', "");
-        let output = if matches!(ratio.as_str(), "" | "1" | "无量纲") && self.allow_dimensionless {
+        let output = if let Some((reference, response)) = transfer.psd_ratio_units() {
+            let (expected, output) = match self.direction {
+                Direction::BaseToTop => (reference, response),
+                Direction::TopToBase => (response, reference),
+            };
+            if input != expected {
+                return Err(Error::Invalid(format!("旧配方方向需要输入单位 {expected}")));
+            }
+            output
+        } else if matches!(ratio.as_str(), "" | "1" | "无量纲") && self.allow_dimensionless {
             input
         } else {
             match self.direction {
@@ -211,7 +327,7 @@ impl LegacyRecipe {
         let output_quantity = OutputQuantity { source_unit: output.into(), quantity };
         let output = output_quantity.conversion()?.unit;
         let output_unit = if trace == TraceKind::Psd { vna_core::units::density(&output) } else { output };
-        let coherence = if self.coherence_correction && trace == TraceKind::Psd {
+        let coherence = if self.coherence_correction && trace == TraceKind::Psd && transfer.has_transfer_phase() {
             let mut matching = workspace.curves.iter().filter(|curve| {
                 curve.trace == TraceKind::Coherence && !transfer.provenance.source_files.is_empty()
                     && curve.provenance.source_files == transfer.provenance.source_files

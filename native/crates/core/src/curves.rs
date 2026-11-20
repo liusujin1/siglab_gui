@@ -152,6 +152,65 @@ pub fn add_power(left:&RealCurve,right:&RealCurve,subtract:bool)->Result<PowerOp
     }).collect();
     Ok(PowerOperation{curve:RealCurve{x,y},nonpositive_clipped:clipped})
 }
+
+pub fn psd_transfer(base: &RealCurve, response: &RealCurve) -> Result<ComplexCurve> {
+    let base = sorted_points(&base.x, &base.y, true);
+    let response = sorted_points(&response.x, &response.y, true);
+    let invalid = || Error::Invalid("两条 PSD 需在同一频段内各有至少两个正值点".into());
+    if base.x.len() < 2 || response.x.len() < 2 {
+        return Err(invalid());
+    }
+    let low = base.x[0].max(response.x[0]);
+    let high = base.x.last().unwrap().min(*response.x.last().unwrap());
+    if high <= low {
+        return Err(invalid());
+    }
+    let mut grid: Vec<_> = base.x.iter().chain(&response.x).copied()
+        .filter(|frequency| (low..=high).contains(frequency)).collect();
+    grid.sort_by(f64::total_cmp);
+    grid.dedup();
+    let mut transfer = ComplexCurve { x: vec![], y: vec![] };
+    for frequency in grid {
+        let denominator = interpolate(&base, frequency, false).max(1e-300);
+        let numerator = interpolate(&response, frequency, false);
+        let magnitude = numerator.sqrt() / denominator.sqrt();
+        if magnitude.is_finite() && magnitude > 0. {
+            transfer.x.push(frequency);
+            transfer.y.push(Complex64::from(magnitude));
+        }
+    }
+    if transfer.x.len() < 2 {
+        return Err(invalid());
+    }
+    Ok(transfer)
+}
+
+pub fn manual_transfer(control: &RealCurve) -> Result<ComplexCurve> {
+    control.validate()?;
+    if !(2..=4096).contains(&control.x.len()) || control.x[0] <= 0. {
+        return Err(Error::Invalid("手工传递率需要 2 到 4096 个按频率递增的正频率控制点".into()));
+    }
+    let low = control.x[0];
+    let high = *control.x.last().unwrap();
+    let span = high.log10() - low.log10();
+    if span <= 0. || control.x.windows(2).any(|pair| pair[1] - pair[0] <= 1e-12 * pair[0]) {
+        return Err(Error::Invalid("手工传递率频率范围过窄".into()));
+    }
+    let mut grid: Vec<_> = (0..512)
+        .map(|index| 10f64.powf(low.log10() + span * f64::from(index) / 511.))
+        .collect();
+    grid[0] = low;
+    grid[511] = high;
+    let fitted = db_profile(control, &grid)?;
+    let result = ComplexCurve { x: fitted.x,
+        y: fitted.y.iter().map(|db| Complex64::from(10f64.powf(db / 20.))).collect() };
+    if result.x.len() != grid.len() || result.y.iter().any(|value| value.re <= 0.) {
+        return Err(Error::Invalid("手工传递率的控制点超出可计算范围".into()));
+    }
+    result.validate()?;
+    Ok(result)
+}
+
 pub fn stitch(left:&RealCurve,right:&RealCurve,split:f64,blend_width:Option<f64>)->Result<RealCurve>{
     let left=sorted_points(&left.x,&left.y,true);let right=sorted_points(&right.x,&right.y,true);
     if left.x.len()<2||right.x.len()<2||!split.is_finite()||split<=0.0{

@@ -41,6 +41,14 @@ impl Default for ChannelConfig {
 }
 
 impl ChannelConfig {
+    pub fn threshold_full_scale(value: f64) -> Option<f64> {
+        if value == -1.0 {
+            Some(10.0)
+        } else {
+            (value.is_finite() && value > 0.0).then_some(value)
+        }
+    }
+
     pub fn display_name(&self) -> &str {
         let label = self.label.trim();
         if label.is_empty() { &self.name } else { label }
@@ -174,6 +182,7 @@ pub struct AcquisitionConfig {
     pub bandwidth_hz: f64,
     pub anti_alias_filters_enabled: bool,
     pub processing_window: String,
+    pub zero_padding: bool,
     pub overlap_percent: u32,
     pub buffer_frames: usize,
     pub display_channels: usize,
@@ -211,7 +220,7 @@ impl Default for RecordingConfig {
 impl Default for AcquisitionConfig {
     fn default() -> Self {
         Self { sample_rate: 2560.0, frame_size: 4096, bandwidth_hz: 1000.0,
-            anti_alias_filters_enabled: true, processing_window: "boxcar".into(),
+            anti_alias_filters_enabled: true, processing_window: "boxcar".into(), zero_padding: false,
             overlap_percent: 0, buffer_frames: 8, display_channels: 4, overlay_enabled: false,
             reference_channel: "ai0".into(), response_channels: vec!["ai1".into(), "ai2".into(), "ai3".into()],
             trigger: TriggerConfig::default(), averaging: AveragingConfig::default(),
@@ -242,8 +251,11 @@ impl SessionConfig {
         if !acq.sample_rate.is_finite() || acq.sample_rate <= 0.0 || acq.sample_rate > 1e7 {
             return Err(Error::Invalid("Invalid sample rate".into()));
         }
-        if !(2..=1_048_576).contains(&acq.frame_size) || acq.overlap_percent >= 100 {
+        if !(2..=1_048_576).contains(&acq.frame_size) || acq.overlap_percent > 100 {
             return Err(Error::Invalid("Invalid frame size or overlap".into()));
+        }
+        if crate::dsp::acquisition_window_index(&acq.processing_window).is_none() {
+            return Err(Error::Invalid(format!("未知采集窗函数：{}", acq.processing_window)));
         }
         if !(0.1..=86400.).contains(&acq.recording.segment_seconds) {
             return Err(Error::Invalid("记录分段时长必须在 0.1 到 86400 秒之间".into()));

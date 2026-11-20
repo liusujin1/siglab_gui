@@ -434,7 +434,7 @@ pub(crate) fn import_hac_transfer(path: &Path, table: Table, options: &Options, 
     };
     check_cancel(cancel)?;
     Ok(Imported { kind: Kind::Frf, source: path.to_string_lossy().into(), table,
-        dataset, curves, warnings })
+        dataset, curves, warnings, options: None })
 }
 
 fn cangfu(path: &Path, lines: &[&str], cancel: &AtomicBool) -> Result<Table> {
@@ -510,7 +510,7 @@ mod tests {
         assert_eq!(imported.kind, Kind::Log);
         assert!(matches!(&imported.curves[0].data, CurveData::Real { x, .. } if x.len() == 3));
         let headers = imported.table.headers[1..].to_vec();
-        let source = crate::sensor_logs::source(path, headers.clone(), &imported.table).unwrap();
+        let source = crate::sensor_logs::source(path, headers.clone(), &imported.table, 0).unwrap();
         let groups: Vec<_> = source.groups.iter().map(|group| (group.name.as_str(), group.indices.as_slice())).collect();
         assert_eq!(groups, [("位移", &[3][..]), ("Motor", &[0]), ("P", &[1]), ("All Channels", &[0, 1, 2, 3])]);
         assert_eq!(hac_group_indices(&headers, "P"), [1]);

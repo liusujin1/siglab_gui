@@ -1,6 +1,7 @@
 use crate::controls::{self,wide};
 use std::{cell::{Cell,RefCell},ffi::c_void,sync::Arc};
 use vna_core::{modal::{Identification,Input},Error,Result};
+use vna_formats::modal::{self, ResponseQuantity};
 use windows_sys::Win32::{Foundation::*,Graphics::Gdi::*,System::LibraryLoader::GetModuleHandleW,
     UI::{Controls::*,Input::KeyboardAndMouse::*,WindowsAndMessaging::*}};
 
@@ -23,7 +24,7 @@ impl State{
     fn scale(&self,v:i32)->i32{v*self.dpi/96}
     fn value(&self,index:usize,fit:bool)->num_complex::Complex64{
         let value=if fit{self.result.reconstructed.as_ref().unwrap()[index][self.channel]}else{self.result.measured[index][self.channel]};
-        value*num_complex::Complex64::new(0.,2.*std::f64::consts::PI*self.result.frequency_hz[index]).powu(self.quantity as u32)
+        ResponseQuantity::ALL[self.quantity].convert(self.result.frequency_hz[index], value)
     }
     unsafe fn x_bounds(&self)->(i32,i32){
         let mut bounds=std::mem::zeroed();GetClientRect(self.hwnd,&mut bounds);(self.scale(92),bounds.right-self.scale(30))
@@ -114,15 +115,7 @@ impl State{
         DeleteObject(bitmap);DeleteDC(dc);EndPaint(self.hwnd,&ps);
     }
     fn export(&self,path:&std::path::Path)->Result<()>{
-        use std::io::Write;
-        vna_formats::session::atomic_write(path,|file|{
-            writeln!(file,"frequency_hz,measured_real,measured_imag,reconstructed_real,reconstructed_imag,response_unit")?;
-            let unit=["m/N","m/s/N","m/s^2/N"][self.quantity];
-            for (i,frequency) in self.result.frequency_hz.iter().enumerate(){
-                let a=self.value(i,false);let b=self.value(i,true);
-                writeln!(file,"{frequency:.17e},{:.17e},{:.17e},{:.17e},{:.17e},{unit}",a.re,a.im,b.re,b.im)?;
-            }Ok(())
-        })
+        modal::export_reconstruction(path, &self.result, self.channel, ResponseQuantity::ALL[self.quantity], || false)
     }
 }
 unsafe extern "system" fn procedure(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->LRESULT{

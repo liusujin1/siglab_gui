@@ -333,7 +333,12 @@ fn execute(product: vna_ui::Product, launch: fn(vna_ui::Options) -> Result<()>) 
         }
         Ok((width, height))
     }).transpose()?;
-    if ["--open","--workspace","--offline-session"].iter().filter(|name|arg(&args,name).is_some()).count()>1{
+    let startup_measurement_stdin = args.iter().any(|arg| arg == "--measurement-stdin");
+    if startup_measurement_stdin && product != vna_ui::Product::Analysis {
+        return Err(Error::Invalid("Only VIanalysis accepts a transferred measurement".into()));
+    }
+    if ["--open","--workspace","--offline-session"].iter().filter(|name|arg(&args,name).is_some()).count()
+        + usize::from(startup_measurement_stdin) > 1 {
         return Err(Error::Invalid("Choose one startup data, workspace or offline acquisition session".into()));
     }
     if arg(&args,"--replay-file").is_some()&&arg(&args,"--offline-session").is_none(){
@@ -349,7 +354,7 @@ fn execute(product: vna_ui::Product, launch: fn(vna_ui::Options) -> Result<()>) 
         _ => None,
     });
     launch(vna_ui::Options { product, smoke_ms: arg(&args,"--smoke-ms").and_then(|v|v.parse().ok()),
-        window_size,startup_acquisition,
+        window_size,startup_acquisition,startup_measurement_stdin,
         startup_path,workspace_path:arg(&args,"--workspace").map(PathBuf::from),
         report: arg(&args,"--report").map(PathBuf::from) })
 }
@@ -374,8 +379,8 @@ fn reexport_vna(source: PathBuf, target: PathBuf) -> Result<()> {
     if !loaded.datasets.iter().any(|entry| Some(entry.id) == loaded.active_dataset && entry.recorded_vna.is_some()) {
         return Err(Error::Invalid("VNA 转存需要含原始频谱存档的活动 VNA 数据集".into()));
     }
-    runtime.request(Request::Save { path: target, vna_display: None });
-    wait(&|snapshot| snapshot.status.starts_with("已导出完整原始数据"))?;
+    runtime.request(Request::Save { path: target, vna_display: None, notes: None });
+    wait(&|snapshot| snapshot.status.starts_with("已导出完整原始数据") || snapshot.status.starts_with("已导出 VNA 存档谱"))?;
     Ok(())
 }
 

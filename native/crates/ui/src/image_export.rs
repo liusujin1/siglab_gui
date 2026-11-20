@@ -2,6 +2,17 @@ use std::path::Path;
 use vna_core::{Error,Result};
 use windows_sys::Win32::Graphics::Gdi::*;
 
+fn dib_header(width: i32, height: i32, pixel_bytes: u32) -> [u8; 40] {
+    let mut header = [0; 40];
+    header[0..4].copy_from_slice(&40u32.to_le_bytes());
+    header[4..8].copy_from_slice(&width.to_le_bytes());
+    header[8..12].copy_from_slice(&(-height).to_le_bytes());
+    header[12..14].copy_from_slice(&1u16.to_le_bytes());
+    header[14..16].copy_from_slice(&32u16.to_le_bytes());
+    header[20..24].copy_from_slice(&pixel_bytes.to_le_bytes());
+    header
+}
+
 fn write_bgra(path:&Path,width:i32,height:i32,pixels:&[u8])->Result<()>{
     use std::io::Write;
     let size=(width as usize).checked_mul(height as usize).and_then(|v|v.checked_mul(4))
@@ -10,10 +21,8 @@ fn write_bgra(path:&Path,width:i32,height:i32,pixels:&[u8])->Result<()>{
     vna_formats::session::atomic_write(path,|file|{
         file.write_all(b"BM")?;file.write_all(&((size+54)as u32).to_le_bytes())?;
         file.write_all(&[0;4])?;file.write_all(&54u32.to_le_bytes())?;
-        file.write_all(&40u32.to_le_bytes())?;file.write_all(&width.to_le_bytes())?;file.write_all(&(-height).to_le_bytes())?;
-        file.write_all(&1u16.to_le_bytes())?;file.write_all(&32u16.to_le_bytes())?;
-        file.write_all(&0u32.to_le_bytes())?;file.write_all(&(size as u32).to_le_bytes())?;
-        file.write_all(&[0;16])?;file.write_all(pixels)?;Ok(())
+        file.write_all(&dib_header(width, height, size as u32))?;
+        file.write_all(pixels)?;Ok(())
     })
 }
 
@@ -38,6 +47,10 @@ pub unsafe fn read_bitmap(dc: HDC, bitmap: HBITMAP, width: i32, height: i32) -> 
 }
 
 pub unsafe fn save_region(source:HDC,area:windows_sys::Win32::Foundation::RECT,path:&Path)->Result<()>{
+    read_region(source, area)?.save(path)
+}
+
+unsafe fn read_region(source:HDC,area:windows_sys::Win32::Foundation::RECT)->Result<Bitmap>{
     let width=area.right-area.left;let height=area.bottom-area.top;
     if width<=0||height<=0||width as u64*height as u64>64*1024*1024{
         return Err(Error::Invalid("绘图导出范围无效或过大".into()));
@@ -48,10 +61,65 @@ pub unsafe fn save_region(source:HDC,area:windows_sys::Win32::Foundation::RECT,p
         return Err(std::io::Error::last_os_error().into());
     }
     let previous=SelectObject(dc,bitmap);
-    let copied=BitBlt(dc,0,0,width,height,source,area.left,area.top,SRCCOPY);
-    SelectObject(dc,previous);
-    let result=if copied!=0{save_bitmap(dc,bitmap,width,height,path)}else{Err(std::io::Error::last_os_error().into())};
+    let result = if previous == 0 {
+        Err(std::io::Error::last_os_error().into())
+    } else {
+        let copied=BitBlt(dc,0,0,width,height,source,area.left,area.top,SRCCOPY);
+        SelectObject(dc,previous);
+        if copied != 0 {
+            read_bitmap(dc, bitmap, width, height).map(|pixels| Bitmap { width, height, pixels })
+        } else {
+            Err(std::io::Error::last_os_error().into())
+        }
+    };
     DeleteObject(bitmap);DeleteDC(dc);result
+}
+
+pub struct Bitmap {
+    width: i32,
+    height: i32,
+    pixels: Vec<u8>,
+}
+
+impl Bitmap {
+    pub fn save(&self, path: &Path) -> Result<()> {
+        write_bgra(path, self.width, self.height, &self.pixels)
+    }
+
+    pub fn copy_to_clipboard(&self, window: isize) -> Result<()> {
+        use clipboard_win::{formats::CF_DIB, raw, Clipboard};
+        let mut dib = Vec::with_capacity(40 + self.pixels.len());
+        dib.extend_from_slice(&dib_header(self.width, self.height, self.pixels.len() as u32));
+        dib.extend_from_slice(&self.pixels);
+        let _clipboard = Clipboard::new_attempts_for(window as _, 5)
+            .map_err(|error| Error::Invalid(format!("无法打开剪贴板：{error}")))?;
+        raw::set(CF_DIB, &dib).map_err(|error| Error::Invalid(format!("无法复制图像：{error}")))
+    }
+}
+
+pub fn read_window_region(window: isize, area: [i32; 4]) -> Result<Bitmap> {
+    use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetClientRect};
+    let [left, top, right, bottom] = area;
+    unsafe {
+        let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetClientRect(window, &mut client) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let bounds = RECT {
+            left: left.max(client.left), top: top.max(client.top),
+            right: right.min(client.right), bottom: bottom.min(client.bottom),
+        };
+        let width = bounds.right - bounds.left;
+        let height = bounds.bottom - bounds.top;
+        if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > 16_777_216 {
+            return Err(Error::Invalid("绘图导出范围无效或过大".into()));
+        }
+        let source = GetDC(window);
+        if source == 0 { return Err(std::io::Error::last_os_error().into()); }
+        let result = read_region(source, bounds);
+        ReleaseDC(window, source);
+        result
+    }
 }
 
 #[cfg(test)]

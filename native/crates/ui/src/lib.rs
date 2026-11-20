@@ -10,23 +10,27 @@ mod dialog_layout;
 mod workspace_window;
 mod curve_editor;
 mod curve_presentation;
-mod plot_data;
-mod plot_interactions;
+pub mod plot_data;
+pub mod plot_interactions;
 mod plot_range;
 mod log_window;
 mod load_report;
 mod readme_editor;
 mod mimo_window;
 mod mimo_transfer;
+pub mod foundation;
+mod recipe_import;
 mod recording_window;
 mod modal_window;
+pub mod modal_inputs;
 mod modal_settings;
 mod candidate_settings;
 mod modal_plot;
 mod modal_quality;
 mod import_window;
-mod image_export;
+pub mod image_export;
 mod shape_window;
+pub use shape_window::Scene as ModalShapeScene;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Product { Test, Analysis }
@@ -44,6 +48,7 @@ pub struct Options {
     pub report: Option<std::path::PathBuf>,
     pub window_size: Option<(i32, i32)>,
     pub startup_acquisition:Option<StartupAcquisition>,
+    pub startup_measurement_stdin: bool,
 }
 
 pub fn run(options: Options) -> vna_core::Result<()> { window::run(options) }

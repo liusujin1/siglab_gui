@@ -2,7 +2,7 @@
 use super::{legacy_vna::{numeric, object_rows, scalar, structure}, mat::MatValue};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use vna_core::{Dataset, Error, Frame, Result, SessionConfig};
+use vna_core::{Dataset, Error, Result, SessionConfig};
 
 const MAX_CHANNELS: usize = 256;
 const MAX_VALUES: usize = 16_000_000;
@@ -140,10 +140,16 @@ pub struct RecordedSpectra {
     channels: Vec<String>,
     slots: Vec<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    sampled_channels: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     time_axis: Option<Bins>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel_list: Option<Bins>,
     frequencies: Bins,
     rbw: Option<f64>,
     window: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zero_padding: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_correction: Option<f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -157,7 +163,7 @@ pub struct RecordedSpectra {
 }
 
 impl RecordedSpectra {
-    pub(crate) fn read(variables: &BTreeMap<String, MatValue>, slm: &MatValue, dataset: &Dataset) -> Result<Self> {
+    pub(crate) fn read(variables: &BTreeMap<String, MatValue>, slm: &MatValue, dataset: &Dataset, sampled: &[String]) -> Result<Self> {
         let rows = object_rows(slm.field("scmeas"));
         let mut singles: Vec<_> = rows.iter().take(MAX_CHANNELS)
             .map(|row| SINGLE_FIELDS.map(|field| Bins::read(row.and_then(|row| row.get(field))))).collect();
@@ -197,9 +203,12 @@ impl RecordedSpectra {
         let time_axis = Bins::read(slm.field("tdxvec"));
         let spectra = Self {
             rate: dataset.sample_rate, channels: dataset.channel_names.clone(), slots,
+            sampled_channels: (!sampled.is_empty() && sampled != dataset.channel_names).then(|| sampled.to_vec()),
             time_axis: (!time_axis.real.is_empty()).then_some(time_axis),
+            channel_list: slm.field("clist").map(|value| Bins::read(Some(value))),
             frequencies: Bins::read(slm.field("fdxvec")), rbw: scalar(slm.field("rbw")),
             window: scalar(slm.field("winsel")), averages: scalar(slm.field("navg")),
+            zero_padding: scalar(slm.field("zpad")),
             window_correction: scalar(slm.field("wincor")),
             display_units: object_rows(slm.field("units")).into_iter().next().flatten()
                 .map_or_else(BTreeMap::new, |row| collect_settings(row, DISPLAY_UNIT_FIELDS)),
@@ -211,7 +220,7 @@ impl RecordedSpectra {
                     .map_or_else(BTreeMap::new, |row| collect_settings(row, CHANNEL_FIELDS))).collect(),
             }),
         };
-        spectra.validate(&dataset.channel_names, dataset.sample_rate)?;
+        spectra.validate(spectra.sampled_channel_names(), dataset.sample_rate)?;
         Ok(spectra)
     }
 
@@ -219,7 +228,13 @@ impl RecordedSpectra {
         let mut total = 0;
         let mut seen = BTreeSet::new();
         let count = self.singles.len();
-        if self.rate != sample_rate || self.channels != channels || self.slots.len() != channels.len()
+        let sampled = self.sampled_channel_names();
+        let mut catalog = self.channels.iter();
+        if self.rate != sample_rate || sampled != channels || self.slots.len() != self.channels.len()
+            || self.channels.iter().any(String::is_empty)
+            || self.channels.iter().collect::<BTreeSet<_>>().len() != self.channels.len()
+            || sampled.iter().any(|name| !catalog.any(|candidate| candidate == name))
+            || self.sampled_channels.as_ref().is_some_and(Vec::is_empty)
             || count == 0 || count > MAX_CHANNELS || self.slots.iter().any(|&slot| slot >= count)
             || self.slots.windows(2).any(|pair| pair[0] >= pair[1])
             || self.references.len() > count || self.references.iter().any(|entry| {
@@ -233,6 +248,7 @@ impl RecordedSpectra {
             })
             || self.settings.as_ref().is_some_and(|settings| settings.size(count).is_none())
             || self.time_axis.as_ref().is_some_and(|axis| !axis.validate(&mut total))
+            || self.channel_list.as_ref().is_some_and(|list| !list.validate(&mut total))
             || !self.frequencies.validate(&mut total) || !self.processing_options.validate(&mut total)
             || self.singles.iter().flatten().chain(self.references.iter()
                 .flat_map(|entry| entry.responses.iter().flat_map(|(_, bins)| bins))).any(|bins| !bins.validate(&mut total)) {
@@ -242,7 +258,7 @@ impl RecordedSpectra {
     }
 
     pub fn bin_values(&self) -> usize {
-        self.time_axis.iter().chain([&self.frequencies, &self.processing_options])
+        self.time_axis.iter().chain(self.channel_list.iter()).chain([&self.frequencies, &self.processing_options])
             .chain(self.singles.iter().flatten())
             .chain(self.references.iter().flat_map(|entry| entry.responses.iter().flat_map(|(_, bins)| bins)))
             .map(|bins| bins.real.len().saturating_add(bins.imaginary.len()))
@@ -250,16 +266,41 @@ impl RecordedSpectra {
                 .and_then(|settings| settings.size(self.singles.len())).unwrap_or(0).div_ceil(8))
     }
 
-    pub(super) fn export_session(&self, session: &SessionConfig, frame: &Frame) -> Result<SessionConfig> {
-        self.validate(&frame.channel_names, frame.sample_rate)?;
+    fn sampled_channel_names(&self) -> &[String] {
+        self.sampled_channels.as_deref().unwrap_or(&self.channels)
+    }
+
+    pub fn channel_names(&self) -> &[String] { &self.channels }
+
+    pub fn channel_number(&self, index: usize) -> Option<usize> {
+        self.slots.get(index).map(|slot| slot + 1)
+    }
+
+    pub(super) fn sample_rate(&self) -> f64 { self.rate }
+
+    pub fn average_count(&self) -> usize { self.averages.unwrap_or(0.) as usize }
+
+    pub(crate) fn has_spectra(&self) -> bool {
+        self.singles.iter().flatten().chain(self.references.iter()
+            .flat_map(|entry| entry.responses.iter().flat_map(|(_, bins)| bins)))
+            .any(|bins| !bins.real.is_empty())
+    }
+
+    pub(super) fn export_session(&self, session: &SessionConfig) -> Result<SessionConfig> {
+        self.validate(self.sampled_channel_names(), session.acquisition.sample_rate)?;
         let mut expanded = session.clone();
         expanded.ai_channels.clear();
         let mut slots = self.slots.iter().copied().zip(&self.channels).peekable();
         for index in 0..self.singles.len() {
             if slots.peek().is_some_and(|(slot, _)| *slot == index) {
                 let (_, name) = slots.next().unwrap();
-                expanded.ai_channels.push(session.ai_channels.iter().find(|channel| channel.enabled && channel.name == *name)
-                    .ok_or_else(|| Error::Invalid("原始 VNA 通道已不在导出配置中".into()))?.clone());
+                let channel = session.ai_channels.iter().find(|channel| channel.enabled && channel.name == *name);
+                if channel.is_none() && self.sampled_channel_names().contains(name) {
+                    return Err(Error::Invalid("原始 VNA 通道已不在导出配置中".into()));
+                }
+                expanded.ai_channels.push(channel.cloned().unwrap_or_else(|| vna_core::ChannelConfig {
+                    name: name.clone(), ..Default::default()
+                }));
             } else {
                 let mut name = format!("__vna_empty_{index}");
                 while self.channels.contains(&name) { name.push('_'); }
@@ -287,12 +328,21 @@ impl RecordedSpectra {
             }
         }
         if let Some(axis) = &self.time_axis { row.insert("tdxvec".into(), axis.mat()); }
+        if let Some(list) = &self.channel_list {
+            row.insert("clist".into(), list.mat());
+        } else {
+            row.remove("clist");
+        }
         row.insert("fdxvec".into(), self.frequencies.mat());
         for (field, value) in [("rbw", self.rbw), ("winsel", self.window), ("navg", self.averages)] {
             row.insert(field.into(), value.map_or(MatValue::Empty, |v| numeric(vec![v])));
         }
         if let Some(value) = self.window_correction {
             row.insert("wincor".into(), numeric(vec![value]));
+        }
+        row.remove("zpad");
+        if let Some(value) = self.zero_padding {
+            row.insert("zpad".into(), numeric(vec![value]));
         }
         if !self.display_units.is_empty() {
             let units = self.display_units.iter().map(|(name, value)| (name.clone(), value.mat())).collect();

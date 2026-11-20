@@ -149,6 +149,7 @@ try {
             next_id=1; curves=@(); log_sources=@{} }
         workspace_upper=@(); workspace_lower=@(); log_upper=$null; log_lower=$null; mimo_model=$null
         display=[ordered]@{ top='xy'; bottom='time'; value_mode='db'; dark=$true; integration_index=2
+            link_x_axes=$true
             visible_channels=@($original.channel_names[1])
             overlays=[ordered]@{ enabled=$true; slots=@(
                 ,@([ordered]@{trace='xy';mode='db';name='Recorded XY';color=1;x=@(3,1,3);y=@(-2,0,2)
@@ -159,6 +160,8 @@ try {
             views=@(
                 [ordered]@{ x=@(-2,3); y=@(-100,-20); cursor=1; tracking=$false; log_axes=@($false,$false)
                     xy_channel=$original.channel_names[0]
+                    appearance=@{show_grid=$false;show_axis_labels=$false;legend_size='small'}
+                    vc_levels=@()
                     curve_styles=[ordered]@{ 'Recorded XY'=[ordered]@{palette_index=4; width=3; pattern='dot'} }
                     annotations=@([ordered]@{ name='Project marker'; x=400; y=-50 }) }
                 @{}
@@ -232,8 +235,65 @@ try {
             $result.samples_received -ne $original.values[0].Count -or $result.frames_painted -lt 1) {
             throw 'Portable project window did not restore embedded datasets.'
         }
-        if ($result.top_trace -ne 'xy' -or $result.bottom_trace -ne 'time') {
-            throw 'egui project window did not restore the saved trace selection.'
+        if ($result.top_trace -ne 'xy' -or $result.bottom_trace -ne 'time' -or -not $result.link_x_axes) {
+            throw 'egui project window did not restore the saved trace selection or axis link preference.'
+        }
+        $topPlot, $bottomPlot = $result.plots
+        if ($topPlot.appearance.show_grid -ne $false -or $topPlot.appearance.show_axis_labels -ne $false -or
+            $topPlot.appearance.legend_size -ne 'small' -or -not $bottomPlot.appearance.show_grid -or
+            -not $bottomPlot.appearance.show_axis_labels -or $bottomPlot.appearance.legend_size -ne 'auto') {
+            throw 'egui project window did not restore independent plot appearance and legacy defaults.'
+        }
+        if (($result.visible_channels -join '|') -cne $original.channel_names[1] -or
+            $topPlot.value_mode -cne 'db' -or $bottomPlot.value_mode -cne 'db' -or
+            $topPlot.x_channel -cne $original.channel_names[0] -or
+            $topPlot.tracking -ne $false -or $topPlot.cursor -ne 1 -or -not $bottomPlot.tracking -or
+            $topPlot.curve_styles -ne 1 -or $topPlot.annotation_count -ne 1 -or
+            ($topPlot.log_axes -join ',') -ne 'False,False' -or
+            @($topPlot.series_points).Count -ne 1 -or $topPlot.series_points[0] -ne $original.values[0].Count -or
+            $topPlot.integration -ne 2 -or @($topPlot.vc).Count -ne 0 -or ($bottomPlot.vc -join ',') -ne 'B,C' -or
+            $topPlot.overlays -ne 1 -or $bottomPlot.overlays -ne 1 -or
+            $topPlot.visible_overlays -ne 1 -or $bottomPlot.visible_overlays -ne 1) {
+            throw "egui project window did not restore both plot views: $($result | ConvertTo-Json -Depth 8 -Compress)"
+        }
+        $hiddenProject = Join-Path $reportDirectory 'all-channels-hidden.vnaproject'
+        $document.display.visible_channels = @()
+        $document.display.all_channels_hidden = $true
+        $hiddenArchive = [IO.Compression.ZipFile]::Open($hiddenProject, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            $entry = $hiddenArchive.CreateEntry('project.json')
+            $writer = New-Object IO.StreamWriter($entry.Open(), $utf8)
+            try { $writer.Write(($document | ConvertTo-Json -Depth 30 -Compress)) } finally { $writer.Dispose() }
+        } finally { $hiddenArchive.Dispose() }
+        $report = Join-Path $reportDirectory 'VIanalysis-hidden-channels.json'
+        $arguments = "--open `"$hiddenProject`" --smoke-ms 1800 --size 960x600 --report `"$report`" --no-dialog"
+        $process = Start-Process -FilePath (Join-Path $PreviewDirectory 'VIanalysis.exe') -ArgumentList $arguments -PassThru -WindowStyle Hidden
+        if (-not $process.WaitForExit(15000)) {
+            Stop-Process -Id $process.Id -ErrorAction SilentlyContinue
+            throw 'Hidden-channel project window did not exit.'
+        }
+        if ($process.ExitCode -ne 0) { throw "Hidden-channel project window exited with $($process.ExitCode)." }
+        $result = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($result.frontend -ne 'egui' -or $result.error -or $result.dataset_count -ne 2 -or
+            @($result.visible_channels).Count -ne 0 -or @($result.plots[0].series_points).Count -ne 0 -or
+            @($result.plots[1].series_points).Count -ne 0) {
+            throw "egui project window did not restore an explicitly empty channel selection: $($result | ConvertTo-Json -Depth 8 -Compress)"
+        }
+        $frequencyTable = Join-Path $reportDirectory 'frequency-only.csv'
+        [IO.File]::WriteAllText($frequencyTable, "# plot_kind=psd`nfrequency_hz,PSD[V^2/Hz]`n1,2`n2,`n3,4`n", $utf8)
+        $report = Join-Path $reportDirectory 'VIanalysis-frequency-table.json'
+        $arguments = "--open `"$frequencyTable`" --smoke-ms 1800 --size 960x600 --report `"$report`" --no-dialog"
+        $process = Start-Process -FilePath (Join-Path $PreviewDirectory 'VIanalysis.exe') -ArgumentList $arguments -PassThru -WindowStyle Hidden
+        if (-not $process.WaitForExit(15000)) {
+            Stop-Process -Id $process.Id -ErrorAction SilentlyContinue
+            throw 'Frequency table window did not exit.'
+        }
+        if ($process.ExitCode -ne 0) { throw "Frequency table window exited with $($process.ExitCode)." }
+        $result = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($result.frontend -ne 'egui' -or $result.error -or $result.dataset_count -ne 0 -or
+            $result.table_count -ne 1 -or $null -eq $result.active_table -or
+            $result.bottom_trace -ne 'psd' -or $result.plots[1].series_points[0] -ne 3) {
+            throw "egui frequency table window did not open and plot the raw source: $($result | ConvertTo-Json -Depth 8 -Compress)"
         }
         $report = Join-Path $reportDirectory 'VIanalysis-win32-reference-project.json'
         $arguments = "--analysis-ui --open `"$projectPath`" --smoke-ms 1800 --size 960x600 --report `"$report`" --no-dialog"
@@ -270,15 +330,17 @@ try {
         }
         if ($process.ExitCode -ne 0) { throw "Native impact replay exited with $($process.ExitCode)." }
         $result = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($result.frontend -ne 'egui' -or $result.error -or $result.average_count -ne 3 -or $result.samples_received -ne 4608 -or
+        if ($result.frontend -ne 'egui' -or $result.error -or $result.average_count -ne 3 -or
+            $null -eq $result.last_frame_end_sample -or $result.samples_received -lt $result.last_frame_end_sample -or
+            $result.samples_received -gt 4608 -or
             $result.impact.attempted -ne 5 -or $result.impact.accepted -ne 3 -or -not $result.impact.complete -or
             $result.first_hit.full_scale_v -ne 1.25 -or $result.first_hit.trigger_level_v -ne 0.35 -or
             $result.first_hit.hardware_reconfigured) {
             throw 'Native impact replay did not preserve triggered/accepted counts and software range.'
         }
         if ($result.acquisition_quality.backend -ne 'replay' -or
-            $result.acquisition_quality.channels.ai0.samples -ne 4608) {
-            throw 'Replay quality report did not count all raw samples.'
+            $result.acquisition_quality.channels.ai0.samples -ne $result.samples_received) {
+            throw 'Replay quality report did not count the raw samples delivered before stopping.'
         }
     }
     Write-Host "Preview verification passed: $reportDirectory"

@@ -35,6 +35,121 @@ fn stopping_during_startup_does_not_start_a_late_capture() {
 }
 
 #[test]
+fn isolated_replay_keeps_full_frame_when_legacy_padding_is_enabled() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("padding.npz");
+    let output = directory.path().join("padding.vna");
+    let mut session = SessionConfig::default();
+    session.ai_channels.truncate(2);
+    session.acquisition.sample_rate = 1024.;
+    session.acquisition.frame_size = 128;
+    session.acquisition.averaging.count = 2;
+    session.acquisition.processing_window = "flattop".into();
+    session.acquisition.zero_padding = true;
+    let mut volts = vec![vec![0.; 256]; 2];
+    for offset in [0, 128] {
+        volts[0][offset + 23] = 1.;
+        volts[1][offset + 25] = 2.;
+        volts[0][offset + 90] = -4.;
+        volts[1][offset + 94] = 3.;
+    }
+    let frame = Frame {
+        sample_rate: 1024.,
+        channel_names: vec!["ai0".into(), "ai1".into()],
+        volts,
+        frame_index: 0,
+        start_unix_ns: 0,
+        metadata: Default::default(),
+    };
+    vna_formats::write_npz(&input, &frame, None).unwrap();
+    let run = runtime();
+    start(&run, session, "replay", Some(&input), Mode::Average, None);
+    let done = wait(&run, |view| !view.running && !view.busy && view.acquisition_quality.is_some());
+    assert_eq!(done.average_count, 2);
+    assert_eq!(done.samples, 256);
+    let capture = done.frame.unwrap();
+    let measurement = done.measurement.unwrap();
+    assert_eq!(capture.volts[0], frame.volts[0][128..]);
+    assert_eq!(capture.volts[1], frame.volts[1][128..]);
+    assert_eq!(measurement.frequencies[1], 8.);
+    assert_eq!(measurement.metadata["processing_window"], "flattop");
+    assert_eq!(measurement.metadata["zero_padding"], true);
+    let correlation = vna_core::dsp::padded_correlation(&measurement, 1, false).unwrap().unwrap();
+    assert_eq!(correlation.len(), 128);
+    assert!(correlation[66].abs() > 1e-6);
+    assert!(correlation[70].abs() < 1e-12);
+    run.request(Request::Save { path: output.clone(), vna_display: None, notes: None });
+    wait(&run, |view| !view.busy && output.is_file() && view.status.contains("已保存"));
+    let stored = vna_formats::legacy_vna::read_acquisition_settings(&output).unwrap();
+    assert!(stored.session.acquisition.zero_padding);
+    assert_eq!(stored.session.acquisition.processing_window, "flattop");
+    let archive = vna_formats::load_dataset(&output, 0.).unwrap();
+    assert_eq!(archive.values, capture.volts);
+}
+
+#[test]
+fn isolated_max_overlap_replay_keeps_four_channel_samples_and_vna_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("max-overlap.npz");
+    let output = directory.path().join("Measurement072.vna");
+    let mut session = SessionConfig::default();
+    session.acquisition.sample_rate = 1024.;
+    session.acquisition.frame_size = 128;
+    session.acquisition.overlap_percent = 100;
+    session.acquisition.averaging.count = 3;
+    let frame = Frame {
+        sample_rate: 1024.,
+        channel_names: (0..4).map(|channel| format!("ai{channel}")).collect(),
+        volts: (1..=4).map(|channel| (0..300).map(|sample| {
+            (f64::from(sample) / 9.).sin() * f64::from(channel)
+        }).collect()).collect(),
+        frame_index: 0,
+        start_unix_ns: 0,
+        metadata: Default::default(),
+    };
+    vna_formats::write_npz(&source, &frame, None).unwrap();
+    let run = runtime();
+    start(&run, session, "replay", Some(&source), Mode::Average, None);
+    let done = wait(&run, |view| !view.running && !view.busy && view.acquisition_quality.is_some());
+    assert_eq!(done.average_count, 3);
+    // The packet that completes the third frame also contains a fourth overlapping frame.
+    assert_eq!(done.samples, 182);
+    assert_eq!(done.trigger.as_ref().unwrap().frames, 3);
+    let expected: Vec<_> = frame.volts.iter().map(|channel| channel[32..160].to_vec()).collect();
+    assert_eq!(done.frame.as_ref().unwrap().volts, expected);
+    assert_eq!(*done.time, expected);
+    assert_eq!(done.acquisition_quality.unwrap().channels["ai0"].samples, done.samples);
+    run.request(Request::Save { path: output.clone(), vna_display: None, notes: None });
+    wait(&run, |view| !view.busy && output.is_file() && view.status.contains("已保存"));
+    let stored = vna_formats::legacy_vna::read_acquisition_settings(&output).unwrap();
+    assert_eq!(stored.session.acquisition.overlap_percent, 100);
+    assert_eq!(stored.session.acquisition.averaging.count, 3);
+    let reopened = vna_formats::load_dataset(&output, 0.).unwrap();
+    assert_eq!(reopened.values, expected);
+    assert_eq!(reopened.sample_rate, 1024.);
+}
+
+#[test]
+fn peak_hold_stops_at_target_but_exponential_average_keeps_running() {
+    let run = runtime();
+    let mut session = SessionConfig::default();
+    session.acquisition.sample_rate = 1024.;
+    session.acquisition.frame_size = 128;
+    session.acquisition.averaging.count = 2;
+    session.acquisition.averaging.mode = "peak".into();
+    start(&run, session.clone(), "simulated", None, Mode::Average, None);
+    let peak = wait(&run, |view| !view.running && !view.busy && view.acquisition_quality.is_some());
+    assert_eq!(peak.average_count, 2);
+    assert_eq!(peak.trigger.as_ref().unwrap().frames, 2);
+
+    session.acquisition.averaging.mode = "exponential".into();
+    start(&run, session, "simulated", None, Mode::Average, None);
+    let exponential = wait(&run, |view| view.running && view.average_count > 2);
+    assert!(exponential.acquisition_quality.is_none());
+    stop(&run);
+}
+
+#[test]
 fn dasp_raw_record_can_be_analyzed_and_replayed_through_the_isolated_host() {
     let folder = tempfile::tempdir().unwrap();
     let source = folder.path().join("原始记录");
@@ -91,7 +206,7 @@ fn test_notes_survive_capture_and_save_without_replacing_other_conditions() {
     wait(&runtime, |snapshot| snapshot.frame.is_some());
     stop(&runtime);
     let json = folder.path().join("capture006.json");
-    runtime.request(Request::Save { path: json.clone(), vna_display: None });
+    runtime.request(Request::Save { path: json.clone(), vna_display: None, notes: None });
     wait(&runtime, |snapshot| json.exists() && !snapshot.busy);
     assert_eq!(vna_formats::session::read_session(&json).unwrap().notes, notes);
 
@@ -100,10 +215,10 @@ fn test_notes_survive_capture_and_save_without_replacing_other_conditions() {
     if !bridge.is_file() { return; }
     std::env::set_var("VNA_FORMATS_DLL", bridge);
     let readme = folder.path().join("readme.txt");
-    std::fs::write(&readme, "003：原有工况\n007：下一组\n").unwrap();
+    std::fs::write(&readme, "003：原有工况\n006：待替换\n007：下一组\n").unwrap();
     let vna = folder.path().join("capture006.vna");
     let display = vna_formats::legacy_vna::LegacyDisplay {
-        single: true,
+        single: false,
         panels: [Some(vna_formats::legacy_vna::LegacyPanel {
             trace: vna_core::traces::TraceKind::Psd,
             value_mode: Some(vna_core::traces::ValueMode::DbPerSqrtHz),
@@ -112,16 +227,31 @@ fn test_notes_survive_capture_and_save_without_replacing_other_conditions() {
             history: vna_formats::project::ViewHistory { previous: vec![[None, None]], next: vec![[Some([10., 50.]), None]] },
             original_display_units: false,
             xy_channel: None, xy_x_mode: None,
-        }), None],
+        }), Some(vna_formats::legacy_vna::LegacyPanel {
+            trace: vna_core::traces::TraceKind::Time,
+            value_mode: Some(vna_core::traces::ValueMode::Real),
+            log_axes: [false, false], x: Some([0., 0.5]), y: Some([-1.5625, 1.5625]),
+            channels: Some(vec!["ai0".into(), "ai3".into()]),
+            reference: None, integration_index: 1, window_correction: None,
+            x_unit: vna_core::traces::XAxisUnit::Milliseconds,
+            history: Default::default(), original_display_units: false,
+            xy_channel: None, xy_x_mode: None,
+        })],
     };
-    runtime.request(Request::Save { path: vna.clone(), vna_display: Some(display.clone()) });
+    let captured = runtime.snapshot();
+    let edited_notes = "四通道激励\n已调整测点";
+    runtime.request(Request::Save { path: vna.clone(), vna_display: Some(display.clone()), notes: Some(edited_notes.into()) });
     wait(&runtime, |snapshot| vna.exists() && !snapshot.busy && snapshot.error.is_none());
     let recorded = vna_formats::load_dataset(&vna, 0.).unwrap();
-    assert_eq!(recorded.metadata["notes"], notes);
+    assert_eq!(recorded.metadata["notes"], edited_notes);
+    assert_eq!(recorded.values, captured.frame.unwrap().volts);
     let mut expected_display = display;
     expected_display.panels[0].as_mut().unwrap().channels = Some(vec![recorded.channel_names[1].clone()]);
+    expected_display.panels[1].as_mut().unwrap().channels = Some(vec![
+        recorded.channel_names[0].clone(), recorded.channel_names[3].clone(),
+    ]);
     assert_eq!(recorded.metadata["legacy_display"], serde_json::to_value(&expected_display).unwrap());
-    assert_eq!(std::fs::read_to_string(&readme).unwrap(), "\u{feff}003：原有工况\n006：四通道激励 候选配置\n007：下一组\n");
+    assert_eq!(std::fs::read_to_string(&readme).unwrap(), "\u{feff}003：原有工况\n006：四通道激励 已调整测点\n007：下一组\n");
     assert_eq!(runtime.snapshot().test_condition_file.as_deref(), Some(vna.as_path()));
     let editor = vna_formats::text::ReadmeEditor::open(&vna).unwrap();
     let report = editor.save("003：原有工况\r\n006：完成复测\r\n007：下一组\r\n").unwrap();
@@ -171,7 +301,7 @@ fn offline_vna_reexport_retains_recorded_settings_without_reconfiguring_the_sess
     let original = loaded.dataset.unwrap();
     assert_eq!(original.metadata["legacy_recorded_channel_settings"][0]["full_scale"], 1.4);
     assert_eq!(original.metadata["legacy_recorded_channel_settings"][0]["iepe_current_ma"], 4.);
-    runtime.request(Request::Save { path: output.clone(), vna_display: None });
+    runtime.request(Request::Save { path: output.clone(), vna_display: None, notes: None });
     wait(&runtime, |snapshot| !snapshot.busy && snapshot.status.contains("完整原始数据"));
     let restored = vna_formats::load_dataset(&output, 0.).unwrap();
     assert_eq!(restored.values, frame.volts);
@@ -207,7 +337,7 @@ fn vna_reexport_from_portable_project_uses_original_spectra_without_the_source_f
     let restored = Runtime::start(Product::Analysis);
     restored.request(Request::Load { path: project });
     wait(&restored, |s| !s.busy && s.status == "分析工程已恢复");
-    restored.request(Request::Save { path: output.clone(), vna_display: None });
+    restored.request(Request::Save { path: output.clone(), vna_display: None, notes: None });
     wait(&restored, |s| !s.busy && s.status.contains("完整原始数据"));
     let AnalysisSource::Legacy(actual, actual_curves, Some(actual_spectra)) =
         load_for_analysis(&output, 0., &AtomicBool::new(false)).unwrap() else { panic!("missing re-exported spectra") };
@@ -365,7 +495,7 @@ fn isolated_replay_establishes_a_good_pair_rejects_outliers_and_applies_software
     session.acquisition.trigger.mode="Every Frame".into();session.acquisition.trigger.level=0.5;
     session.acquisition.trigger.pretrigger_samples=-10;
     let runtime=runtime();start(&runtime,session,"replay",Some(&path),Mode::Average,None);
-    let complete=wait(&runtime,|s|!s.busy&&!s.running&&s.samples==4608);
+    let complete=wait(&runtime,|s|!s.busy&&!s.running&&s.acquisition_quality.is_some());
     assert_eq!(complete.average_count,3);assert_eq!(complete.session.acquisition.sample_rate,1024.);
     assert_eq!(complete.time[0].iter().copied().fold(0.,f64::max),1.);
     let report=complete.impact.as_ref().unwrap();assert_eq!(report.attempted,5);assert_eq!(report.accepted,3);assert!(report.complete);
@@ -381,6 +511,8 @@ fn isolated_replay_establishes_a_good_pair_rejects_outliers_and_applies_software
     let measure=complete.measurement.unwrap();
     for value in &measure.frf[1]{assert!((value.norm()-2.).abs()<1e-10);}
     let raw=complete.frame.unwrap();assert_eq!(raw.volts[0].iter().copied().fold(0.,f64::max),1.);
+    let frame_end = raw.metadata["sample_start_index"].as_u64().unwrap() + raw.volts[0].len() as u64;
+    assert!((frame_end..=4608).contains(&complete.samples));
 }
 #[test]
 fn replay_recording_keeps_single_sample_tail_and_never_averages_a_partial_frame(){
@@ -498,7 +630,7 @@ fn replay_dc_removal_keeps_raw_recording_and_never_filters_a_saved_capture_twice
     if snapshot_format_available { formats.extend(["vna", "h5"]); }
     for extension in formats {
         let archive = folder.path().join(format!("已去直流.{extension}"));
-        run.request(Request::Save { path: archive.clone(), vna_display: None });
+        run.request(Request::Save { path: archive.clone(), vna_display: None, notes: None });
         wait(&run, |view| !view.busy && archive.is_file());
         let dataset = vna_formats::load_dataset(&archive, 0.0).unwrap();
         assert_eq!(dataset.metadata["dc_removed"], true, "{extension}");
@@ -566,7 +698,7 @@ fn acquisition_defaults_are_backend_specific_and_preserve_existing_measurements(
     assert_eq!(restored.session.acquisition.sample_rate, 2560.0);
     assert_eq!(restored.notes, "本次采集工况");
     let capture = folder.path().join("旧测量.json");
-    run.request(Request::Save { path: capture.clone(), vna_display: None });
+    run.request(Request::Save { path: capture.clone(), vna_display: None, notes: None });
     wait(&run, |view| !view.busy && capture.is_file());
     let saved_config = vna_formats::session::read_session(&capture).unwrap();
     assert_eq!(saved_config.acquisition.sample_rate, 2560.0);

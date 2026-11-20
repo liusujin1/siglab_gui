@@ -102,7 +102,7 @@ pub fn estimate(analysis:&AnalysisResult,inputs:&[usize],outputs:&[usize],option
 
 pub fn from_transfer_curves(
     title: String, input_units: Vec<String>, output_units: Vec<String>, curves: &[&WorkspaceCurve],
-    options: EstimateOptions, cancel: &AtomicBool, progress: &mut impl FnMut(usize, usize),
+    path: crate::curves::Direction, options: EstimateOptions, cancel: &AtomicBool, progress: &mut impl FnMut(usize, usize),
 ) -> Result<Model> {
     let inputs = input_units.len();
     let outputs = output_units.len();
@@ -154,11 +154,15 @@ pub fn from_transfer_curves(
         if index % 16 == 0 || index + 1 == grid.len() { progress(index + 1, grid.len()); }
     }
     let axes = ["X", "Y", "Z"];
+    let (input_label, output_label) = match path {
+        crate::curves::Direction::BaseToTop => ("基底", "顶部"),
+        crate::curves::Direction::TopToBase => ("顶部", "基底"),
+    };
     if !magnitude_only.iter().any(|value| *value) { magnitude_only.clear(); }
     let model = Model {
         format: "pythonvna-native-coupling".into(), version: if magnitude_only.is_empty() { 2 } else { 3 }, title,
-        input_names: axes[..inputs].iter().map(|axis| format!("基底 {axis}")).collect(),
-        output_names: axes[..outputs].iter().map(|axis| format!("顶部 {axis}")).collect(),
+        input_names: axes[..inputs].iter().map(|axis| format!("{input_label} {axis}")).collect(),
+        output_names: axes[..outputs].iter().map(|axis| format!("{output_label} {axis}")).collect(),
         input_units, output_units, source_analysis: None, options, estimate: None,
         imported_transfer: Some(MatrixSpectrum { frequencies: grid, values }), transfer_sources: sources, magnitude_only,
     };
@@ -169,6 +173,10 @@ pub fn from_transfer_curves(
 fn same_unit(a: &str, b: &str) -> bool {
     let normalize = |unit: &str| unit.replace('²', "^2").replace(' ', "");
     normalize(a) == normalize(b)
+}
+
+pub fn matches_psd_unit(density: &str, axis_unit: &str) -> bool {
+    same_unit(density, &units::density(axis_unit))
 }
 
 fn check_grid_size(grid: &[f64]) -> Result<()> {
@@ -190,6 +198,8 @@ pub struct InverseVerification {
     pub target: MatrixSpectrum,
     pub reconstructed: MatrixSpectrum,
     pub regularization_floor: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_psd_adjusted_bins: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,11 +212,13 @@ pub struct Evaluation {
     pub verification: Option<InverseVerification>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_channels: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub psd_sources: Vec<String>,
 }
 
 impl Evaluation {
     pub fn measured_output(spectrum: MatrixSpectrum) -> Self {
-        Self { spectrum, direction: None, verification: None, archived_channels: None }
+        Self { spectrum, direction: None, verification: None, archived_channels: None, psd_sources: Vec::new() }
     }
 
     pub fn matrix(&self, group: MatrixGroup) -> Option<&MatrixSpectrum> {
@@ -247,6 +259,14 @@ impl Evaluation {
                 return Err(Error::Invalid("存档互谱的通道标记无效".into()));
             }
         }
+        if !self.psd_sources.is_empty() {
+            let count = if self.direction == Some(Direction::Forward) { model.input_names.len() } else { model.output_names.len() };
+            if !matches!(self.direction, Some(Direction::Forward | Direction::InverseIndependent))
+                || self.psd_sources.len() != count || self.archived_channels.is_some()
+                || self.psd_sources.iter().any(|name| name.trim().is_empty() || name.len() > 4096) {
+                return Err(Error::Invalid("工作区 PSD 或 VC 参考线的轴标记无效".into()));
+            }
+        }
         if !model.has_complete_phase() && (matches!(self.direction, None | Some(Direction::Inverse))
             || !self.spectrum.is_diagonal()) {
             return Err(Error::Invalid("仅幅值模型只支持独立 PSD 结果".into()));
@@ -260,6 +280,11 @@ impl Evaluation {
             }
             if !verification.regularization_floor.is_finite() || verification.regularization_floor < 0. {
                 return Err(Error::Invalid("MIMO 校核正则化无效".into()));
+            }
+            if verification.target_psd_adjusted_bins.is_some_and(|count| {
+                self.direction != Some(Direction::Inverse) || count > axis.len()
+            }) {
+                return Err(Error::Invalid("MIMO 目标 PSD 修正频点数无效".into()));
             }
             if !model.has_complete_phase() && (!verification.target.is_diagonal() || !verification.reconstructed.is_diagonal()) {
                 return Err(Error::Invalid("仅幅值模型的校核结果必须是独立 PSD".into()));
@@ -323,10 +348,17 @@ pub fn evaluate(model:&Model,analysis:&AnalysisResult,channels:&[usize],directio
     solve(transfer, grid, |f| Ok(matrix_at(&spectra, f)), direction, floor, model.has_complete_phase(), cancel, progress)
 }
 
+#[derive(Clone, Copy)]
+pub enum PsdInput<'a> {
+    Curve(&'a WorkspaceCurve),
+    Vc(crate::vc::Level),
+}
+
 pub fn evaluate_psd(
-    model: &Model, curves: &[&WorkspaceCurve], direction: Direction, floor: f64,
+    model: &Model, sources: &[PsdInput<'_>], direction: Direction, floor: f64,
     cancel: &AtomicBool, progress: &mut impl FnMut(usize, usize),
 ) -> Result<Evaluation> {
+    use std::borrow::Cow;
     use num_complex::Complex64;
     model.validate()?;
     if direction == Direction::Inverse {
@@ -337,31 +369,49 @@ pub fn evaluate_psd(
     }
     let units = if direction == Direction::Forward { &model.input_units } else { &model.output_units };
     let mut selected = HashSet::new();
-    if curves.len() != units.len() || curves.iter().any(|curve| !selected.insert(curve.id)) {
+    if sources.len() != units.len() || sources.iter().any(|source| match source {
+        PsdInput::Curve(curve) => !selected.insert(curve.id),
+        PsdInput::Vc(_) => false,
+    }) {
         return Err(Error::Invalid("请选择与模型轴顺序对应且互不重复的 PSD 曲线".into()));
     }
     let transfer = model.transfer()?;
     let mut grid = transfer.frequencies.clone();
-    let mut inputs = Vec::with_capacity(curves.len());
-    for (curve, unit) in curves.iter().zip(units) {
-        let expected_unit = crate::units::density(unit);
-        let CurveData::Real { x, y } = &curve.data else {
-            return Err(Error::Invalid("工作区目标必须为实数 PSD".into()));
+    let mut inputs = Vec::with_capacity(sources.len());
+    for (source, unit) in sources.iter().zip(units) {
+        let (axis, values, name) = match source {
+            PsdInput::Curve(curve) => {
+                let expected_unit = crate::units::density(unit);
+                let CurveData::Real { x, y } = &curve.data else {
+                    return Err(Error::Invalid("工作区目标必须为实数 PSD".into()));
+                };
+                if curve.trace != TraceKind::Psd || !matches_psd_unit(&curve.unit, unit) {
+                    return Err(Error::Invalid(format!("{} 的谱类型或单位不符，需要 {}", curve.name, expected_unit)));
+                }
+                curve.data.validate()?;
+                let first = x.partition_point(|&value| value <= 0.);
+                (Cow::Borrowed(&x[first..]), Cow::Borrowed(&y[first..]), curve.name.as_str())
+            }
+            PsdInput::Vc(level) => {
+                let Some((order, scale)) = crate::units::motion(unit) else {
+                    return Err(Error::Invalid(format!("{} 需要振动单位，当前模型轴单位为 {unit}", level.name())));
+                };
+                let curve = level.acceleration_on_grid(&transfer.frequencies)?;
+                let values: Vec<_> = curve.x.iter().zip(curve.y).map(|(&frequency, acceleration)| {
+                    let gain = (2. * std::f64::consts::PI * frequency).powi(order - 2) / scale;
+                    Some(acceleration * gain * gain)
+                }).collect();
+                (Cow::Owned(curve.x), Cow::Owned(values), level.name())
+            }
         };
-        if curve.trace != TraceKind::Psd || !same_unit(&curve.unit, &expected_unit) {
-            return Err(Error::Invalid(format!("{} 的谱类型或单位不符，需要 {}", curve.name, expected_unit)));
-        }
-        curve.data.validate()?;
-        let first = x.partition_point(|&value| value <= 0.);
-        let axis = &x[first..];
-        grid = common_grid(&grid, axis)?;
-        inputs.push((axis, &y[first..], &curve.name));
+        grid = common_grid(&grid, &axis)?;
+        inputs.push((axis, values, name));
     }
     check_grid_size(&grid)?;
     let size = inputs.len();
-    solve(transfer, grid, |f| {
+    let mut result = solve(transfer, grid, |f| {
         let mut matrix = vec![vec![Complex64::default(); size]; size];
-        for (index, &(axis, values, name)) in inputs.iter().enumerate() {
+        for (index, (axis, values, name)) in inputs.iter().enumerate() {
             let (lower, upper, fraction) = bracket(axis, f);
             match (values[lower], values[upper]) {
                 (Some(left), Some(right)) if left >= 0. && right >= 0. => {
@@ -371,7 +421,9 @@ pub fn evaluate_psd(
             }
         }
         Ok(matrix)
-    }, direction, floor, model.has_complete_phase(), cancel, progress)
+    }, direction, floor, model.has_complete_phase(), cancel, progress)?;
+    result.psd_sources = inputs.iter().map(|(_, _, name)| (*name).to_owned()).collect();
+    Ok(result)
 }
 
 fn solve(
@@ -383,6 +435,7 @@ fn solve(
     let mut primary = Vec::with_capacity(grid.len());
     let mut target = Vec::new();
     let mut reconstructed = Vec::new();
+    let mut target_psd_adjusted_bins = 0;
     for (index, &frequency) in grid.iter().enumerate() {
         if cancel.load(Ordering::Relaxed){return Err(Error::Invalid("已取消耦合计算".into()));}
         let h = MatrixSpectrum { frequencies: vec![frequency], values: vec![matrix_at(transfer, frequency)] };
@@ -402,7 +455,8 @@ fn solve(
                 mimo::predict_independent_power(&h, &[diagonal(&s.values[0])])?
             },
             Direction::Inverse => {
-                let inferred = mimo::invert(&h, &s, floor)?;
+                let (inferred, adjusted) = mimo::invert_with_target_projection(&h, &s, floor)?;
+                target_psd_adjusted_bins += adjusted;
                 reconstructed.extend(mimo::predict(&h, &inferred)?.values);
                 inferred
             }
@@ -427,10 +481,11 @@ fn solve(
             target: MatrixSpectrum { frequencies: grid.clone(), values: target },
             reconstructed: MatrixSpectrum { frequencies: grid.clone(), values: reconstructed },
             regularization_floor: floor,
+            target_psd_adjusted_bins: (direction == Direction::Inverse).then_some(target_psd_adjusted_bins),
         })
     };
     Ok(Evaluation { spectrum: MatrixSpectrum { frequencies: grid, values: primary },
-        direction: Some(direction), verification, archived_channels: None })
+        direction: Some(direction), verification, archived_channels: None, psd_sources: Vec::new() })
 }
 
 pub fn transfer_curves(model:&Model,workspace:&mut Workspace)->Result<Vec<u64>> {
@@ -470,6 +525,12 @@ pub fn evaluation_curves(model: &Model, result: &Evaluation, parent_ids: &[u64],
     } else {
         append_curves(&mut curves, &result.spectrum, (names, units),
             ("MIMO 正向", "predicted_response"), parent_ids, false, cancel)?;
+    }
+    if !result.psd_sources.is_empty() {
+        let sources = serde_json::json!(result.psd_sources);
+        for curve in &mut curves {
+            curve.provenance.metadata.insert("mimo_psd_sources".into(), sources.clone());
+        }
     }
     Ok(curves)
 }
@@ -582,17 +643,17 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         let build = |curve: &WorkspaceCurve| from_transfer_curves("model".into(), vec!["N".into()], vec!["m/s^2".into()],
-            &[curve], Default::default(), &cancel, &mut |_, _| {});
+            &[curve], crate::curves::Direction::BaseToTop, Default::default(), &cancel, &mut |_, _| {});
         let model = build(&frf).unwrap();
         assert!(model.estimate.is_none());
-        let inverse = evaluate_psd(&model, &[&psd], Direction::InverseIndependent, 0., &cancel, &mut |_, _| {}).unwrap();
+        let inverse = evaluate_psd(&model, &[PsdInput::Curve(&psd)], Direction::InverseIndependent, 0., &cancel, &mut |_, _| {}).unwrap();
         assert_eq!(inverse.spectrum.frequencies, [2., 3.]);
         assert!((inverse.spectrum.values[0][0][0].re - 4.).abs() < 1e-10);
         assert!((inverse.spectrum.values[1][0][0].re - 2.).abs() < 1e-10);
         let verification = inverse.verification.unwrap();
         assert!(verification.reconstructed.values.iter().all(|bin| (bin[0][0].re - 8.).abs() < 1e-10));
         if let CurveData::Real { y, .. } = &mut psd.data { y[1] = None; }
-        assert!(evaluate_psd(&model, &[&psd], Direction::InverseIndependent, 0., &cancel, &mut |_, _| {}).is_err());
+        assert!(evaluate_psd(&model, &[PsdInput::Curve(&psd)], Direction::InverseIndependent, 0., &cancel, &mut |_, _| {}).is_err());
         let wrong_unit = WorkspaceCurve { unit: "V/N".into(), ..frf };
         assert!(build(&wrong_unit).is_err());
     }
@@ -613,8 +674,8 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         let model = from_transfer_curves("model".into(), vec!["N".into()], vec!["g".into()],
-            &[&frf], Default::default(), &cancel, &mut |_, _| {}).unwrap();
-        let computed = evaluate_psd(&model, &[&target], Direction::InverseIndependent, 2., &cancel, &mut |_, _| {}).unwrap();
+            &[&frf], crate::curves::Direction::BaseToTop, Default::default(), &cancel, &mut |_, _| {}).unwrap();
+        let computed = evaluate_psd(&model, &[PsdInput::Curve(&target)], Direction::InverseIndependent, 2., &cancel, &mut |_, _| {}).unwrap();
         let verify = computed.verification.as_ref().unwrap();
         assert!((computed.spectrum.values[0][0][0].re - 2.).abs() < 1e-10);
         assert!((verify.reconstructed.values[0][0][0].re - 8.).abs() < 1e-10);

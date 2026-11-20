@@ -73,13 +73,20 @@ pub struct Identification {
     pub channel_errors:Option<Vec<f64>>,pub residual_coefficients:Option<Vec<Vec<Complex64>>>,
     pub modes:Vec<Mode>,pub automac:Vec<Vec<f64>>,pub driving_index:usize,pub warnings:Vec<String>,
     pub poles:Vec<Pole>,pub diagnostics:Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub historical: bool,
 }
 impl Identification {
     pub(crate) fn empty(data:&Input)->Self {
         Self{fingerprint:data.fingerprint.clone(),algorithm:super::ALGORITHM.into(),settings:data.settings.clone(),
             frequency_hz:data.frequency_hz.clone(),measured:data.receptance.clone(),reconstructed:None,
             channel_errors:None,residual_coefficients:None,modes:vec![],automac:vec![],driving_index:data.driving_index,
-            warnings:data.warnings.clone(),poles:vec![],diagnostics:vec![]}
+            warnings:data.warnings.clone(),poles:vec![],diagnostics:vec![],historical:false}
+    }
+
+    pub fn is_historical(&self) -> bool {
+        self.historical || self.modes.iter().any(|mode| mode.status == "历史结果，仅供比对，请重新识别")
+            || self.poles.iter().any(|pole| pole.stability_reason == "跨实现导入，请重新识别")
     }
 }
 pub fn pole_rows(data:&Input,cancel:&AtomicBool,progress:&mut impl FnMut(usize,&str))->Result<Vec<Pole>> {

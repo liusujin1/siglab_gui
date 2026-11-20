@@ -8,6 +8,8 @@ use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader:
     UI::{Controls::*, Controls::Dialogs::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*}};
 #[path = "detached_plot.rs"]
 mod detached_plot;
+#[path = "foundation_window.rs"]
+mod foundation_window;
 
 const OPEN: usize = 101;
 const SAVE: usize = 102;
@@ -72,6 +74,7 @@ const CLEAR_USB_DC_BASELINES: usize = 249;
 const SAVE_ACQUISITION_DEFAULT: usize = 295;
 const RESTORE_ACQUISITION_DEFAULT: usize = 296;
 const IMPORT_LEGACY_ACQUISITION_DEFAULT: usize = 297;
+const FOUNDATION_WINDOW: usize = 298;
 const VC_BASE:usize=250;
 const VC_WORKSPACE_BASE:usize=260;
 const INTEGRATION_BASE:usize=270;
@@ -354,6 +357,7 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
             }
             else if let Some(path)=app.options.workspace_path.clone(){app.runtime.request(Request::Workspace(WorkspaceRequest::Open{path}));}
             else if let Some(path)=app.options.startup_path.clone(){app.runtime.request(Request::Load{path});}
+            else if app.options.startup_measurement_stdin { app.runtime.request(Request::ReceiveAnalysis); }
             else if app.options.smoke_ms.is_some() && app.options.product==Product::Test {
                 let mut session=SessionConfig::default();session.acquisition.sample_rate=4096.0;session.acquisition.frame_size=1024;
                 session.acquisition.averaging.count=3;
@@ -651,7 +655,8 @@ unsafe fn build_controls(app:&mut App) {
         label(app,"帧长 / 点",216);
         combo(app,panel,SIZE,16,240,224,&["128","256","512","1024","2048","4096","8192","16384","32768","65536"],5,true);
         label(app,"处理窗",282);
-        combo(app,panel,WINDOW,16,306,224,&["矩形窗","Hann"],0,false);
+        let window_labels = vna_core::dsp::ACQUISITION_WINDOWS.each_ref().map(|window| window.label);
+        combo(app,panel,WINDOW,16,306,224,&window_labels,0,false);
         label(app,"平均次数",348);
         combo(app,panel,AVERAGES,16,372,224,&["3","5","10","20","50","100","1000"],3,true);
         label(app,"通道       耦合        灵敏度",420);
@@ -675,7 +680,8 @@ unsafe fn build_controls(app:&mut App) {
         add(app,panel,"BUTTON","连续记录区间…",RECORDING_RANGE,WS_TABSTOP|BS_PUSHBUTTON as u32,16,284,224,30);
         add(app,panel,"BUTTON","模态识别…",MODAL_WINDOW,WS_TABSTOP|BS_PUSHBUTTON as u32,16,324,224,30);
         add(app,panel,"BUTTON","日志分组与绘图…",LOG_WINDOW,WS_TABSTOP|BS_PUSHBUTTON as u32,16,364,224,30);
-        add_notes(app, panel, 410, 142);
+        add(app,panel,"BUTTON","地面振动…",FOUNDATION_WINDOW,WS_TABSTOP|BS_PUSHBUTTON as u32,16,404,224,30);
+        add_notes(app, panel, 446, 116);
         label(app,"显示通道",604);
     }
     let channel_y=if app.options.product==Product::Test{638}else{634};
@@ -706,7 +712,7 @@ unsafe fn build_menu(app:&App) {
     let view=CreatePopupMenu();let vc=CreatePopupMenu();let vc_workspace=CreatePopupMenu();
     let integration = CreatePopupMenu();
     AppendMenuW(file,MF_STRING,OPEN,wide("打开数据…").as_ptr());
-    AppendMenuW(file, MF_STRING, OPEN_RECORDING_DIRECTORY, wide("打开记录目录…").as_ptr());
+    AppendMenuW(file, MF_STRING, OPEN_RECORDING_DIRECTORY, wide("打开数据目录…").as_ptr());
     if app.options.product==Product::Analysis{
         AppendMenuW(file,MF_STRING,LOAD_REPORT,wide("批量导入结果…").as_ptr());
         AppendMenuW(file,MF_STRING,OPEN_PROJECT,wide("打开分析工程…").as_ptr());
@@ -730,6 +736,9 @@ unsafe fn build_menu(app:&App) {
     AppendMenuW(file,MF_STRING,SAVE,wide("保存 / 导出…").as_ptr());
     AppendMenuW(file,MF_STRING,ANALYSIS_SETTINGS,wide("离线处理参数…").as_ptr());
     AppendMenuW(file,MF_STRING,WORKSPACE_WINDOW,wide("曲线工作区…").as_ptr());
+    if app.options.product == Product::Analysis {
+        AppendMenuW(file, MF_STRING, FOUNDATION_WINDOW, wide("地面振动…").as_ptr());
+    }
     AppendMenuW(file,MF_STRING,MIMO_WINDOW,wide("三轴耦合 / MIMO…").as_ptr());
     AppendMenuW(file,MF_STRING,RECORDING_RANGE,wide("连续记录区间…").as_ptr());
     AppendMenuW(file,MF_STRING,MODAL_WINDOW,wide("模态识别与振型…").as_ptr());
@@ -873,7 +882,9 @@ unsafe fn session(app:&App)->Result<SessionConfig> {
     session.acquisition.frame_size=content(app.control(SIZE)).parse().map_err(|_|invalid("帧长格式错误"))?;
     session.acquisition.averaging.count=content(app.control(AVERAGES)).parse().map_err(|_|invalid("平均次数格式错误"))?;
     if session.acquisition.averaging.count==0{return Err(invalid("平均次数必须大于零"));}
-    session.acquisition.processing_window=if SendMessageW(app.control(WINDOW),CB_GETCURSEL,0,0)==1{"hann"}else{"boxcar"}.into();
+    let window = SendMessageW(app.control(WINDOW), CB_GETCURSEL, 0, 0) as usize;
+    session.acquisition.processing_window = vna_core::dsp::ACQUISITION_WINDOWS
+        .get(window).ok_or_else(|| invalid("请选择采集窗函数"))?.name.into();
     session.ai_channels.truncate(4);
     while session.ai_channels.len()<4 {
         let index=session.ai_channels.len();
@@ -914,7 +925,7 @@ unsafe fn command(app:&mut App,id:usize,notification:usize)->Result<()> {
         }
         OPEN_RECORDING_DIRECTORY => {
             if app.snapshot.running || app.snapshot.busy { return Err(invalid("请先停止当前任务")); }
-            if let Some(path) = directory_dialog(app.hwnd, "打开连续记录或 DASP 目录")? {
+            if let Some(path) = directory_dialog(app.hwnd, "打开数据、连续记录或 DASP 目录")? {
                 app.runtime.request(Request::Load { path });
             }
         }
@@ -991,7 +1002,7 @@ unsafe fn command(app:&mut App,id:usize,notification:usize)->Result<()> {
             } else if let Some(path) = file_dialog(app.hwnd, true)? {
                 let vna_display = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("vna"))
                     .then(|| capture_vna_display(app));
-                app.runtime.request(Request::Save { path, vna_display });
+                app.runtime.request(Request::Save { path, vna_display, notes: None });
             }
         }
         PROBE=>{
@@ -1222,6 +1233,11 @@ unsafe fn command(app:&mut App,id:usize,notification:usize)->Result<()> {
             }
             app.last_error=app.runtime.snapshot().error;
         }
+        FOUNDATION_WINDOW => {
+            if app.snapshot.running || app.snapshot.busy { return Err(invalid("请先停止当前任务")); }
+            foundation_window::show(app)?;
+            app.last_error = app.runtime.snapshot().error;
+        }
         RECORDING_RANGE=>{
             if app.snapshot.running||app.snapshot.busy{return Err(invalid("请先停止当前任务"));}
             let dataset=app.snapshot.dataset.as_ref().ok_or_else(||invalid("请先打开连续记录或 DASP 原始记录"))?;
@@ -1300,7 +1316,8 @@ unsafe fn set_session_controls(app:&App, session:&SessionConfig) {
     if app.options.product!=Product::Test{return;}
     for(id,value)in [(RATE,session.acquisition.sample_rate.to_string()),(SIZE,session.acquisition.frame_size.to_string()),
         (AVERAGES,session.acquisition.averaging.count.to_string())]{SetWindowTextW(app.control(id),wide(&value).as_ptr());}
-    SendMessageW(app.control(WINDOW),CB_SETCURSEL,usize::from(session.acquisition.processing_window=="hann"),0);
+    let window = vna_core::dsp::acquisition_window_index(&session.acquisition.processing_window).unwrap_or(0);
+    SendMessageW(app.control(WINDOW),CB_SETCURSEL,window,0);
     for(index,channel)in session.ai_channels.iter().take(4).enumerate(){
         SendMessageW(app.control(ENABLED+index),BM_SETCHECK,if channel.enabled{BST_CHECKED}else{BST_UNCHECKED} as usize,0);
         SendMessageW(app.control(COUPLING+index),CB_SETCURSEL,match channel.coupling.as_str(){"dc"=>1,"bias"=>2,_=>0},0);
@@ -1354,7 +1371,10 @@ unsafe fn update_controls(app:&mut App) {
         let ids=app.snapshot.datasets.iter().map(|entry|entry.id).collect::<Vec<_>>();
         let selected=app.snapshot.active_dataset.and_then(|id|ids.iter().position(|v|*v==id));
         if ids!=app.dataset_ids{
-            let labels=app.snapshot.datasets.iter().map(|entry|format!("{} · {} 点",entry.dataset.title,entry.analysis.source_samples)).collect::<Vec<_>>();
+            let labels = app.snapshot.datasets.iter().map(|entry| match &entry.analysis {
+                Some(analysis) => format!("{} · {} 点", entry.dataset.title, analysis.source_samples),
+                None => format!("{} · VNA 存档谱", entry.dataset.title),
+            }).collect::<Vec<_>>();
             crate::controls::combo_items(app.control(DATASET),&labels,selected.unwrap_or(0));
             app.dataset_ids=ids;
             if selected.is_none(){SendMessageW(app.control(DATASET),CB_SETCURSEL,usize::MAX,0);}
@@ -1388,7 +1408,7 @@ unsafe fn update_controls(app:&mut App) {
     }
     let active=app.snapshot.running||app.snapshot.busy;
     for(id,child,_)in &app.controls{
-        if matches!(*id,INST|AVG|RECORD|PROBE|BACKEND|DEVICE|RATE|SIZE|WINDOW|AVERAGES|CONFIG|ANALYSIS_SETTINGS|RECALCULATE|OPEN|SAVE|WORKSPACE_WINDOW|MIMO_WINDOW|RECORDING_RANGE|MODAL_WINDOW|LOG_WINDOW|DATASET|NOTES|ACQUISITION_SETTINGS)
+        if matches!(*id,INST|AVG|RECORD|PROBE|BACKEND|DEVICE|RATE|SIZE|WINDOW|AVERAGES|CONFIG|ANALYSIS_SETTINGS|RECALCULATE|OPEN|SAVE|WORKSPACE_WINDOW|MIMO_WINDOW|FOUNDATION_WINDOW|RECORDING_RANGE|MODAL_WINDOW|LOG_WINDOW|DATASET|NOTES|ACQUISITION_SETTINGS)
             ||(COUPLING..COUPLING+4).contains(id)||(SENSITIVITY..SENSITIVITY+4).contains(id)
             ||(ENABLED..ENABLED+4).contains(id){EnableWindow(*child,i32::from(!active));}
     }
@@ -1458,18 +1478,20 @@ fn project_display(app:&App)->vna_formats::project::Display{
     vna_formats::project::Display{
         top:app.top.kind(),bottom:app.bottom.kind(),value_mode:app.display_mode,dark:app.dark,
         overlays:app.overlays.clone(),vc_levels:app.vc_levels.clone(),
-        integration_index:app.integration_index,single_plot:app.single_plot,
+        integration_index:app.integration_index,single_plot:app.single_plot,link_x_axes:false,
         visible_channels:app.display_channels.iter().zip(&app.visible).filter(|(_,visible)|**visible).map(|(name,_)|name.clone()).collect(),
+        all_channels_hidden:!app.display_channels.is_empty() && !app.visible.iter().any(|&visible| visible),
         views:std::array::from_fn(|i|{
             let view=&app.views[i];
             vna_formats::project::PlotView{x:view.x,y:view.y,cursor:view.cursor,tracking:view.tracking,log_axes:view.log_axes,
-                x_unit:view.x_unit,history:view.history.clone(),
+                appearance:view.appearance,x_unit:view.x_unit,history:view.history.clone(),
                 xy_channel:view.xy_channel.clone(),xy_x_mode:view.xy_x_mode,fft_channel_plane:view.fft_channel_plane,
                 curve_styles:view.curve_styles.clone(),curve_presentation:view.presentation.clone(),value_mode:view.value_mode,
                 channel_selection:view.channel_selection.clone(),integration_index:view.integration_index,
                 show_vna_spectra:view.show_vna_spectra,vna_reference:view.vna_reference.clone(),
                 annotations:view.annotations.clone(),markers:view.markers.clone(),
-                legacy_window_correction:view.legacy_window_correction, legacy_display_units:view.legacy_display_units}
+                legacy_window_correction:view.legacy_window_correction, legacy_display_units:view.legacy_display_units,
+                overlays_visible: None, vc_levels: None}
         }),
     }
 }
@@ -1482,7 +1504,7 @@ unsafe fn restore_project_display(app:&mut App,display:&vna_formats::project::Di
     app.views=std::array::from_fn(|i|{
         let view=&display.views[i];
         View{x:view.x,y:view.y,cursor:view.cursor,tracking:view.tracking,log_axes:view.log_axes,x_unit:view.x_unit,
-            history:view.history.clone(),xy_channel:view.xy_channel.clone(),xy_x_mode:view.xy_x_mode,
+            appearance:view.appearance,history:view.history.clone(),xy_channel:view.xy_channel.clone(),xy_x_mode:view.xy_x_mode,
             fft_channel_plane:view.fft_channel_plane,
             curve_styles:view.curve_styles.clone(),presentation:view.curve_presentation.clone(),value_mode:view.value_mode,
             channel_selection:view.channel_selection.clone(),integration_index:view.integration_index,
@@ -1497,7 +1519,7 @@ unsafe fn restore_project_display(app:&mut App,display:&vna_formats::project::Di
     let mode = VALUE_CHOICES.iter().position(|(_, value)| *value == app.display_mode).unwrap_or(0);
     SendMessageW(app.control(VALUE_MODE),CB_SETCURSEL,mode,0);
     SendMessageW(app.control(DARK),BM_SETCHECK,if app.dark{BST_CHECKED}else{BST_UNCHECKED}as usize,0);
-    app.visible=app.display_channels.iter().map(|name|display.visible_channels.contains(name)).collect();
+    app.visible=app.display_channels.iter().map(|name|!display.all_channels_hidden && display.visible_channels.contains(name)).collect();
     SendMessageW(app.control(CHANNEL),LB_SETSEL,0,-1);
     for (index,visible) in app.visible.iter().enumerate(){SendMessageW(app.control(CHANNEL),LB_SETSEL,usize::from(*visible),index as isize);}
     refresh_theme(app);
@@ -1694,73 +1716,7 @@ fn x_axis_unit(app: &App, kind: Plot, slot: usize) -> XAxisUnit {
     app.views[slot].x_unit.effective(x_axis_choices(app, kind, slot))
 }
 fn live_curve(app:&App,channel:usize,kind:Plot,slot:usize)->RealCurve{
-    let empty=||RealCurve{x:vec![],y:vec![]};
-    let rate=app.snapshot.session.acquisition.sample_rate;
-    let factor=|index|app.snapshot.session.ai_channels.iter()
-        .find(|c|app.snapshot.channels.get(index)==Some(&c.name)).map_or(1.0,|c|c.eu_per_volt());
-    let eu=factor(channel);
-    let mut config=display(app,kind,slot);
-    let mode = config.mode;
-    let real_value = |value| vna_core::traces::real_display_value(kind.kind(), mode, value);
-    if kind==Plot::Time{
-        let Some(values)=app.snapshot.time.get(channel)else{return empty()};
-        return RealCurve{x:(0..values.len()).map(|i|i as f64/rate).collect(),y:values.iter().map(|v|real_value(v*eu)).collect()};
-    }
-    let Some(measurement)=&app.snapshot.measurement else{return empty()};
-    let Some(raw)=measurement.time_data.get(channel)else{return empty()};
-    let reference=measurement.channel_names.iter().position(|name|name==&app.snapshot.session.acquisition.reference_channel).unwrap_or(0);
-    let ref_eu=factor(reference);
-    let rbw=measurement.sample_rate/raw.len()as f64;
-    config.rbw_hz=rbw;
-    config.db_reference=app.snapshot.session.ai_channels.iter().find(|c|app.snapshot.channels.get(channel)==Some(&c.name))
-        .map_or(1.,|c|c.db_reference);
-    let complex=|values:&[num_complex::Complex64],scale:f64|vna_core::traces::spectral_curve(
-        kind.kind(), &measurement.frequencies, &values.iter().map(|v|v*scale).collect::<Vec<_>>(), &config);
-    match kind{
-        Plot::Time=>unreachable!(),
-        Plot::Psd|Plot::Power=>{
-            let Some(power)=measurement.autospectrum.get(channel)else{return empty()};
-            config.engineering_factor=eu;
-            if kind==Plot::Psd{config.mode=match config.mode{
-                ValueMode::Db=>ValueMode::DbPerSqrtHz,ValueMode::Linear=>ValueMode::LinearPerSqrtHz,
-                ValueMode::Power=>ValueMode::PowerPerHz,mode=>mode};}
-            RealCurve{x:measurement.frequencies.clone(),y:vna_core::traces::power_display(&measurement.frequencies,power,&config)}
-        }
-        Plot::Fft=>measurement.fft.get(channel).map_or_else(empty,|v|complex(v,eu)),
-        Plot::Frf=>measurement.frf.get(channel).map_or_else(empty,|v|complex(v,if ref_eu!=0.0{eu/ref_eu}else{f64::NAN})),
-        Plot::Coherence=>measurement.coherence.get(channel).map_or_else(empty,|v|RealCurve{x:measurement.frequencies.clone(),y:v.clone()}),
-        Plot::CrossSpectrum if measurement.average_count>0=>measurement.cross_spectrum.get(channel).map_or_else(empty,|v|complex(v,eu*ref_eu)),
-        Plot::AutoCorrelation|Plot::CrossCorrelation if measurement.average_count>0=>{
-            let ref_values=if kind==Plot::AutoCorrelation{raw}else{&measurement.time_data[reference]};
-            let mut values=vna_core::traces::correlation(raw,ref_values).unwrap_or_default();
-            let scale=if kind==Plot::AutoCorrelation{eu*eu}else{eu*ref_eu};
-            for value in &mut values{*value=real_value(*value*scale);}
-            RealCurve{x:(0..values.len()).map(|i|(i as f64-(ref_values.len()-1)as f64)/rate).collect(),y:values}
-        }
-        Plot::ImpulseResponse=>{
-            let Some(frf)=measurement.frf.get(channel)else{return empty()};
-            let mut values=vna_core::dsp::inverse_real(frf,2*(frf.len()-1)).unwrap_or_default();
-            let scale=if ref_eu!=0.0{eu/ref_eu}else{f64::NAN};
-            for value in &mut values{*value=real_value(*value*scale);}
-            RealCurve{x:(0..values.len()).map(|i|i as f64/rate).collect(),y:values}
-        }
-        Plot::Cumulative|Plot::ThirdOctave=>{
-            let Some(power)=measurement.psd.get(channel)else{return empty()};
-            let power:Vec<_>=power.iter().map(|v|v*eu*eu).collect();
-            if kind==Plot::Cumulative{vna_core::ground::cumulative(&measurement.frequencies,&power)}
-            else{
-                let unit=app.snapshot.session.ai_channels.iter().find(|c|app.snapshot.channels.get(channel)==Some(&c.name))
-                    .map(|c|vna_core::units::physical(&c.engineering_unit)).unwrap_or_else(||vna_core::units::physical("V"));
-                if unit.kind==vna_core::units::Kind::Force{return empty();}
-                let si:Vec<_>=power.iter().map(|v|v*unit.scale.powi(2)).collect();
-                let acceleration=vna_core::units::acceleration_psd(&unit,&measurement.frequencies,&si);
-                vna_core::ground::third_octave_velocity(&measurement.frequencies,&acceleration,rbw)
-            }
-        }
-        Plot::DynamicStiffness=>measurement.frf.get(channel).map_or_else(empty,
-            |frf|vna_core::ground::dynamic_stiffness(&measurement.frequencies,frf,eu,ref_eu)),
-        _=>empty(),
-    }
+    crate::plot_data::live_curve(&app.snapshot, channel, kind.kind(), &display(app, kind, slot))
 }
 fn curve_name(name:&str,unit:&str)->String{
     if unit.is_empty()||name.ends_with(&format!("[{unit}]"))||name.ends_with(&format!("({unit})")){name.into()}
@@ -2116,6 +2072,8 @@ fn default_curve_style(index: usize, reference: bool) -> CurveStyle {
         palette_index: (index % COLORS.len()) as u8,
         width: if reference { 1 } else { 2 },
         pattern: if reference { StrokePattern::Dash } else { StrokePattern::Solid },
+        color_rgba: None,
+        width_hundredths: None,
     }
 }
 
@@ -2330,14 +2288,7 @@ fn cursor_timestamp(app: &App, slot: usize, cursor: f64) -> Option<&str> {
     let log=if slot==0{&app.snapshot.log_upper}else{&app.snapshot.log_lower};
     let log = log.as_ref()?;
     let source = app.snapshot.workspace.log_sources.get(&log.source)?;
-    if source.rows == 0 { return None; }
-    let index = if source.sample_axis {
-        (cursor.round().max(1.) as usize - 1).min(source.rows - 1)
-    } else {
-        let axis = log.curves.first()?.data.axis();
-        axis.partition_point(|x| *x < cursor).min(axis.len().saturating_sub(1)) + log.options.start.saturating_sub(1)
-    };
-    source.raw_time_text.get(index).map(String::as_str)
+    vna_core::logs::cursor_timestamp(source, &log.options, log.curves.first()?.data.axis(), cursor)
 }
 
 fn plot_title(app: &App, kind: Plot, slot: usize) -> String {

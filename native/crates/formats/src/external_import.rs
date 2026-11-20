@@ -28,6 +28,8 @@ impl Default for Options{
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Imported{
     pub kind:Kind,pub source:String,pub table:Table,pub dataset:Option<Arc<Dataset>>,pub curves:Vec<WorkspaceCurve>,pub warnings:Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Options>,
 }
 pub fn curve_table(curve:&WorkspaceCurve,name:&str)->Result<Table>{
     curve.data.validate()?;
@@ -193,7 +195,41 @@ fn import_legacy_plot(path: &Path, table: &Table, options: &Options, cancel: &At
     Ok(Some((kind, curves, warnings)))
 }
 
-pub fn from_table(path:&Path,mut table:Table,options:&Options,cancel:&AtomicBool)->Result<Imported>{
+pub fn infer_columns(table: &Table, options: &Options) -> (Kind, Option<usize>) {
+    let inferred = table.headers.iter().enumerate()
+        .find_map(|(index, header)| axis_kind(&label_unit(header).0).map(|kind| (index, kind)));
+    let kind = if options.kind != Kind::Auto {
+        options.kind
+    } else if let Some(explicit) = table.metadata.get("plot_kind") {
+        match explicit.as_str() {
+            "psd" => Kind::Psd, "transfer" => Kind::Frf, "time" => Kind::Time, "log" => Kind::Log,
+            _ => Kind::Xy,
+        }
+    } else {
+        match inferred {
+            Some((_, Kind::Psd)) => Kind::Xy,
+            Some((column, Kind::Time)) if table.rows.first().and_then(|row| row.get(column))
+                .is_some_and(|cell| matches!(cell, Cell::Text(_) | Cell::DateTime(_))) => Kind::Log,
+            _ => Kind::Time,
+        }
+    };
+    let axis = options.axis_column.or_else(|| {
+        if options.infer_axis {
+            inferred.map(|(column, _)| column).or_else(|| (kind != Kind::Time).then_some(0))
+        } else {
+            None
+        }
+    });
+    (kind, axis)
+}
+
+pub fn from_table(path:&Path,table:Table,options:&Options,cancel:&AtomicBool)->Result<Imported>{
+    let mut imported = interpret_table(path, table, options, cancel)?;
+    imported.options = Some(options.clone());
+    Ok(imported)
+}
+
+fn interpret_table(path:&Path,mut table:Table,options:&Options,cancel:&AtomicBool)->Result<Imported>{
     cancelled(cancel)?;
     if let Some(sampling) = options.sdm_sampling {
         crate::sdm::apply_sampling(&mut table, sampling, cancel)?;
@@ -207,13 +243,13 @@ pub fn from_table(path:&Path,mut table:Table,options:&Options,cancel:&AtomicBool
         }
         let curves = crate::cangfu_mat::transfer_curves(path, &table, cancel)?;
         return Ok(Imported { kind: Kind::Frf, source: path.to_string_lossy().into_owned(),
-            table, dataset: None, curves, warnings: vec![] });
+            table, dataset: None, curves, warnings: vec![], options: None });
     }
     if table.headers.is_empty()||table.rows.is_empty()||table.rows.iter().any(|r|r.len()!=table.headers.len())
         ||!options.sample_rate.is_finite()||options.sample_rate<=0.{return Err(Error::Invalid("导入表格、采样率或列形状无效".into()));}
     if let Some((kind, curves, warnings)) = import_legacy_plot(path, &table, options, cancel)? {
         return Ok(Imported { kind, source: path.to_string_lossy().into_owned(), table,
-            dataset: None, curves, warnings });
+            dataset: None, curves, warnings, options: None });
     }
     if options.kind==Kind::Auto{
         if let Some(encoded)=table.metadata.get("native_curve"){
@@ -232,18 +268,10 @@ pub fn from_table(path:&Path,mut table:Table,options:&Options,cancel:&AtomicBool
             let curve=WorkspaceCurve{id:0,name:header.name,trace:header.trace,unit:header.unit,data,
                 provenance:header.provenance,nonpositive_clipped:header.nonpositive_clipped};
             return Ok(Imported{kind:match curve.trace{TraceKind::Psd=>Kind::Psd,TraceKind::Frf=>Kind::Frf,TraceKind::Time=>Kind::Time,_=>Kind::Xy},
-                source:path.to_string_lossy().into(),table,dataset:None,curves:vec![curve],warnings:vec![]});
+                source:path.to_string_lossy().into(),table,dataset:None,curves:vec![curve],warnings:vec![],options:None});
         }
     }
-    let inferred=table.headers.iter().enumerate().find_map(|(i,h)|axis_kind(&label_unit(h).0).map(|kind|(i,kind)));
-    let kind=if options.kind!=Kind::Auto{options.kind}else if let Some(explicit)=table.metadata.get("plot_kind"){
-        match explicit.as_str(){"psd"=>Kind::Psd,"transfer"=>Kind::Frf,"time"=>Kind::Time,"log"=>Kind::Log,_=>Kind::Xy}
-    }else if inferred.map_or(false,|(_,kind)|kind==Kind::Psd){Kind::Xy}
-    else if inferred.map_or(false,|(_,kind)|kind==Kind::Time){
-        if inferred.and_then(|(column,_)|table.rows[0].get(column)).map_or(false,|v|matches!(v,Cell::Text(_)|Cell::DateTime(_))){Kind::Log}else{Kind::Time}
-    }else{Kind::Time};
-    let axis_column=if options.infer_axis{options.axis_column.or_else(||inferred.map(|v|v.0)).or_else(||if kind==Kind::Time{None}else{Some(0)})}
-        else{options.axis_column};
+    let (kind, axis_column) = infer_columns(&table, options);
     let columns=if options.value_columns.is_empty(){(0..table.headers.len()).filter(|i|Some(*i)!=axis_column).collect::<Vec<_>>()}else{options.value_columns.clone()};
     if columns.is_empty()||columns.len()>256||columns.iter().collect::<std::collections::HashSet<_>>().len()!=columns.len()
         ||columns.iter().any(|i|*i>=table.headers.len()||Some(*i)==axis_column)
@@ -265,6 +293,9 @@ pub fn from_table(path:&Path,mut table:Table,options:&Options,cancel:&AtomicBool
         let mut metadata=BTreeMap::new();metadata.insert("time_origin_seconds".into(),json!(origin+time[0]));
         metadata.insert("source_metadata".into(),json!(table.metadata));
         metadata.insert("source_table".into(),json!(table.name));metadata.insert("source_file".into(),json!(source));
+        if table.metadata.get("import_kind").is_some_and(|kind| kind == "ide_trace") {
+            metadata.insert("import_kind".into(), json!("ide_trace"));
+        }
         if let Some(value)=table.metadata.get("channel_calibrations"){
             let all:Vec<Calibration>=serde_json::from_str(value)?;
             let mut calibrations=if all.len()==table.headers.len(){selected_columns.iter().map(|i|all[*i].clone()).collect::<Vec<_>>()}
@@ -279,7 +310,7 @@ pub fn from_table(path:&Path,mut table:Table,options:&Options,cancel:&AtomicBool
             .map(|encoded|serde_json::from_str(encoded)).transpose()?.unwrap_or_default();
         if curves.len()>256{return Err(Error::Invalid("历史文件附带曲线数量超过 256".into()));}
         for curve in &curves{curve.data.validate()?;}
-        return Ok(Imported{kind,source,table,dataset:Some(Arc::new(dataset)),curves,warnings});
+        return Ok(Imported{kind,source,table,dataset:Some(Arc::new(dataset)),curves,warnings,options:None});
     }
     let axis_column=axis_column.ok_or_else(||Error::Invalid("频率或曲线导入需要横轴".into()))?;
     let scale=if matches!(kind,Kind::Psd|Kind::Frf|Kind::Log){axis_scale(&table.headers[axis_column],kind==Kind::Log)}else{1.};
@@ -343,7 +374,7 @@ pub fn from_table(path:&Path,mut table:Table,options:&Options,cancel:&AtomicBool
     if kind==Kind::Log{
         use sha2::{Digest,Sha256};
         let headers=columns.iter().map(|i|table.headers[*i].clone()).collect();
-        let info=crate::sensor_logs::source(path,headers,&table)?;
+        let info=crate::sensor_logs::source(path,headers,&table,axis_column)?;
         let mut identity=Sha256::new();identity.update(serde_json::to_vec(&info)?);
         for curve in &curves{
             identity.update(curve.unit.as_bytes());
@@ -364,9 +395,19 @@ pub fn from_table(path:&Path,mut table:Table,options:&Options,cancel:&AtomicBool
     if curves.iter().any(|c|match &c.data{CurveData::Real{y,..}=>y.iter().any(Option::is_none),CurveData::Complex{y,..}=>y.iter().any(Option::is_none)}){
         warnings.push("缺失或非数值单元格保留为曲线缺口，未插值或补零".into());
     }
-    Ok(Imported{kind,source,table,dataset:None,curves,warnings})
+    Ok(Imported{kind,source,table,dataset:None,curves,warnings,options:None})
 }
 pub fn load(path:&Path,options:&Options,cancel:&AtomicBool)->Result<Imported>{
+    let mut imported = read_source(path, options, cancel)?;
+    let mut options = options.clone();
+    if tables::is_workbook(path) {
+        options.sheet = Some(imported.table.name.clone());
+    }
+    imported.options = Some(options);
+    Ok(imported)
+}
+
+fn read_source(path:&Path,options:&Options,cancel:&AtomicBool)->Result<Imported>{
     cancelled(cancel)?;
     let extension=path.extension().and_then(|v|v.to_str()).unwrap_or("").to_lowercase();
     if extension=="sdm"{return from_table(path,crate::sdm::table(path,cancel)?,options,cancel);}
@@ -376,9 +417,12 @@ pub fn load(path:&Path,options:&Options,cancel:&AtomicBool)->Result<Imported>{
             .ok_or_else(|| Error::Invalid("常规 MAT 请使用打开数据".into()))?;
         return from_table(path, table, options, cancel);
     }
-    let table=if ["xlsx","xls","xlsb","ods"].contains(&extension.as_str()){tables::read_workbook(path,options.sheet.as_deref())?}
+    let table=if tables::is_workbook(path){tables::inspect_workbook(path,options.sheet.as_deref(),None,cancel)?.0}
         else{
             let text=tables::read_text(path)?;
+            if let Some(table) = crate::floor_ascii::parse(path, &text, cancel)? {
+                return crate::floor_ascii::import(path, table, options, cancel);
+            }
             if let Some(table) = crate::cangfu_mat::sidecar(path, &text, cancel)? {
                 return from_table(path, table, options, cancel);
             }
@@ -388,7 +432,7 @@ pub fn load(path:&Path,options:&Options,cancel:&AtomicBool)->Result<Imported>{
                 let table=curve_table(&curve,path.file_name().unwrap_or_default().to_string_lossy().as_ref())?;
                 return Ok(Imported{kind,source:path.to_string_lossy().into(),
                     table,
-                    dataset:None,curves:vec![curve],warnings:vec![]});
+                    dataset:None,curves:vec![curve],warnings:vec![],options:None});
             }
             if let Some(table)=crate::sensor_logs::table(path,&text,cancel)?{
                 return from_table(path,table,options,cancel);
@@ -398,7 +442,8 @@ pub fn load(path:&Path,options:&Options,cancel:&AtomicBool)->Result<Imported>{
             }
             if text.lines().next().map_or(false,|line|line.trim().to_lowercase().starts_with("sample frequency")){
                 if !matches!(options.kind,Kind::Auto|Kind::Time){return Err(Error::Invalid("IDE Trace 是时域记录，请按时域导入后计算频谱".into()));}
-                return ide_trace(path,&text,cancel);
+                let options = Options { kind: Kind::Time, ..options.clone() };
+                return from_table(path, ide_trace_table(path, &text, cancel)?, &options, cancel);
             }
             tables::parse_text(path.file_name().unwrap_or_default().to_string_lossy().as_ref(),&text)?
         };
@@ -414,15 +459,16 @@ pub fn inspect(path:&Path,sheet:Option<&str>,cancel:&AtomicBool)->Result<(Table,
             .ok_or_else(|| Error::Invalid("常规 MAT 请使用打开数据".into()))?;
         return Ok((table, vec![]));
     }
-    if ["xlsx","xls","xlsb","ods"].contains(&extension.as_str()){
-        let sheets=tables::workbook_sheets(path)?;let table=tables::read_workbook(path,sheet)?;cancelled(cancel)?;Ok((table,sheets))
+    if tables::is_workbook(path){
+        tables::inspect_workbook(path, sheet, None, cancel)
     }else{
         let text=tables::read_text(path)?;
-        let table=if let Some(table)=crate::cangfu_mat::sidecar(path,&text,cancel)?{table}
+        let table=if let Some(table)=crate::floor_ascii::parse(path,&text,cancel)?{table}
+        else if let Some(table)=crate::cangfu_mat::sidecar(path,&text,cancel)?{table}
         else if let Some(table)=crate::sensor_logs::table(path,&text,cancel)?{table}
         else if let Some(table)=crate::legacy_text::table(path,&text,cancel)?{table}
         else if text.lines().next().map_or(false,|line|line.trim().to_lowercase().starts_with("sample frequency")){
-            ide_trace(path,&text,cancel)?.table
+            ide_trace_table(path,&text,cancel)?
         }else{tables::parse_text(path.file_name().unwrap_or_default().to_string_lossy().as_ref(),&text)?};
         cancelled(cancel)?;Ok((table,vec![]))
     }
@@ -474,7 +520,7 @@ pub fn apply_ide_factors(
     Ok(affected)
 }
 
-fn ide_trace(path:&Path,text:&str,cancel:&AtomicBool)->Result<Imported>{
+fn ide_trace_table(path:&Path,text:&str,cancel:&AtomicBool)->Result<Table>{
     let lines=text.lines().collect::<Vec<_>>();if lines.len()<6{return Err(Error::Invalid("IDE Trace 文件过短".into()));}
     let scalar=|line:&str,key:&str|->Result<f64>{
         let expression=regex::Regex::new(&format!(r"(?i)^\s*{}\s*:?\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)",regex::escape(key))).map_err(format_error)?;
@@ -498,17 +544,16 @@ fn ide_trace(path:&Path,text:&str,cancel:&AtomicBool)->Result<Imported>{
     if rows.len()!=samples{return Err(Error::Invalid("IDE 数据行数与 Buffer length 不一致".into()));}
     let mut metadata=BTreeMap::new();metadata.insert("sample_rate".into(),rate.to_string());
     metadata.insert("import_kind".into(), "ide_trace".into());
-    let table=Table{name:path.file_name().unwrap_or_default().to_string_lossy().into(),headers,rows,metadata};
-    let mut imported=from_table(path,table,&Options{kind:Kind::Time,sample_rate:rate,..Default::default()},cancel)?;
-    if let Some(dataset)=&mut imported.dataset{
-        let dataset=Arc::make_mut(dataset);
-        let calibrations=dataset.channel_names.iter().zip(&dataset.units).map(|(name,unit)|Calibration{
-            factor:if ide_suffix(name) == Some(0){3.75}else{1.},unit:unit.clone(),
-        }).collect::<Vec<_>>();
-        dataset.metadata.insert("channel_calibrations".into(),json!(calibrations));
-        dataset.metadata.insert("import_kind".into(),json!("ide_trace"));
-        imported.table.metadata.insert("channel_calibrations".into(),serde_json::to_string(&calibrations)?);
-    }Ok(imported)
+    metadata.insert("plot_kind".into(), "time".into());
+    let calibrations = headers.iter().map(|header| {
+        let (name, unit) = label_unit(header);
+        Calibration {
+            factor: if ide_suffix(&name) == Some(0) { 3.75 } else { 1. },
+            unit: if unit.is_empty() { "V".into() } else { unit },
+        }
+    }).collect::<Vec<_>>();
+    metadata.insert("channel_calibrations".into(), serde_json::to_string(&calibrations)?);
+    Ok(Table{name:path.file_name().unwrap_or_default().to_string_lossy().into(),headers,rows,metadata})
 }
 
 #[cfg(test)]
@@ -532,6 +577,12 @@ mod tests{
         assert_eq!(defaults.calibrations.iter().map(|entry| entry.factor).collect::<Vec<_>>(), [3.75, 1., 1., 1.]);
         assert_eq!(ide_suffix("X POS (mm)"), Some(3));
         assert_eq!(ide_suffix("X ACC REF"), None);
+        let selected = load(&path, &Options { value_columns: vec![2, 0], ..Default::default() },
+            &AtomicBool::new(false)).unwrap().dataset.unwrap();
+        assert!(is_ide_trace(&selected));
+        assert_eq!(selected.values.iter().map(|values| values[0]).collect::<Vec<_>>(), [4., 2.]);
+        let calibration = vna_core::analysis::AnalysisOptions::for_dataset(&selected).unwrap().calibrations;
+        assert_eq!([calibration[0].factor, calibration[1].factor], [1., 3.75]);
     }
     #[test]
     fn native_complex_curve_excel_roundtrip_keeps_units_missing_samples_and_provenance(){
@@ -558,6 +609,24 @@ mod tests{
         let table=tables::parse_text("bad","f,real,imag\n1,1,\n2,2,3\n").unwrap();
         assert!(from_table(path,table,&Options{kind:Kind::Frf,..Default::default()},&cancel).is_err());
         assert!(load(path,&Default::default(),&AtomicBool::new(true)).is_err());
+    }
+
+    #[test]
+    fn wizard_column_inference_matches_explicit_and_implicit_import_axes() {
+        let cancel = AtomicBool::new(false);
+        let table = tables::parse_text("XY", "Response,Frequency,Reference\n8,10,4\n16,20,8\n").unwrap();
+        let path = Path::new("custom.csv");
+        let options = Options {
+            kind: Kind::Xy, axis_column: Some(1), infer_axis: false, value_columns: vec![0],
+            ..Default::default()
+        };
+        assert_eq!(infer_columns(&table, &options), (Kind::Xy, Some(1)));
+        let imported = from_table(path, table.clone(), &options, &cancel).unwrap();
+        assert_eq!(imported.curves[0].data.axis(), [10., 20.]);
+        assert_eq!(infer_columns(&table, &Options { kind: Kind::Time, infer_axis: false, ..Default::default() }),
+            (Kind::Time, None));
+        let unnamed = tables::parse_text("Implicit", "A,B\n1,2\n2,4\n").unwrap();
+        assert_eq!(infer_columns(&unnamed, &Options { kind: Kind::Frf, ..Default::default() }), (Kind::Frf, Some(0)));
     }
     #[test]
     fn legacy_magnitude_plot_cannot_be_mistaken_for_measured_phase_after_roundtrip() {

@@ -9,7 +9,8 @@ import tempfile
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+REPOSITORY = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPOSITORY))
 from python_vna.diagnostic.modal_identification import (
     FRFMeasurement, ModalSettings, fit_selected_poles, identify_modes, prepare_modal_input,
 )
@@ -139,6 +140,45 @@ def main():
         np.testing.assert_allclose(nearby["frequency_hz"], 10., rtol=.01)
         np.testing.assert_allclose(nearby["mass_kg"], 12., rtol=.05)
         cases += 1
+        source = REPOSITORY / "dsa/vna/default.vna"
+        measured = root / "measured.json"
+        subprocess.run([str(checker), "--inspect-legacy-vna", str(source),
+                        "--output", str(measured), "--no-dialog"], check=True, timeout=30)
+        curves = json.loads(measured.read_text(encoding="utf-8"))["curves"]
+        transfer = next(curve for curve in curves if curve["trace"] == "frf")
+        coherence = next(curve for curve in curves if curve["trace"] == "coherence")
+        metadata = transfer["provenance"]["metadata"]
+        assert metadata["vna_reference_unit"] == "N"
+        assert metadata["vna_response_unit"] == "m/s^2"
+        warning = metadata["native_modal_amplitude_warning"]
+        assert warning
+        raw = [FRFMeasurement(
+            transfer["name"], str(source), "ai0", "ai1", "P1", 0, (0., 0., 0.),
+            np.asarray(transfer["data"]["x"]),
+            np.asarray([complex(*value) if value is not None else complex(np.nan, np.nan)
+                        for value in transfer["data"]["y"]]),
+            metadata["vna_response_unit"], force_unit=metadata["vna_reference_unit"],
+            force_axis=0, coherence=np.asarray(coherence["data"]["y"], dtype=float), mass_warning=warning,
+        )]
+        for settings in [ModalSettings(minimum_hz=195., maximum_hz=242., maximum_order=14), ModalSettings()]:
+            expected = identify_modes(prepare_modal_input(raw, 0, settings))
+            native = invoke(raw, settings)
+            assert native["modes"] and native["reconstructed"] is not None, native["diagnostics"]
+            assert all(mode["mass_kg"] is None and warning in mode["status"] for mode in native["modes"])
+            if settings.maximum_hz:
+                assert len(native["modes"]) == len(expected["modes"]) == 1
+                np.testing.assert_allclose(native["modes"][0]["frequency_hz"], expected["modes"][0]["frequency_hz"], rtol=.002)
+                np.testing.assert_allclose(native["modes"][0]["damping_ratio"], expected["modes"][0]["damping_ratio"], rtol=.05)
+                np.testing.assert_allclose(native["channel_errors"], expected["channel_errors"], rtol=1e-6, atol=1e-10)
+                rust = np.asarray(native["reconstructed"])
+                np.testing.assert_allclose(rust[..., 0] + 1j * rust[..., 1], expected["reconstructed"],
+                                           rtol=2e-4, atol=1e-10)
+            else:
+                assert expected["modes"] and all(mode["mass_kg"] is None for mode in expected["modes"])
+                assert all(1e-5 < mode["damping_ratio"] < .5 for mode in native["modes"])
+                assert any("阻尼拟合到达约束边界" in mode["status"] for mode in native["modes"])
+            cases += 1
+        print("Measured force-reference VNA: reconstruction, damping bounds, and mass qualification checked.", flush=True)
     print(f"{cases} native modal identification/quality acceptance cases passed.")
 
 

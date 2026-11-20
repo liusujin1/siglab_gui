@@ -1,10 +1,93 @@
-use crate::{AveragingConfig, Error, Frame, Measurement, Result, SessionConfig};
+use crate::{AcquisitionConfig, AveragingConfig, Error, Frame, Measurement, Result, SessionConfig};
 use num_complex::Complex64;
 use rustfft::{Fft, FftPlanner};
 use std::{f64::consts::PI, sync::Arc};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Window { Boxcar, HannPeriodic, HannSymmetric }
+
+pub struct AcquisitionWindow {
+    pub name: &'static str,
+    pub label: &'static str,
+    cosine: [f64; 5],
+    pub power_correction: f64,
+}
+
+// SigLab's periodic windows use the cosine series from dsa/vcom/avgdef_h.m.
+pub const ACQUISITION_WINDOWS: [AcquisitionWindow; 14] = [
+    AcquisitionWindow { name: "boxcar", label: "矩形窗", cosine: [1., 0., 0., 0., 0.], power_correction: 1. },
+    AcquisitionWindow { name: "hann", label: "Hann", cosine: [1., -0.5, 0., 0., 0.], power_correction: 2. / 3. },
+    AcquisitionWindow { name: "flattop", label: "FlatTop", cosine: [1., -0.970179, 0.653919, -0.201947, 0.017552], power_correction: 0.2617872274 },
+    AcquisitionWindow { name: "flat301", label: "Flat301", cosine: [0.9994484, -0.955728, 0.539289, -0.091581, 0.], power_correction: 0.2920416990 },
+    AcquisitionWindow { name: "flat201", label: "Flat201", cosine: [0.999028, -0.925752, 0.35196, 0., 0.], power_correction: 0.3378558539 },
+    AcquisitionWindow { name: "potter210", label: "Potter210", cosine: [1., -0.61129, 0.11129, 0., 0.], power_correction: 0.5642952975 },
+    AcquisitionWindow { name: "potter310", label: "Potter310", cosine: [1., -0.684988, 0.202701, -0.0177127, 0.], power_correction: 0.4947506823 },
+    AcquisitionWindow { name: "hamming", label: "Hamming", cosine: [1., -0.428752, 0., 0., 0.], power_correction: 0.7311777141 },
+    AcquisitionWindow { name: "blackman", label: "Blackman", cosine: [1., -0.5952381, 0.095238095, 0., 0.], power_correction: 0.5791201619 },
+    AcquisitionWindow { name: "exact_blackman", label: "Exact Blackman", cosine: [1., -0.58201156, 0.090007307, 0., 0.], power_correction: 0.5904311459 },
+    AcquisitionWindow { name: "blackman_harris_61", label: "Blackman-Harris 61", cosine: [1., -0.54898908, 0.063135301, 0., 0.], power_correction: 0.6208287665 },
+    AcquisitionWindow { name: "blackman_harris_67", label: "Blackman-Harris 67", cosine: [1., -0.58780096, 0.093589774, 0., 0.], power_correction: 0.5852957066 },
+    AcquisitionWindow { name: "blackman_harris_74", label: "Blackman-Harris 74", cosine: [1., -0.6179352, 0.116766542, -0.002275157, 0.], power_correction: 0.5583575867 },
+    AcquisitionWindow { name: "blackman_harris_92", label: "Blackman-Harris 92", cosine: [1., -0.68054355, 0.196905923, -0.016278746, 0.], power_correction: 0.4989141365 },
+];
+
+pub fn acquisition_window_index(name: &str) -> Option<usize> {
+    let name = name.trim();
+    if name.eq_ignore_ascii_case("hanning") { return Some(1); }
+    if ["modal_box_exp_0_1", "modal_box_exp_0_01", "modal_force20_exp_0_1",
+        "modal_force20_exp_0_01", "modal_user"].iter().any(|value| name.eq_ignore_ascii_case(value)) {
+        return Some(0);
+    }
+    ACQUISITION_WINDOWS.iter().position(|window| name.eq_ignore_ascii_case(window.name))
+}
+
+struct AcquisitionSpectrum {
+    fft: Spectrum,
+    weights: Vec<f64>,
+    gain: f64,
+    power_correction: f64,
+}
+
+impl AcquisitionSpectrum {
+    fn new(samples: usize, index: usize, zero_padding: bool) -> Result<Self> {
+        let fft = Spectrum::new(samples)?;
+        let window = &ACQUISITION_WINDOWS[index];
+        let active = if zero_padding { samples / 2 } else { samples };
+        let mut weights = match index {
+            0 => vec![1.; samples],
+            1 => self::window(samples, Window::HannPeriodic).into_iter()
+                .map(|value| 2. * value).collect(),
+            _ => (0..samples).map(|sample| {
+                let phase = 2. * PI * sample as f64 / samples as f64;
+                window.cosine[0] + 2. * window.cosine[1..].iter().enumerate()
+                    .filter(|(_, coefficient)| **coefficient != 0.)
+                    .map(|(index, coefficient)| coefficient * (phase * (index + 1) as f64).cos())
+                    .sum::<f64>()
+            }).collect(),
+        };
+        let gain = weights.iter().sum::<f64>();
+        if gain <= f64::EPSILON { return Err(Error::Invalid("Window has zero coherent gain".into())); }
+        weights[active..].fill(0.);
+        Ok(Self { fft, weights, gain, power_correction: window.power_correction })
+    }
+
+    fn channels(&mut self, rows: &[Vec<f64>]) -> Result<Vec<Vec<Complex64>>> {
+        rows.iter().map(|row| {
+            let mut bins = self.fft.transform(row, &self.weights, false)?;
+            for (i, bin) in bins.iter_mut().enumerate() {
+                *bin *= sided(i, self.weights.len()).sqrt() / self.gain;
+            }
+            Ok(bins)
+        }).collect()
+    }
+}
+
+pub(crate) fn acquisition_fft(rows: &[Vec<f64>], config: &AcquisitionConfig) -> Result<Vec<Vec<Complex64>>> {
+    let index = acquisition_window_index(&config.processing_window)
+        .ok_or_else(|| Error::Invalid("未知采集窗函数".into()))?;
+    let size = rows.first().map_or(0, Vec::len);
+    AcquisitionSpectrum::new(size, index, config.zero_padding)?.channels(rows)
+}
 
 pub fn window(n: usize, kind: Window) -> Vec<f64> {
     let denominator = match kind { Window::HannSymmetric => n.saturating_sub(1).max(1), _ => n.max(1) } as f64;
@@ -126,6 +209,8 @@ pub fn welch(reference: &[f64], response: &[f64], fs: f64, block: usize, overlap
 
 pub struct Processor {
     session: SessionConfig,
+    window_index: usize,
+    spectrum: Option<AcquisitionSpectrum>,
     average: bool,
     pub accepted: usize,
     state: Option<Measurement>,
@@ -133,18 +218,21 @@ pub struct Processor {
 impl Processor {
     pub fn new(session: SessionConfig, average: bool) -> Result<Self> {
         session.validate()?;
-        Ok(Self { session, average, accepted: 0, state: None })
+        let window_index = acquisition_window_index(&session.acquisition.processing_window).unwrap();
+        Ok(Self { session, window_index, spectrum: None, average, accepted: 0, state: None })
     }
     pub fn reset(&mut self) { self.accepted = 0; self.state = None; }
     pub fn process(&mut self, frame: &Frame) -> Result<Measurement> {
         let n = frame.validate()?;
         let config = &self.session.acquisition;
-        let kind = if matches!(config.processing_window.as_str(), "hann" | "hanning") {
-            Window::HannPeriodic } else { Window::Boxcar };
-        let power_scale = if matches!(kind, Window::Boxcar) { 1.0 } else { 2.0 / 3.0 };
+        if !self.spectrum.as_ref().is_some_and(|spectrum| spectrum.weights.len() == n) {
+            self.spectrum = Some(AcquisitionSpectrum::new(n, self.window_index, config.zero_padding)?);
+        }
+        let spectrum = self.spectrum.as_mut().unwrap();
+        let power_scale = spectrum.power_correction;
         let reference = frame.channel_names.iter().position(|c| c == &config.reference_channel).unwrap_or(0);
         let time_data=crate::impact::windowed(frame,config);
-        let raw_fft = time_data.iter().map(|row|legacy_fft(row,kind)).collect::<Result<Vec<_>>>()?;
+        let raw_fft = spectrum.channels(&time_data)?;
         let raw_power: Vec<Vec<f64>> = raw_fft.iter().map(|row| row.iter().map(|v| v.norm_sqr() * power_scale).collect()).collect();
         let raw_cross: Vec<Vec<Complex64>> = raw_fft.iter().map(|row| row.iter().zip(&raw_fft[reference])
             .map(|(y, x)| x.conj() * y * power_scale).collect()).collect();
@@ -154,6 +242,15 @@ impl Processor {
             psd: vec![], cross_spectrum: raw_cross, frf: vec![], coherence: vec![],
             average_count: 0, frame_index: frame.frame_index, metadata: frame.metadata.clone(),
         };
+        measurement.metadata.insert("processing_window".into(), config.processing_window.clone().into());
+        measurement.metadata.insert("window_power_correction".into(), power_scale.into());
+        measurement.metadata.insert("zero_padding".into(), config.zero_padding.into());
+        if config.zero_padding {
+            measurement.metadata.insert("correlation_bin_factor".into(),
+                (spectrum.gain.powi(2) / (power_scale * (n / 2) as f64)).into());
+        } else {
+            measurement.metadata.remove("correlation_bin_factor");
+        }
         if self.average&&config.averaging.mode=="peak"{
             for row in measurement.fft.iter_mut().chain(measurement.cross_spectrum.iter_mut()){
                 for value in row{*value=Complex64::new(value.norm(),0.);}
@@ -196,6 +293,28 @@ impl Processor {
         self.state = Some(measurement.clone());
         Ok(measurement)
     }
+}
+
+/// SigLab Zp correlation has the same record length and a centered zero lag.
+pub fn padded_correlation(measurement: &Measurement, channel: usize, auto: bool) -> Result<Option<Vec<f64>>> {
+    if measurement.metadata.get("zero_padding").and_then(serde_json::Value::as_bool) != Some(true)
+        || measurement.average_count == 0 {
+        return Ok(None);
+    }
+    let factor = measurement.metadata.get("correlation_bin_factor").and_then(serde_json::Value::as_f64)
+        .filter(|value| *value > 0.)
+        .ok_or_else(|| Error::Invalid("补零相关缺少归一化系数".into()))?;
+    let samples = measurement.time_data.get(channel).map_or(0, Vec::len);
+    let bins: Vec<_> = if auto {
+        measurement.autospectrum.get(channel).into_iter().flatten().enumerate()
+            .map(|(i, value)| Complex64::from(value * factor / sided(i, samples))).collect()
+    } else {
+        measurement.cross_spectrum.get(channel).into_iter().flatten().enumerate()
+            .map(|(i, value)| value * factor / sided(i, samples)).collect()
+    };
+    let mut values = inverse_real(&bins, samples)?;
+    values.rotate_right(samples / 2);
+    Ok(Some(values))
 }
 
 fn average_real(old: f64, new: f64, count: usize, config: &AveragingConfig) -> f64 {
@@ -269,6 +388,41 @@ mod tests {
             assert!((fft[64].norm() - 2f64.sqrt()).abs() < 1e-12);
             let factor = if matches!(kind, Window::Boxcar) { 1.0 } else { 2.0 / 3.0 };
             assert!((fft.iter().map(|v| v.norm_sqr() * factor).sum::<f64>() - 2.0).abs() < 1e-12);
+        }
+    }
+    #[test]
+    fn legacy_padding_centers_average_correlation_without_changing_raw_frames() {
+        for n in [7, 8] {
+            let mut session = SessionConfig::default();
+            session.acquisition.frame_size = n;
+            session.acquisition.zero_padding = true;
+            session.acquisition.averaging.count = 2;
+            let mut processor = Processor::new(session, true).unwrap();
+            let active = n / 2;
+            let make = |index, x: f64, y: f64| {
+                let mut reference = vec![100.; n];
+                let mut response = vec![-50.; n];
+                reference[..active].fill(0.);
+                response[..active].fill(0.);
+                reference[0] = x;
+                response[1] = y;
+                Frame { sample_rate: 100., channel_names: vec!["ai0".into(), "ai1".into()],
+                    volts: vec![reference, response], frame_index: index, start_unix_ns: 0,
+                    metadata: [("zero_padding".into(), false.into())].into() }
+            };
+            processor.process(&make(0, 1., 2.)).unwrap();
+            let second = make(1, 3., 4.);
+            let measurement = processor.process(&second).unwrap();
+            assert_eq!(measurement.time_data, second.volts);
+            assert_eq!(measurement.frequencies, frequencies(n, 100.));
+            let auto = padded_correlation(&measurement, 0, true).unwrap().unwrap();
+            let cross = padded_correlation(&measurement, 1, false).unwrap().unwrap();
+            for i in 0..n {
+                let expected_auto = if i == active { 5. / active as f64 } else { 0. };
+                let expected_cross = if i == active + 1 { 7. / active as f64 } else { 0. };
+                assert!((auto[i] - expected_auto).abs() < 1e-12);
+                assert!((cross[i] - expected_cross).abs() < 1e-12);
+            }
         }
     }
     #[test]

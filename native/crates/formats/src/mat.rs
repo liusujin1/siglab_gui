@@ -1,5 +1,5 @@
 use std::{collections::BTreeMap, ffi::{c_char, c_void, CStr, CString}, io::{Read, Seek, SeekFrom}, path::Path};
-use vna_core::{library::Library, Dataset, Error, Result};
+use vna_core::{library::Library, Dataset, Error, Frame, Measurement, Result, SessionConfig};
 use serde::{Deserialize, Serialize};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, MutexGuard};
 
@@ -269,10 +269,32 @@ fn load_mat_for_analysis(path: &Path, fs_hint: f64, cancel: &std::sync::atomic::
         let imported = crate::external_import::from_table(path, table, &Default::default(), cancel)?;
         return Ok(AnalysisSource::Cangfu(imported));
     }
-    let dataset = dataset_from_values(path, fs_hint, &values, cancel)?;
+    analysis_from_values(path, fs_hint, &values, cancel, crate::legacy_vna::matlab_view_limits(path))
+}
+
+pub fn capture_for_analysis(path: &Path, session: &SessionConfig, frame: &Frame, measurement: Option<&Measurement>,
+    cancel: &AtomicBool) -> Result<AnalysisSource> {
+    let values = crate::legacy_vna::measurement_variables(session, Some(frame), measurement, None, None)?;
+    analysis_from_values(path, frame.sample_rate, &values, cancel, false)
+}
+
+fn analysis_from_values(path: &Path, fs_hint: f64, values: &BTreeMap<String, MatValue>,
+    cancel: &AtomicBool, matlab_view_limits: bool) -> Result<AnalysisSource> {
+    let mut dataset = dataset_from_values(path, fs_hint, values, cancel, true, matlab_view_limits)?;
     if let Some(slm) = values.get("SLm") {
-        let curves = crate::legacy_vna::stored_curves(path, slm, &dataset, cancel)?;
-        let archived = crate::recorded_vna::RecordedSpectra::read(&values, slm, &dataset)?;
+        let mut catalog = Dataset { title: dataset.title.clone(), sample_rate: dataset.sample_rate,
+            channel_names: vec![], values: vec![], units: vec![], metadata: BTreeMap::new() };
+        crate::legacy_vna::read_channels(&mut catalog, values, slm, matlab_view_limits, true)?;
+        let curves = crate::legacy_vna::stored_curves_with_samples(path, slm, &catalog, &dataset, cancel)?;
+        if dataset.values.is_empty() && curves.is_empty() {
+            return Err(Error::Invalid("VNA 文件不含可读取的时程或存档谱；采集设置请通过配置导入打开".into()));
+        }
+        let archived = crate::recorded_vna::RecordedSpectra::read(values, slm, &catalog, &dataset.channel_names)?;
+        if dataset.values.is_empty() {
+            dataset = catalog;
+        } else if let Some(display) = catalog.metadata.remove("legacy_display") {
+            dataset.metadata.insert("legacy_display".into(), display);
+        }
         Ok(AnalysisSource::Legacy(dataset, curves, Some(Arc::new(archived))))
     } else {
         Ok(AnalysisSource::Dataset(dataset))
@@ -295,10 +317,11 @@ fn load_mat_dataset(path: &Path, fs_hint: f64) -> Result<Dataset> {
         return imported.dataset.map(std::sync::Arc::unwrap_or_clone)
             .ok_or_else(|| Error::Invalid("苍孚环路 MAT 不包含可用于回放的时域数据".into()));
     }
-    dataset_from_values(path, fs_hint, &values, &Default::default())
+    dataset_from_values(path, fs_hint, &values, &Default::default(), false, crate::legacy_vna::matlab_view_limits(path))
 }
 
-fn dataset_from_values(path: &Path, fs_hint: f64, values: &BTreeMap<String, MatValue>, cancel: &AtomicBool) -> Result<Dataset> {
+fn dataset_from_values(path: &Path, fs_hint: f64, values: &BTreeMap<String, MatValue>, cancel: &AtomicBool,
+    allow_spectral_only: bool, matlab_view_limits: bool) -> Result<Dataset> {
     if let Some(header) = values.get(NATIVE_METADATA) {
         let header: NativeMetadata = serde_json::from_str(header.text())?;
         if header.version != 1 { return Err(super::format_error("Unsupported native MAT document")); }
@@ -321,7 +344,10 @@ fn dataset_from_values(path: &Path, fs_hint: f64, values: &BTreeMap<String, MatV
     let mut dataset = Dataset { title: path.file_name().unwrap_or_default().to_string_lossy().into(),
         sample_rate: fs_hint, channel_names: vec![], values: vec![], units: vec![], metadata: BTreeMap::new() };
     if let Some(slm) = values.get("SLm") {
-        crate::legacy_vna::read_channels(&mut dataset, values, slm, crate::legacy_vna::matlab_view_limits(path))?;
+        crate::legacy_vna::read_channels(&mut dataset, values, slm, matlab_view_limits, false)?;
+        if allow_spectral_only && dataset.values.is_empty() {
+            return Ok(dataset);
+        }
     } else {
         if let Some(dataset) = simulink_dataset(path, values, cancel)? { return Ok(dataset); }
         // Numeric matrices use MATLAB column-major layout; preserve channel columns.

@@ -70,8 +70,15 @@ impl TriggerBuffer {
             wait_started: Instant::now(), timeouts: 0, origin: 0 })
     }
     pub fn set_overlap(&mut self, percent: u32) -> Result<()> {
-        if percent >= 100 { return Err(Error::Invalid("重叠比例必须小于 100%".into())); }
-        self.hop = self.frame_size.saturating_sub(round_even(self.frame_size as f64 * percent as f64 / 100.) as usize).max(1);
+        if percent > 100 {
+            return Err(Error::Invalid("重叠比例必须在 0～100% 之间".into()));
+        }
+        self.hop = if percent == 100 {
+            // The SigLab Max Overlap setting advances by one eighth of a frame.
+            (self.frame_size / 8).max(1)
+        } else {
+            (round_even(self.frame_size as f64 * f64::from(100 - percent) / 100.) as usize).max(1)
+        };
         Ok(())
     }
     pub fn set_level(&mut self, level: f64) -> Result<()> {
@@ -129,6 +136,14 @@ impl TriggerBuffer {
     }
     pub fn feed_with_raw(&mut self, input: &Frame, raw: Option<&[Vec<f64>]>,
         mut on_frame: impl FnMut(Frame, Option<Vec<Vec<f64>>>, &mut Self) -> Result<()>) -> Result<()> {
+        self.feed_until(input, raw, |frame, raw, trigger| {
+            on_frame(frame, raw, trigger)?;
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
+    }
+
+    pub fn feed_until(&mut self, input: &Frame, raw: Option<&[Vec<f64>]>,
+        mut on_frame: impl FnMut(Frame, Option<Vec<Vec<f64>>>, &mut Self) -> Result<std::ops::ControlFlow<()>>) -> Result<()> {
         let n = input.validate()?;
         if input.volts.len() != self.channels || self.rate.map_or(false, |rate| rate != input.sample_rate)
             || self.names.as_ref().map_or(false, |names| *names != input.channel_names)
@@ -226,7 +241,9 @@ impl TriggerBuffer {
                     } else { end };
                     self.discard_before(keep);
                     if self.mode == Mode::Manual { self.armed = false; }
-                    on_frame(frame,raw_frame,self)?;
+                    if on_frame(frame, raw_frame, self)?.is_break() {
+                        break;
+                    }
                 }
             } else {
                 self.scan = self.received;
@@ -379,6 +396,23 @@ mod tests {
         assert!(trigger.feed(&input).is_err());
         input.metadata.clear(); input.channel_names[0] = "ai1".into();
         assert!(trigger.feed(&input).is_err());
+    }
+
+    #[test]
+    fn legacy_overlap_uses_one_eighth_hop_and_rounds_the_hop_for_odd_frames() {
+        let signal: Vec<_> = (0..49).map(f64::from).collect();
+        for (frame_size, percent, hop) in [(17, 100, 2), (3, 100, 1), (7, 50, 4), (9, 50, 4)] {
+            let mut trigger = TriggerBuffer::new(TriggerConfig::default(), 1, frame_size, 0).unwrap();
+            assert!(trigger.set_overlap(101).is_err());
+            trigger.set_overlap(percent).unwrap();
+            let frames: Vec<_> = packets(&signal, 5).iter().flat_map(|packet| trigger.feed(packet).unwrap()).collect();
+            let expected: Vec<_> = (0..=signal.len() - frame_size).step_by(hop).collect();
+            assert_eq!(frames.len(), expected.len());
+            for (frame, start) in frames.iter().zip(expected) {
+                assert_eq!(frame.volts[0], signal[start..start + frame_size]);
+                assert_eq!(frame.metadata["sample_start_index"], start);
+            }
+        }
     }
     #[test]
     fn first_hit_uses_peak_not_range_for_trigger() {

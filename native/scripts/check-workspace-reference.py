@@ -11,7 +11,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from python_vna.analysis_curve_editing import (
     evaluate_db_control_curve, apply_db_magnitude_profile, apply_power_db_profile,
-    sample_curve_as_db_points, stitch_frequency_curves,
+    log_frequency_grid, sample_curve_as_db_points, stitch_frequency_curves, transfer_from_db_points,
 )
 from python_vna.analysis_derivation import derive_psd_from_transfer, derive_time_from_transfer, synthesize_time_from_psd
 from python_vna.analysis_algorithms import compute_cumulative_spectrum, compute_third_octave_velocity_rms
@@ -114,6 +114,28 @@ def main():
                     "data": {"kind": "real", "x": [1.0, 10.0], "y": [power, power]},
                     "provenance": {"description": "reference", "source_files": [], "parent_ids": [],
                                    "analysis_options": None}, "nonpositive_clipped": False}
+
+        base = curve("Base PSD", 1)
+        response = curve("Response PSD", 1)
+        base_f, base_p = np.array([1., 4., 10., 17.]), np.array([1., 2., 3., 4.])
+        response_f, response_p = np.array([2., 5., 11., 20.]), np.array([10., 8., 6., 3.])
+        base["data"] = {"kind": "real", **real(base_f, base_p)}
+        response["data"] = {"kind": "real", **real(response_f, response_p)}
+        result = invoke({"commands": [
+            {"command": "add", "curve": base}, {"command": "add", "curve": response},
+            {"command": "psd_transfer", "base": 1, "response": 2, "name": "PSD ratio"},
+            {"command": "manual_transfer", "name": "Manual transfer", "control": control},
+        ]}, "--workspace-batch")
+        ratio, manual = result["document"]["curves"][-2:]
+        grid = np.union1d(base_f, response_f)
+        grid = grid[(grid >= 2.) & (grid <= 17.)]
+        compare({"curve": ratio["data"]}, grid,
+                np.sqrt(np.interp(grid, response_f, response_p) / np.interp(grid, base_f, base_p)).astype(complex))
+        manual_grid = log_frequency_grid(control_f[0], control_f[-1], points=512)
+        ref_f, ref_h = transfer_from_db_points(control_f, control_db, manual_grid)
+        compare({"curve": manual["data"]}, ref_f, ref_h.astype(complex))
+        for transfer in (ratio, manual):
+            assert transfer["provenance"]["metadata"]["frf_encoding"] == "magnitude_only_db"
 
         result = invoke({"commands": [
             {"command": "add", "curve": curve("A", 3)},

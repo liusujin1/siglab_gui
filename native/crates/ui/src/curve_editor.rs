@@ -7,16 +7,20 @@ use vna_core::{
     workspace::{CurveData, WorkspaceCurve},
     Error, Result,
 };
+use vna_formats::curve_points;
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{Controls::EM_SETLIMITTEXT, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
 const RESET: usize = 10;
 const READOUT: usize = 11;
-const MAX_POINTS: usize = 128;
+const IMPORT: usize = 12;
+const EXPORT: usize = 13;
+const NUMERIC: usize = 14;
+const POINT_TEXT: usize = 15;
 const MIN_SPACING: f64 = 1e-9;
 
 #[derive(Clone, Copy)]
@@ -30,10 +34,10 @@ impl Axes {
     fn pixel(self, log_frequency: f64, decibels: f64) -> POINT {
         let fraction = |value, range: [f64; 2]| (value - range[0]) / (range[1] - range[0]);
         POINT {
-            x: self.rect.left + (fraction(log_frequency, self.frequency)
-                * (self.rect.right - self.rect.left) as f64).round() as i32,
-            y: self.rect.bottom - (fraction(decibels, self.decibels)
-                * (self.rect.bottom - self.rect.top) as f64).round() as i32,
+            x: self.rect.left.saturating_add((fraction(log_frequency, self.frequency)
+                * (self.rect.right - self.rect.left) as f64).round() as i32),
+            y: self.rect.bottom.saturating_sub((fraction(decibels, self.decibels)
+                * (self.rect.bottom - self.rect.top) as f64).round() as i32),
         }
     }
 
@@ -56,6 +60,7 @@ struct Editor {
     decibels: [f64; 2],
     selected: Option<usize>,
     dragging: bool,
+    numeric: bool,
     result: Option<RealCurve>,
 }
 
@@ -79,7 +84,10 @@ fn magnitude(curve: &WorkspaceCurve) -> Result<(RealCurve, bool)> {
 fn selection(points: &RealCurve, axes: Axes, target: POINT, radius: i32) -> Option<usize> {
     points.x.iter().zip(&points.y).enumerate().filter_map(|(index, (frequency, decibels))| {
         let pixel = axes.pixel(frequency.log10(), *decibels);
-        let distance = i64::from(pixel.x - target.x).pow(2) + i64::from(pixel.y - target.y).pow(2);
+        let dx = i64::from(pixel.x) - i64::from(target.x);
+        let dy = i64::from(pixel.y) - i64::from(target.y);
+        if dx.abs() > i64::from(radius) || dy.abs() > i64::from(radius) { return None; }
+        let distance = dx * dx + dy * dy;
         (distance <= i64::from(radius).pow(2)).then_some((distance, index))
     }).min().map(|(_, index)| index)
 }
@@ -96,7 +104,7 @@ fn move_point(points: &mut RealCurve, index: usize, log_frequency: f64, decibels
 }
 
 fn add_point(points: &mut RealCurve, log_frequency: f64, decibels: f64) -> Option<usize> {
-    if points.x.len() >= MAX_POINTS { return None; }
+    if points.x.len() >= curve_points::MAX_POINTS { return None; }
     let frequency = 10f64.powf(log_frequency);
     let index = points.x.partition_point(|value| *value < frequency);
     if index == 0 || index == points.x.len()
@@ -127,11 +135,82 @@ unsafe fn paint_text(dc: HDC, x: i32, y: i32, value: &str, ink: u32) {
 impl Editor {
     fn scale(&self, value: i32) -> i32 { value * self.dpi / 96 }
 
+    unsafe fn edit(&self) -> HWND { GetDlgItem(self.hwnd, POINT_TEXT as i32) }
+
+    unsafe fn read_points(&self) -> Result<RealCurve> {
+        if self.numeric { curve_points::parse(&controls::content(self.edit())) }
+        else { Ok(self.points.clone()) }
+    }
+
+    unsafe fn replace_points(&mut self, points: RealCurve) -> Result<()> {
+        let frequency = [points.x[0].log10(), points.x.last().unwrap().log10()];
+        if frequency[1] - frequency[0] <= MIN_SPACING {
+            return Err(Error::Invalid("曲线的有效频率范围过窄".into()));
+        }
+        let [low, high] = points.y.iter().chain(&self.source.y).filter(|value| value.is_finite())
+            .fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], value| [low.min(*value), high.max(*value)]);
+        let padding = ((high - low) * 0.12).max(12.);
+        if !((high + padding) - (low - padding)).is_finite() {
+            return Err(Error::Invalid("控制点的 dB 范围过大".into()));
+        }
+        if self.numeric {
+            SetWindowTextW(self.edit(), wide(&curve_points::text(&points)?).as_ptr());
+        }
+        self.frequency = frequency;
+        self.decibels = [low - padding, high + padding];
+        self.points = points;
+        self.selected = None;
+        self.repaint();
+        Ok(())
+    }
+
+    unsafe fn command(&mut self, id: usize) -> Result<()> {
+        match id {
+            RESET => self.replace_points(self.initial.clone())?,
+            IMPORT => {
+                if let Some(path) = controls::choose_file(self.hwnd, false, "导入曲线控制点",
+                    "控制点 CSV / TXT\0*.csv;*.txt\0\0", "", "csv")? {
+                    self.replace_points(curve_points::load(&path)?)?;
+                }
+            }
+            EXPORT => {
+                let points = self.read_points()?;
+                if let Some(path) = controls::choose_file(self.hwnd, true, "导出曲线控制点",
+                    "控制点 CSV\0*.csv\0\0", "curve_points.csv", "csv")? {
+                    curve_points::save(&path, &points)?;
+                }
+            }
+            NUMERIC => {
+                let points = self.read_points()?;
+                self.replace_points(points)?;
+                self.numeric = !self.numeric;
+                if self.numeric {
+                    SetWindowTextW(self.edit(), wide(&curve_points::text(&self.points)?).as_ptr());
+                }
+                ShowWindow(self.edit(), if self.numeric { SW_SHOW } else { SW_HIDE });
+                if self.numeric { SetFocus(self.edit()); }
+                SetWindowTextW(GetDlgItem(self.hwnd, NUMERIC as i32),
+                    wide(if self.numeric { "返回图形" } else { "数值编辑" }).as_ptr());
+            }
+            id if id == IDOK as usize => {
+                let points = self.read_points()?;
+                self.replace_points(points)?;
+                if self.points.x != self.initial.x || self.points.y != self.initial.y {
+                    self.result = Some(self.points.clone());
+                }
+                DestroyWindow(self.hwnd);
+            }
+            id if id == IDCANCEL as usize => { DestroyWindow(self.hwnd); }
+            _ => {}
+        }
+        Ok(())
+    }
+
     unsafe fn axes(&self) -> Option<Axes> {
         let mut client = std::mem::zeroed();
         GetClientRect(self.hwnd, &mut client);
         let rect = RECT { left: self.scale(76), top: self.scale(32),
-            right: client.right - self.scale(22), bottom: client.bottom - self.scale(96) };
+            right: client.right - self.scale(22), bottom: client.bottom - self.scale(112) };
         (rect.right > rect.left && rect.bottom > rect.top).then_some(Axes {
             rect, frequency: self.frequency, decibels: self.decibels,
         })
@@ -156,7 +235,9 @@ impl Editor {
             let original_font = SelectObject(dc, self.font);
             FillRect(dc, &client, (COLOR_BTNFACE + 1) as _);
             SetBkMode(dc, TRANSPARENT as i32);
-            if let Some(axes) = self.axes() { self.draw(dc, axes); }
+            if !self.numeric {
+                if let Some(axes) = self.axes() { self.draw(dc, axes); }
+            }
             BitBlt(destination, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
             SelectObject(dc, original_font);
             SelectObject(dc, original_bitmap);
@@ -218,6 +299,8 @@ impl Editor {
         let brush = CreateSolidBrush(color(0, 120, 110));
         let selected = CreateSolidBrush(color(205, 62, 97));
         for (index, (frequency, value)) in self.points.x.iter().zip(&self.points.y).enumerate() {
+            if frequency.log10() < axes.frequency[0] || frequency.log10() > axes.frequency[1]
+                || *value < axes.decibels[0] || *value > axes.decibels[1] { continue; }
             let pixel = axes.pixel(frequency.log10(), *value);
             let radius = self.scale(4).max(3);
             SelectObject(dc, if self.selected == Some(index) { selected } else { brush });
@@ -256,16 +339,21 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             let mut bounds = std::mem::zeroed();
             GetClientRect(hwnd, &mut bounds);
             let y = bounds.bottom - state.scale(40);
-            for (id, x) in [(RESET, state.scale(12)), (IDOK as usize, bounds.right - state.scale(206)),
-                (IDCANCEL as usize, bounds.right - state.scale(100)), (READOUT, state.scale(124))] {
+            for (id, x) in [(RESET, state.scale(12)), (NUMERIC, state.scale(111)), (IMPORT, state.scale(210)),
+                (EXPORT, state.scale(309)), (IDOK as usize, bounds.right - state.scale(206)),
+                (IDCANCEL as usize, bounds.right - state.scale(100))] {
                 SetWindowPos(GetDlgItem(hwnd, id as i32), 0, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
             }
+            MoveWindow(GetDlgItem(hwnd, READOUT as i32), state.scale(12), y - state.scale(29),
+                (bounds.right - state.scale(24)).max(0), state.scale(24), 1);
+            MoveWindow(state.edit(), state.scale(12), state.scale(12), (bounds.right - state.scale(24)).max(0),
+                (y - state.scale(50)).max(0), 1);
             state.repaint();
             0
         }
         WM_PAINT => { state.paint(); 0 }
         WM_ERASEBKGND => 1,
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONUP => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONUP if !state.numeric => {
             if let Some(axes) = state.axes() {
                 let cursor = cursor();
                 if cursor.x >= axes.rect.left - state.scale(9) && cursor.x <= axes.rect.right + state.scale(9)
@@ -302,16 +390,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             0
         }
         WM_COMMAND => {
-            match wp & 0xffff {
-                RESET => { state.points = state.initial.clone(); state.selected = None; state.repaint(); }
-                id if id == IDOK as usize => {
-                    if state.points.x != state.initial.x || state.points.y != state.initial.y {
-                        state.result = Some(state.points.clone());
-                    }
-                    DestroyWindow(hwnd);
-                }
-                id if id == IDCANCEL as usize => { DestroyWindow(hwnd); }
-                _ => {}
+            if let Err(error) = state.command(wp & 0xffff) {
+                MessageBoxW(hwnd, wide(&error.to_string()).as_ptr(), wide("dB 控制点").as_ptr(), MB_OK | MB_ICONERROR);
             }
             0
         }
@@ -322,7 +402,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
 
 pub unsafe fn show(owner: HWND, font: HFONT, dpi: i32, curve: &WorkspaceCurve) -> Result<Option<RealCurve>> {
     let (magnitude, power) = magnitude(curve)?;
-    let initial = sample_db_points(&magnitude, 8, power, None, None)?;
+    let initial = match curve.db_control_points() {
+        Some(points) if curve_points::validate(&points).is_ok() => points,
+        _ => sample_db_points(&magnitude, 8, power, None, None)?,
+    };
     let frequency = [initial.x[0].log10(), initial.x.last().unwrap().log10()];
     if (frequency[1] - frequency[0]) <= MIN_SPACING {
         return Err(Error::Invalid("曲线的有效频率范围过窄".into()));
@@ -332,9 +415,12 @@ pub unsafe fn show(owner: HWND, font: HFONT, dpi: i32, curve: &WorkspaceCurve) -
     let source = RealCurve { x: source.x, y: source.y.into_iter().map(|value| {
         if value > 0. { multiplier * value.max(1e-300).log10() } else { f64::NAN }
     }).collect() };
-    let [low, high] = source.y.iter().filter(|value| value.is_finite()).fold(
+    let [low, high] = source.y.iter().chain(&initial.y).filter(|value| value.is_finite()).fold(
         [f64::INFINITY, f64::NEG_INFINITY], |[low, high], value| [low.min(*value), high.max(*value)]);
     let padding = ((high - low) * 0.12).max(12.);
+    if !((high + padding) - (low - padding)).is_finite() {
+        return Err(Error::Invalid("控制点的 dB 范围过大".into()));
+    }
     let instance = GetModuleHandleW(std::ptr::null());
     let class = wide("PythonVNANativeCurveEditor");
     let window_class = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(procedure), hInstance: instance,
@@ -344,7 +430,7 @@ pub unsafe fn show(owner: HWND, font: HFONT, dpi: i32, curve: &WorkspaceCurve) -
     }
     let context = Box::new(Context { state: RefCell::new(Editor { hwnd: 0, font, dpi, source,
         points: initial.clone(), initial, frequency, decibels: [low - padding, high + padding],
-        selected: None, dragging: false, result: None }), closed: Cell::new(false) });
+        selected: None, dragging: false, numeric: false, result: None }), closed: Cell::new(false) });
     let mut bounds = std::mem::zeroed();
     GetWindowRect(owner, &mut bounds);
     let width = 820 * dpi / 96;
@@ -358,12 +444,18 @@ pub unsafe fn show(owner: HWND, font: HFONT, dpi: i32, curve: &WorkspaceCurve) -
     GetClientRect(hwnd, &mut client);
     let logical_width = client.right * 96 / dpi;
     let y = client.bottom * 96 / dpi - 40;
-    for (id, text, x, style) in [(RESET, "重置控制点", 12, BS_PUSHBUTTON),
+    for (id, text, x, style) in [(RESET, "重置控制点", 12, BS_PUSHBUTTON), (NUMERIC, "数值编辑", 111, BS_PUSHBUTTON),
+        (IMPORT, "导入控制点", 210, BS_PUSHBUTTON), (EXPORT, "导出控制点", 309, BS_PUSHBUTTON),
         (IDOK as usize, "应用", logical_width - 206, BS_DEFPUSHBUTTON),
         (IDCANCEL as usize, "取消", logical_width - 100, BS_PUSHBUTTON)] {
         controls::add(hwnd, font, dpi, "BUTTON", text, id, WS_TABSTOP | style as u32, x, y, 92, 28);
     }
-    controls::add(hwnd, font, dpi, "STATIC", "", READOUT, 0, 124, y, 260, 28);
+    controls::add(hwnd, font, dpi, "STATIC", "", READOUT, 0, 12, y - 29, logical_width - 24, 24);
+    let edit = controls::add(hwnd, font, dpi, "EDIT", "", POINT_TEXT,
+        WS_TABSTOP | WS_VSCROLL | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32,
+        12, 12, logical_width - 24, y - 50);
+    SendMessageW(edit, EM_SETLIMITTEXT, 1024 * 1024, 0);
+    ShowWindow(edit, SW_HIDE);
     EnableWindow(owner, 0);
     ShowWindow(hwnd, SW_SHOW);
     let mut message = std::mem::zeroed();

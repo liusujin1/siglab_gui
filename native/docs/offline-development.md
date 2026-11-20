@@ -1,5 +1,9 @@
 # Offline migration through stage D
 
+For the current egui readiness audit, implementation batches and test schedule,
+see [the migration roadmap](migration-roadmap.md). This file records historical
+shared implementation and Win32/GDI validation.
+
 Baseline: Python 3.2.41, commit 2259c28. This document tracks the active goal,
 not just the features present in the first native preview.
 
@@ -14,7 +18,7 @@ production updating remain separate acceptance work.
 | FFT, periodogram, Welch, tfestimate, cross spectra, FRF, coherence | analysis_algorithms.py, signal_pipeline.py | Offline core and UI connected; 12 Python reference cases, further legacy variants pending |
 | Time crop, Butterworth, detrend, integration and quantity units | analysis_algorithms.py | Core/UI connected; motion/force SI normalization and source-aware differentiation/integration added; original calibration units retained; legacy unknown-unit assumptions and all historical profiles still require audit |
 | All Trace/value/integration modes, correlations, impulse response | display_transforms.py, signal_pipeline.py | 13 kinds and common value modes connected, correlations/impulse tested; all legacy UI options and calibration modes not yet complete |
-| Ground vibration, cumulative, third-octave and VC reference curves | analysis_algorithms.py, analysis_viewer.py | Cumulative, third-octave, stiffness core and plots connected; VC A-F velocity references, PSD workspace import and deterministic dense transfer-grid core added; 24 Python comparisons, including explicit overlapping-band tie checks |
+| Ground vibration, cumulative, third-octave and VC reference curves | analysis_algorithms.py, analysis_viewer.py | VIanalysis ground vibration window selects separate vibration and stiffness datasets, retains measured VNA/HDF5 spectrum provenance, and exports velocity, stiffness or coherence. VC A-F velocity references, PSD workspace import and deterministic dense transfer-grid core added; 24 Python comparisons, including explicit overlapping-band tie checks. |
 | Workspace operations, transfer derivation, curve points, history | analysis_derivation.py, analysis_curve_editing.py | Undo/redo, native document/CSV, plotting, graphical PSD/FRF control points, fixed-step interpolation, PSD time synthesis, optional blend width, and phase-preserving forward/inverse time derivation are connected. Frequency-domain FRF operations produce PSD, 3σ cumulative spectra, third-octave velocity or marked synthetic time histories. Native and compatible Python recipes support mixed time and PSD targets with the same physical unit. A single batch can be undone together. Export preserves actual sampling and synthetic provenance. Historical filename and metadata parity remain pending. |
 | Three-axis MIMO estimation, forward and inverse spectral matrices | analysis_algorithms.py, analysis_derivation.py | Native channel/model/operation window and cancellable runtime connected. Models can be estimated jointly or assembled from a complete matrix of complex workspace FRFs. Different frequency grids align within their common band. Workspace PSDs can drive forward prediction and independent-input inversion. Models save independently or with the portable project. Full inverse needs measured cross spectra. Correlated time synthesis from result matrices is connected and tested for quadrature phase and band limits. |
 | VNA/MAT including historical structures and HDF5 | storage.py, analysis_data.py | Legacy VNA import/export preserves raw channels, calibration, notes and available spectra. Python 3.2.41 and Rust both reopen a reference export. Python measurement HDF5 and native extensions round-trip with calibrated spectra, compressed channels, Unicode paths and complex FRF. Simulink MAT and HDF5 cover shared or grouped time axes and sample-major/channel-major matrices. Remaining historical variants and legacy instrument UI metadata remain to qualify. |
@@ -42,6 +46,40 @@ Analysis projects also restore matching identification results, candidate search
 and local fits. Changed inputs or options invalidate the corresponding cache.
 Complete legacy project interoperability remains open.
 These independent previews do not establish completion of C/D or physical qualification.
+
+Preview 0.89.0 adds native PSD-ratio and manual dB transfer sources to the curve
+workspace. The ratio uses the common band and the union of PSD frequency
+samples, carries both source curves and units, and validates derivation
+direction. Manual transfers retain the authored dB control points through
+workspace and project serialization. Neither source supplies measured phase.
+
+Preview 0.90.0 restores Python recipes for both magnitude-only transfer sources.
+The workspace action binds loaded datasets by their legacy series labels and
+adds generated curves together after validating the recipe. It restores the
+derivation form and waits for the user to execute. A failed match leaves the
+workspace document and undo history intact.
+
+Preview 0.91.0 adds Python-compatible control point CSV import and export
+plus exact numeric editing alongside the existing plot interactions.
+Applied control points remain attached to the curve in saved workspaces
+and projects. FRF magnitude edits preserve phase. Undo restores the
+previous data and control points together.
+
+Preview 0.92.0 connects the legacy ground-vibration ASCII exports to
+VIanalysis. EU values follow the Python chart's density conversion. H and C
+files pair by reference and response number, so differing column orders
+preserve channel identity. Coherence aligns to its paired FRF within the
+measured frequency band. The ground-vibration window accepts these
+frequency-only sources and the native project embeds them without time samples.
+
+Preview 0.93.0 restores the 14 legacy ordinary acquisition-window slots.
+The acquisition FFT uses the periodic kernels and power corrections from
+`dsa/vcom/avgdef_h.m`. The SigLab Zp option clears the trailing half of
+the calculation input while preserving the original captured/recorded time
+series and sample rate. The resulting average correlations use centered
+lags and are included in VNA export. The legacy reader and writer preserve
+the padding flag. `scripts/check-vna-export-reference.py` compares the
+windowed and padded spectra to MATLAB kernels evaluated by NumPy.
 
 Preview 0.63.0 adds separate acquisition channel labels, legacy VNA power display
 references, and bounded axis history in main and detached plots. Saved datasets

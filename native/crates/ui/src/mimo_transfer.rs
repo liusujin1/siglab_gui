@@ -107,7 +107,8 @@ impl Dialog {
                 ids.push(choice.0);
             }
         }
-        Ok(MimoRequest::Assemble { title, input_units, output_units, ids, options: self.options.clone() })
+        Ok(MimoRequest::Assemble { title, input_units, output_units, ids,
+            path: vna_core::curves::Direction::BaseToTop, options: self.options.clone() })
     }
 }
 

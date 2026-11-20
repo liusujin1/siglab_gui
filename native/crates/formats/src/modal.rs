@@ -12,6 +12,51 @@ pub struct Identified {pub input:Input,pub result:Identification}
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Local {pub input:Input,pub result:LocalPreview}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResponseQuantity {
+    #[default]
+    Displacement,
+    Velocity,
+    Acceleration,
+}
+
+impl ResponseQuantity {
+    pub const ALL: [Self; 3] = [Self::Displacement, Self::Velocity, Self::Acceleration];
+    pub fn unit(self) -> &'static str {
+        match self { Self::Displacement => "m/N", Self::Velocity => "m/s/N", Self::Acceleration => "m/s^2/N" }
+    }
+    pub fn convert(self, frequency: f64, receptance: Complex64) -> Complex64 {
+        receptance * Complex64::new(0., std::f64::consts::TAU * frequency).powu(self as u32)
+    }
+}
+
+pub fn export_reconstruction(
+    path: &Path, result: &Identification, channel: usize, quantity: ResponseQuantity,
+    cancelled: impl Fn() -> bool,
+) -> Result<()> {
+    let reconstructed = result.reconstructed.as_ref()
+        .ok_or_else(|| Error::Invalid("没有可导出的重构 FRF".into()))?;
+    if result.is_historical() || result.measured.len() != result.frequency_hz.len()
+        || reconstructed.len() != result.frequency_hz.len() {
+        return Err(Error::Invalid("重构结果过期或频率轴不匹配".into()));
+    }
+    session::atomic_write(path, |file| {
+        writeln!(file, "frequency_hz,measured_real,measured_imag,reconstructed_real,reconstructed_imag,response_unit")?;
+        for ((&frequency, measured), fitted) in result.frequency_hz.iter().zip(&result.measured).zip(reconstructed) {
+            if cancelled() { return Err(Error::Invalid("已取消重构 FRF 导出".into())); }
+            let get = |row: &[Complex64]| row.get(channel).copied()
+                .map(|value| quantity.convert(frequency, value))
+                .filter(|value| value.re.is_finite() && value.im.is_finite())
+                .ok_or_else(|| Error::Invalid("重构 FRF 通道或换算数值无效".into()));
+            let a = get(measured)?;
+            let b = get(fitted)?;
+            let unit = quantity.unit();
+            writeln!(file, "{frequency:.17e},{:.17e},{:.17e},{:.17e},{:.17e},{unit}", a.re, a.im, b.re, b.im)?;
+        }
+        Ok(())
+    })
+}
+
 pub fn export_identification(path: &Path, input: &Input, result: &Identification,
     cancelled: impl Fn() -> bool) -> Result<()> {
     if result.modes.is_empty() {
@@ -80,6 +125,19 @@ pub struct PreviewViews {
     pub playback: Option<PreviewPlayback>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub single_frequency: Option<SingleFrequencyPreview>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_selection: Option<PreviewResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playback_speed: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_labels: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewResult {
+    Fitted(usize),
+    Local,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,7 +200,8 @@ impl Default for PreviewPlayback {
 impl PreviewViews {
     pub fn is_default(&self) -> bool {
         self.skeleton.is_none() && self.mode_shape.is_none() && !self.mode_selected
-            && self.playback.is_none() && self.single_frequency.is_none()
+            && self.playback.is_none() && self.single_frequency.is_none() && self.result_selection.is_none()
+            && self.playback_speed.is_none() && self.show_labels.is_none()
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -152,7 +211,8 @@ impl PreviewViews {
         if self.playback.is_some_and(|view| {
             !(0.1..=20.).contains(&view.gain) || !(8..=96).contains(&view.gif_frames)
                 || !(0. ..1.).contains(&view.phase_turns)
-        }) {
+        }) || self.playback_speed.is_some_and(|speed| !(0.2..=2.5).contains(&speed))
+            || matches!(self.result_selection, Some(PreviewResult::Fitted(index)) if index >= 40) {
             return Err(invalid());
         }
         if let Some(preview) = &self.single_frequency { preview.validate()?; }
@@ -640,6 +700,7 @@ fn matches_python_result(input: &Input, result: &Identification, rows: &[Value])
 }
 
 fn suppress_cross_implementation_qualification(result: &mut Identification) {
+    result.historical = true;
     for pole in &mut result.poles {
         pole.stable = false;
         pole.stable_count = 0;
@@ -865,6 +926,7 @@ fn legacy_preview_views(state: &Value) -> Result<PreviewViews> {
         mode_selected: state["preview_tab"].as_u64() == Some(1),
         playback,
         single_frequency,
+        ..Default::default()
     })
 }
 

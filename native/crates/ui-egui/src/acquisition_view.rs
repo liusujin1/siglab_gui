@@ -1,14 +1,280 @@
 use crate::{dialogs, theme::{self, Palette}};
 use egui::Color32;
+use std::{collections::{BTreeMap, HashSet}, path::{Path, PathBuf}};
 use vna_core::{
+    dsp::{acquisition_window_index, ACQUISITION_WINDOWS},
     excitation,
     model::RecordingFormat,
     SessionConfig,
 };
 use vna_ui::{
     acquisition_defaults,
-    runtime::{Request, Runtime, Snapshot},
+    runtime::{Mode, Request, Runtime, Snapshot},
 };
+
+pub(crate) fn start_request(
+    backend: &str,
+    device: &str,
+    source: Option<&Path>,
+    session: SessionConfig,
+    mode: Mode,
+    record_parent: Option<PathBuf>,
+) -> vna_core::Result<Request> {
+    let invalid = |message: &str| vna_core::Error::Invalid(message.into());
+    let device = device.trim();
+    let profile = match backend {
+        "usb" => {
+            let exe = std::env::current_exe()?;
+            let directory = exe.parent().ok_or_else(|| invalid("找不到程序安装目录"))?;
+            Some(directory.join("profiles").join("USB2404_DASP_modes.json"))
+        }
+        "replay" => Some(source.ok_or_else(|| invalid("请先选择回放文件或记录目录"))?.to_path_buf()),
+        "netdaq" => {
+            if device.is_empty() {
+                return Err(invalid("请输入 NetDAQ 设备地址"));
+            }
+            Some(source.ok_or_else(|| invalid("请选择已核实的 NetDAQ 配置"))?.to_path_buf())
+        }
+        _ => None,
+    };
+    let record_directory = if mode == Mode::Record {
+        let parent = record_parent.ok_or_else(|| invalid("请选择记录保存目录"))?;
+        Some(parent.join(format!("recording_{}", vna_formats::recording::unix_ns())))
+    } else {
+        None
+    };
+    Ok(Request::Start {
+        session,
+        backend: backend.into(),
+        device: (!device.is_empty() && backend != "replay").then(|| device.into()),
+        profile: profile.map(|path| path.to_string_lossy().into_owned()),
+        mode,
+        record_directory,
+    })
+}
+
+pub(crate) fn plot_visibility(channels: &[String], hidden: &HashSet<String>) -> Vec<bool> {
+    channels.iter().map(|name| !hidden.contains(name)).collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum UsbAxisRange {
+    Auto,
+    Fixed([f64; 2]),
+}
+
+#[derive(Default)]
+pub(crate) struct UsbDisplayRanges {
+    focus: Option<String>,
+    pending: BTreeMap<String, f64>,
+}
+
+impl UsbDisplayRanges {
+    fn full_scale(&self, channel: &vna_core::ChannelConfig) -> f64 {
+        self.pending.get(&channel.name).copied().unwrap_or(channel.full_scale)
+    }
+
+    pub fn axis_range(
+        &self,
+        draft: &SessionConfig,
+        captured: &SessionConfig,
+    ) -> Option<(&str, UsbAxisRange)> {
+        let name = self.focus.as_deref()?;
+        let channel = draft.ai_channels.iter().find(|channel| channel.name == name)?;
+        let scale = captured.ai_channels.iter().find(|channel| channel.name == name)?.eu_per_volt();
+        let full_scale = self.full_scale(channel);
+        let extent = (1.25 * scale * full_scale).abs();
+        let range = if full_scale > 0. && extent.is_finite() && extent > 0. {
+            UsbAxisRange::Fixed([-extent, extent])
+        } else {
+            UsbAxisRange::Auto
+        };
+        Some((name, range))
+    }
+
+    fn set_range(
+        &mut self,
+        name: String,
+        range: f64,
+        session: &mut SessionConfig,
+        active: bool,
+    ) {
+        self.focus = Some(name.clone());
+        self.pending.insert(name, range);
+        if !active { self.commit(session, None); }
+    }
+
+    pub fn commit(&mut self, session: &mut SessionConfig, first_hit: Option<&vna_core::impact::FirstHit>) {
+        if self.pending.is_empty() { return; }
+        for channel in &mut session.ai_channels {
+            if let Some(value) = self.pending.get(&channel.name) {
+                channel.full_scale = *value;
+            }
+        }
+        let trigger = &mut session.acquisition.trigger;
+        let source = trigger.source.rsplit('/').next().unwrap_or("");
+        if self.pending.keys().any(|name| name.rsplit('/').next() == Some(source)) {
+            if let Some(hit) = first_hit.filter(|hit| hit.channel.rsplit('/').next() == Some(source)) {
+                trigger.level_percent.get_or_insert(100. * hit.trigger_level_v / hit.full_scale_v);
+            }
+            // An invalid source remains a start validation error.
+            let _ = vna_core::impact::refresh_percentage_trigger(session);
+        }
+        self.pending.clear();
+    }
+
+    pub fn render(
+        &mut self,
+        ui: &mut egui::Ui,
+        session: &mut SessionConfig,
+        active: bool,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            let selected = self.focus.as_ref()
+                .and_then(|name| session.ai_channels.iter().find(|channel| &channel.name == name))
+                .or_else(|| session.ai_channels.iter().find(|channel| channel.enabled));
+            let Some(channel) = selected else { return };
+            let mut name = channel.name.clone();
+            ui.label("显示量程");
+            egui::ComboBox::from_id_source("usb_range_channel")
+                .selected_text(channel.display_name())
+                .width(75.)
+                .show_ui(ui, |ui| {
+                    for channel in session.ai_channels.iter().filter(|channel| channel.enabled) {
+                        if ui.selectable_value(&mut name, channel.name.clone(), channel.display_name()).clicked() {
+                            self.focus = Some(name.clone());
+                        }
+                    }
+                });
+            let Some(channel) = session.ai_channels.iter().find(|channel| channel.name == name) else { return };
+            let value = self.full_scale(channel);
+            let mut edited = None;
+            egui::ComboBox::from_id_source("usb_display_range")
+                .selected_text(usb_range_label(value))
+                .width(82.)
+                .show_ui(ui, |ui| {
+                    for value_option in std::iter::once(-1.0).chain((0..10).map(|step| 10. * 0.5_f64.powi(step))) {
+                        if ui.selectable_label(value == value_option, usb_range_label(value_option)).clicked() {
+                            edited = Some(value_option);
+                        }
+                    }
+                })
+                .response.on_hover_text("采集中只改变时域图显示，停止后用于下一轮。Auto 按数据缩放，触发基准为 10 V。");
+            if let Some(value) = edited {
+                self.set_range(name, value, session, active);
+            }
+        });
+    }
+}
+
+fn usb_range_label(value: f64) -> String {
+    if value == -1. { "Auto".into() } else { format!("{value} V") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_routes_usb_netdaq_and_replay_profiles_independently() {
+        let start = |backend, device, path| {
+            start_request(backend, device, path, SessionConfig::default(), Mode::Instant, None)
+        };
+        let profile_path = Path::new(r"D:\设备配置\verified.json");
+        let Request::Start { profile, device, .. } =
+            start("usb", " USB2404 ", Some(profile_path)).unwrap() else { unreachable!() };
+        assert!(Path::new(profile.as_deref().unwrap()).ends_with(r"profiles\USB2404_DASP_modes.json"));
+        assert_eq!(device.as_deref(), Some("USB2404"));
+
+        assert!(start("netdaq", "", Some(profile_path)).is_err());
+        assert!(start("netdaq", "192.0.2.1", None).is_err());
+        let Request::Start { profile, device, .. } =
+            start("netdaq", " 192.0.2.1 ", Some(profile_path)).unwrap() else { unreachable!() };
+        assert_eq!(profile.as_deref().map(Path::new), Some(profile_path));
+        assert_eq!(device.as_deref(), Some("192.0.2.1"));
+
+        let recording = Path::new(r"D:\历史记录\测试工况");
+        assert!(start("replay", "", None).is_err());
+        let Request::Start { profile, device, .. } =
+            start("replay", "unused", Some(recording)).unwrap() else { unreachable!() };
+        assert_eq!(profile.as_deref().map(Path::new), Some(recording));
+        assert!(device.is_none());
+    }
+
+    #[test]
+    fn recording_request_uses_a_new_child_of_the_selected_directory() {
+        let parent = PathBuf::from(r"D:\连续记录");
+        let Request::Start { record_directory: Some(path), session, .. } = start_request(
+            "simulated", "", None, SessionConfig { notes: "四通道测量".into(), ..Default::default() },
+            Mode::Record, Some(parent.clone()),
+        ).unwrap() else { unreachable!() };
+        assert_eq!(path.parent(), Some(parent.as_path()));
+        assert!(path.file_name().unwrap().to_string_lossy().starts_with("recording_"));
+        assert_eq!(session.notes, "四通道测量");
+        assert!(start_request("simulated", "", None, SessionConfig::default(), Mode::Record, None).is_err());
+    }
+
+    #[test]
+    fn live_visibility_matches_names_when_channels_are_missing_or_reordered() {
+        let hidden = HashSet::from(["ai2".into()]);
+        assert_eq!(plot_visibility(&["ai0".into(), "ai2".into(), "ai3".into()], &hidden),
+            [true, false, true]);
+        assert_eq!(plot_visibility(&["ai3".into(), "ai0".into(), "ai2".into()], &hidden),
+            [true, true, false]);
+    }
+
+    #[test]
+    fn usb_range_edits_keep_live_session_and_recalculate_next_trigger() {
+        let mut captured = SessionConfig::default();
+        let trigger = &mut captured.acquisition.trigger;
+        trigger.enabled = true;
+        trigger.mode = "Every Frame".into();
+        trigger.source = "ai1".into();
+        trigger.level = 3.5;
+        trigger.level_percent = Some(35.);
+
+        for (scale, extent, next_level) in [
+            (1.25, UsbAxisRange::Fixed([-1.5625, 1.5625]), 0.4375),
+            (-1., UsbAxisRange::Auto, 3.5),
+        ] {
+            let mut draft = captured.clone();
+            let mut ranges = UsbDisplayRanges::default();
+            ranges.set_range("ai1".into(), scale, &mut draft, true);
+            assert_eq!(draft, captured);
+            assert_eq!(ranges.axis_range(&draft, &captured), Some(("ai1", extent)));
+            ranges.commit(&mut draft, None);
+            assert_eq!(draft.ai_channels[1].full_scale, scale);
+            assert_eq!(draft.acquisition.trigger.level, next_level);
+            let next = vna_core::impact::prepare_session(draft, false).unwrap();
+            assert_eq!(next.acquisition.trigger.level, next_level);
+            assert_eq!(ranges.axis_range(&next, &captured), Some(("ai1", extent)));
+        }
+    }
+
+    #[test]
+    fn usb_first_hit_keeps_pending_range_and_uses_live_calibration() {
+        let mut draft = SessionConfig::default();
+        draft.acquisition.trigger.enabled = true;
+        draft.acquisition.trigger.mode = "Every Frame".into();
+        draft.acquisition.trigger.source = "ai0".into();
+        let mut ranges = UsbDisplayRanges::default();
+        ranges.set_range("ai0".into(), 1.25, &mut draft, true);
+        let hit = vna_core::impact::FirstHit {
+            state: "applied_software".into(), channel: "ai0".into(), peak_v: 0.5,
+            full_scale_v: 0.625, trigger_level_v: 0.175, hardware_reconfigured: false,
+        };
+        let mut captured = draft.clone();
+        captured.ai_channels[0].sensitivity = 2.;
+        captured.ai_channels[0].full_scale = hit.full_scale_v;
+        captured.acquisition.trigger.level = hit.trigger_level_v;
+        assert_eq!(ranges.axis_range(&draft, &captured), Some(("ai0", UsbAxisRange::Fixed([-3.125, 3.125]))));
+        draft = captured.clone();
+        ranges.commit(&mut draft, Some(&hit));
+        assert_eq!(draft.ai_channels[0].full_scale, 1.25);
+        assert!((draft.acquisition.trigger.level - 0.35).abs() < 1e-12);
+        assert_eq!(captured.acquisition.trigger.level, 0.175);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AcqTab {
@@ -23,6 +289,7 @@ pub struct AcquisitionViewState {
     pub tab: AcqTab,
     pub dasp_preview: Option<vna_formats::dasp::Import>,
     pub dasp_selected: Vec<bool>,
+    pub(crate) usb_ranges: UsbDisplayRanges,
 }
 
 impl Default for AcquisitionViewState {
@@ -31,6 +298,7 @@ impl Default for AcquisitionViewState {
             tab: AcqTab::Channels,
             dasp_preview: None,
             dasp_selected: Vec::new(),
+            usb_ranges: UsbDisplayRanges::default(),
         }
     }
 }
@@ -47,13 +315,13 @@ pub fn render_acquisition_settings_page(
     p: Palette,
     status_toast: &mut Option<String>,
 ) {
+    let idle = !snapshot.running && !snapshot.busy;
     theme::card_frame(p).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             theme::section_title(ui, "采集参数与仪器配置", Some("所有参数在下次点击瞬时/平均/连续记录时生效"), p);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_enabled_ui(idle, |ui| {
                 if theme::primary_button(ui, "应用到当前会话", p).clicked() {
                     runtime.request(Request::ConfigureSession { session: session.clone() });
-                    *status_toast = Some("已应用采集会话配置".into());
                 }
                 if ui.button("读取会话 JSON").clicked() {
                     if let Some(path) = dialogs::open_file("读取采集会话配置", &[("JSON 会话 (*.json)", "*.json")]) {
@@ -80,16 +348,16 @@ pub fn render_acquisition_settings_page(
 
     ui.add_space(8.0);
 
-    match state.tab {
-        AcqTab::Channels => render_channels_tab(ui, session, p),
+    ui.add_enabled_ui(idle, |ui| match state.tab {
+        AcqTab::Channels => render_channels_tab(ui, session, (backend_id == "usb").then_some(&state.usb_ranges), p),
         AcqTab::TriggerAvg => render_trigger_avg_tab(ui, session, p),
         AcqTab::SmartHit => render_smart_hit_tab(ui, session, p),
         AcqTab::ExcitationRecord => render_excitation_record_tab(ui, session, p, status_toast),
         AcqTab::DefaultsDasp => render_defaults_dasp_tab(ui, state, session, backend_id, device_text, snapshot, runtime, display, p, status_toast),
-    }
+    });
 }
 
-fn render_channels_tab(ui: &mut egui::Ui, session: &mut SessionConfig, p: Palette) {
+fn render_channels_tab(ui: &mut egui::Ui, session: &mut SessionConfig, usb: Option<&UsbDisplayRanges>, p: Palette) {
     theme::card_frame(p).show(ui, |ui| {
         theme::section_title(ui, "输入通道与传感器校准", Some("显示名仅用于图例与归档，采集仍按原物理通道执行"), p);
         ui.add_space(6.0);
@@ -121,15 +389,27 @@ fn render_channels_tab(ui: &mut egui::Ui, session: &mut SessionConfig, p: Palett
                         .width(66.0)
                         .selected_text(&ch.coupling)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut ch.coupling, "ac".into(), "AC");
-                            ui.selectable_value(&mut ch.coupling, "dc".into(), "DC");
-                            ui.selectable_value(&mut ch.coupling, "bias".into(), "IEPE/Bias");
+                            if usb.is_none() {
+                                ui.selectable_value(&mut ch.coupling, "ac".into(), "AC");
+                            }
+                            if ui.selectable_value(&mut ch.coupling, "dc".into(), "DC").changed() && usb.is_some() {
+                                ch.iepe_enabled = false;
+                            }
+                            if ui.selectable_value(&mut ch.coupling, "bias".into(), "IEPE/Bias").changed() && usb.is_some() {
+                                ch.iepe_enabled = true;
+                                ch.iepe_current_ma = 0.;
+                            }
                         });
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut ch.iepe_enabled, "");
-                        ui.add_enabled(ch.iepe_enabled, egui::DragValue::new(&mut ch.iepe_current_ma).speed(0.1).clamp_range(0.0..=10.0));
-                    });
-                    ui.add(egui::DragValue::new(&mut ch.full_scale).speed(0.5).clamp_range(0.01..=100.0));
+                    if let Some(ranges) = usb {
+                        ui.label(if ch.coupling == "bias" { "设备固定" } else { "—" });
+                        ui.label(usb_range_label(ranges.full_scale(ch)));
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut ch.iepe_enabled, "");
+                            ui.add_enabled(ch.iepe_enabled, egui::DragValue::new(&mut ch.iepe_current_ma).speed(0.1).clamp_range(0.0..=10.0));
+                        });
+                        ui.add(egui::DragValue::new(&mut ch.full_scale).speed(0.5).clamp_range(0.01..=100.0));
+                    }
                     ui.add(egui::DragValue::new(&mut ch.sensitivity).speed(0.1).clamp_range(1e-6..=1e6));
                     ui.add(egui::TextEdit::singleline(&mut ch.engineering_unit).desired_width(54.0));
                     egui::ComboBox::from_id_source(("ch_eu", i))
@@ -229,17 +509,26 @@ fn render_trigger_avg_tab(ui: &mut egui::Ui, session: &mut SessionConfig, p: Pal
                     ui.add(egui::DragValue::new(&mut acq.frame_size).speed(128.0).clamp_range(128..=65536));
                     ui.end_row();
                     ui.label("窗函数:");
+                    let window_name = acquisition_window_index(&acq.processing_window)
+                        .map_or(acq.processing_window.as_str(), |index| ACQUISITION_WINDOWS[index].name);
                     egui::ComboBox::from_id_source("acq_win")
                         .width(140.0)
-                        .selected_text(&acq.processing_window)
+                        .selected_text(window_name)
                         .show_ui(ui, |ui| {
-                            for w in ["boxcar", "hann", "hanning", "flattop"] {
-                                ui.selectable_value(&mut acq.processing_window, w.into(), w);
+                            for window in ACQUISITION_WINDOWS {
+                                ui.selectable_value(&mut acq.processing_window, window.name.into(), window.name);
                             }
                         });
                     ui.end_row();
-                    ui.label("自由运行重叠 %:");
-                    ui.add(egui::DragValue::new(&mut acq.overlap_percent).clamp_range(0..=95).suffix(" %"));
+                    ui.label("相关补零 (Zp):");
+                    ui.checkbox(&mut acq.zero_padding, "启用");
+                    ui.end_row();
+                    ui.label("自由运行重叠:");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::DragValue::new(&mut acq.overlap_percent).clamp_range(0..=100).suffix(" %"))
+                            .on_hover_text("100% 代表旧版最大重叠档，每次前进帧长的 1/8。");
+                        ui.selectable_value(&mut acq.overlap_percent, 100, "最大重叠");
+                    });
                     ui.end_row();
                     ui.label("平均模式:");
                     egui::ComboBox::from_id_source("avg_mode")

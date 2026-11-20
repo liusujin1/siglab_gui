@@ -204,6 +204,11 @@ pub(crate) fn is_raw_file(path: &Path) -> bool {
     has_extension(path, "par") || has_extension(path, "sts")
 }
 
+pub fn is_recording_parameter(path: &Path) -> bool {
+    has_extension(path, "par") && path.file_stem().and_then(|name| name.to_str())
+        .is_some_and(|name| name.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case("ch ")))
+}
+
 impl Recording {
     pub fn open(path: &Path, cancel: &AtomicBool) -> Result<Self> {
         let paths = if path.is_dir() {
@@ -211,8 +216,7 @@ impl Recording {
             for item in std::fs::read_dir(path)? {
                 check_cancelled(cancel)?;
                 let path = item?.path();
-                if has_extension(&path, "par") && path.file_stem().and_then(|name| name.to_str())
-                    .is_some_and(|name| name.to_ascii_lowercase().starts_with("ch ")) {
+                if is_recording_parameter(&path) {
                     paths.push(path);
                     if paths.len() > 64 {
                         return Err(Error::Invalid("DASP 记录最多支持 64 个通道".into()));

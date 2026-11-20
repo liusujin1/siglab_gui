@@ -22,6 +22,477 @@ fn source(path:&std::path::Path,gain:f64){
 fn idle_after(runtime:&Runtime,revision:u64)->Snapshot{
     wait(runtime,|s|s.revision>revision&&!s.busy)
 }
+
+#[test]
+fn data_folder_loads_measurements_and_grouped_dasp_with_report_and_preserves_workspace_on_close() {
+    let folder = tempfile::tempdir().unwrap();
+    let directory = folder.path().join("混合数据");
+    std::fs::create_dir(&directory).unwrap();
+    let time = directory.join("101.csv");
+    source(&time, 1.0);
+    let bad = directory.join("102.csv");
+    std::fs::write(&bad, "time_s,AI\n0,1\n1,2\n2,\n").unwrap();
+    let spectrum = directory.join("103.csv");
+    std::fs::write(&spectrum, "frequency_hz,PSD[V²/Hz]\n1,2\n2,4\n3,8\n").unwrap();
+    std::fs::write(directory.join("readme.txt"), "101: 文件夹工况\n").unwrap();
+    std::fs::write(directory.join("保留.vnaproject"), "ignored").unwrap();
+    for channel in [1, 4] {
+        std::fs::write(directory.join(format!("CH {channel}.par")), format!(
+            "[Setup]\nChannel no={channel}\nAD Bit=24\nRange from=-8388608\nRange to=8388607\nVoltage from=-8000\nVoltage to=8000\nfsamp=1024\n"
+        )).unwrap();
+        std::fs::write(directory.join(format!("CH {channel}.sts")),
+            (0..64_i32).flat_map(|i| (i * channel).to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    }
+    let run = Runtime::start(vna_ui::Product::Analysis);
+    run.request(Request::Load { path: directory.clone() });
+    let loaded = wait(&run, |view| !view.busy && view.load_report.as_ref().is_some_and(|report| report.finished));
+    let report = loaded.load_report.as_ref().unwrap();
+    assert_eq!(report.total, 4);
+    assert_eq!(report.outcomes.iter().map(|entry| (&entry.path, entry.result.is_ok())).collect::<Vec<_>>(),
+        [(&directory, true), (&time, true), (&bad, false), (&spectrum, true)]);
+    assert_eq!(loaded.datasets.len(), 2);
+    assert_eq!(loaded.datasets[0].dataset.channel_names, ["ai0", "ai3"]);
+    assert_eq!(loaded.datasets[0].dataset.values[0].len(), 64);
+    assert_eq!(loaded.datasets[1].notes, "文件夹工况");
+    assert_eq!(loaded.tables.len(), 1);
+    assert_eq!(loaded.workspace.curves.len(), 1);
+    run.request(Request::CloseDataSources);
+    let closed = wait(&run, |view| !view.busy && view.status == "已关闭全部数据源");
+    assert!(closed.datasets.is_empty() && closed.tables.is_empty());
+    assert!(closed.active_dataset.is_none() && closed.active_table.is_none());
+    assert!(closed.workspace_upper.is_empty() && closed.workspace_lower.is_empty());
+    assert_eq!(closed.workspace.curves[0].id, loaded.workspace.curves[0].id);
+}
+
+#[test]
+fn data_folder_treats_a_recording_manifest_and_its_segments_as_one_source() {
+    let folder = tempfile::tempdir().unwrap();
+    let directory = folder.path().join("连续记录");
+    let mut session = vna_core::SessionConfig::default();
+    session.acquisition.sample_rate = 128.0;
+    session.acquisition.recording.format = vna_core::RecordingFormat::Text;
+    session.ai_channels.truncate(1);
+    let channels = vec!["ai0".into()];
+    let samples = (0..96).map(|i| i as f64 / 128.0).collect::<Vec<_>>();
+    let mut writer = vna_formats::recording::RecordingWriter::create(&directory, session, channels.clone(), 0.25).unwrap();
+    writer.write(&vna_core::Frame {
+        sample_rate: 128.0, frame_index: 0, start_unix_ns: 1_000_000_000, channel_names: channels,
+        volts: vec![samples.clone()], metadata: Default::default(),
+    }).unwrap();
+    writer.finish(None).unwrap();
+    let run = Runtime::start(vna_ui::Product::Analysis);
+    run.request(Request::Load { path: directory.clone() });
+    let loaded = wait(&run, |view| !view.busy && view.dataset.is_some());
+    assert_eq!(loaded.datasets.len(), 1);
+    assert!(loaded.load_report.is_none());
+    assert!(loaded.tables.is_empty());
+    assert_eq!(loaded.dataset.unwrap().values[0], samples);
+    run.request(Request::LoadRecordingRange { path: directory, start: 0, end: 24 });
+    let range = idle_after(&run, loaded.revision);
+    let id = range.active_dataset;
+    assert_eq!(range.dataset.as_ref().unwrap().values[0], samples[..24]);
+    run.request(Request::RefreshDataSources);
+    let refreshed = idle_after(&run, range.revision);
+    assert!(refreshed.load_report.as_ref().unwrap().outcomes.iter().all(|item| item.result.is_ok()));
+    assert_eq!(refreshed.active_dataset, id);
+    assert_eq!(refreshed.datasets[0].dataset.values[0], samples);
+    assert_eq!(refreshed.dataset.unwrap().values[0], samples[..24]);
+}
+
+#[test]
+fn refresh_restores_workbook_import_options_and_keeps_missing_sources() {
+    use vna_formats::{external_import::{FrfEncoding, Kind, Options}, tables::{self, Cell, Table}};
+    let folder = tempfile::tempdir().unwrap();
+    let workbook = folder.path().join("频域数据.xlsx");
+    let missing = folder.path().join("将移走.csv");
+    let active = folder.path().join("时域.csv");
+    source(&missing, 1.0);
+    source(&active, 1.0);
+    let sheet = |magnitude| Table {
+        name: "复数传递".into(),
+        headers: vec!["行号".into(), "幅值".into(), "频率[Hz]".into(), "相位".into()],
+        rows: (1..=3).map(|i| vec![Cell::Number(i as f64), Cell::Number(magnitude),
+            Cell::Number(10.0 * i as f64), Cell::Number(-90.0)]).collect(),
+        metadata: Default::default(),
+    };
+    tables::write_workbook(&workbook, &[sheet(2.0)]).unwrap();
+    let run = Runtime::start(vna_ui::Product::Analysis);
+    run.request(Request::Load { path: missing.clone() });
+    let loaded = idle_after(&run, 0);
+    run.request(Request::Load { path: active.clone() });
+    let loaded = idle_after(&run, loaded.revision);
+    let active_id = loaded.active_dataset.unwrap();
+    let mut options = loaded.analysis.as_ref().unwrap().options.clone();
+    options.calibrations = vec![Calibration { factor: 3.0, unit: "V".into() }, Calibration::default()];
+    options.sample_start = 4;
+    run.request(Request::Analyze { options: options.clone() });
+    let analyzed = idle_after(&run, loaded.revision);
+    run.request(Request::Import {
+        path: workbook.clone(),
+        options: Options { kind: Kind::Frf, sheet: Some("复数传递".into()), axis_column: Some(2),
+            value_columns: vec![1, 3], frf_encoding: FrfEncoding::MagnitudePhase, ..Default::default() },
+    });
+    let imported = idle_after(&run, analyzed.revision);
+    let curve_id = imported.workspace.curves[0].id;
+    let table_id = imported.active_table.unwrap();
+    run.request(Request::Workspace(WorkspaceRequest::Execute(Command::Rename { id: curve_id, name: "自定义图例".into() })));
+    let renamed = idle_after(&run, imported.revision);
+    run.request(Request::SetNotes { notes: "手写工况".into() });
+    let noted = idle_after(&run, renamed.revision);
+    let path = folder.path().join("刷新工程.vnaproject");
+    run.request(Request::SaveProject { path: path.clone(), display: Default::default(), modal_draft: None });
+    let saved = idle_after(&run, noted.revision);
+    assert_eq!(saved.status, "分析工程已保存", "{:?}", saved.error);
+    std::fs::remove_file(missing).unwrap();
+    source(&active, 2.0);
+    tables::write_workbook(&workbook, &[sheet(4.0)]).unwrap();
+
+    let restored = Runtime::start(vna_ui::Product::Analysis);
+    restored.request(Request::Load { path });
+    let opened = idle_after(&restored, 0);
+    restored.request(Request::RefreshDataSources);
+    let refreshed = idle_after(&restored, opened.revision);
+    let report = refreshed.load_report.as_ref().unwrap();
+    assert!(report.refreshing && report.finished);
+    assert_eq!(report.outcomes.iter().map(|item| item.result.is_ok()).collect::<Vec<_>>(), [false, true, true]);
+    assert!(Arc::ptr_eq(&opened.datasets[0].dataset, &refreshed.datasets[0].dataset));
+    assert_eq!(refreshed.datasets[1].id, active_id);
+    assert_eq!(refreshed.datasets[1].options, options);
+    assert_eq!(refreshed.datasets[1].dataset.values[0][5], 2.0 * (5.0_f64 * 0.13).sin());
+    assert_eq!(refreshed.active_table, Some(table_id));
+    assert_eq!(refreshed.notes, "手写工况");
+    assert_eq!(refreshed.workspace_lower, [curve_id]);
+    assert_eq!(refreshed.workspace.curves[0].name, "自定义图例");
+    let native = refreshed.imported.as_ref().unwrap();
+    assert_eq!(native.table.name, "复数传递");
+    assert_eq!(native.options.as_ref().unwrap().value_columns, [1, 3]);
+    assert!(matches!(&refreshed.workspace.curves[0].data, CurveData::Complex { x, y }
+        if x == &[10.0, 20.0, 30.0] && (y[0].unwrap() - num_complex::Complex64::new(0., -4.)).norm() < 1e-10));
+    restored.request(Request::Workspace(WorkspaceRequest::Execute(Command::Undo)));
+    let undone = idle_after(&restored, refreshed.revision);
+    assert_ne!(undone.workspace.curves[0].name, "自定义图例");
+    assert!(matches!(&undone.workspace.curves[0].data, CurveData::Complex { y, .. }
+        if (y[0].unwrap() - num_complex::Complex64::new(0., -4.)).norm() < 1e-10));
+}
+
+#[test]
+fn refresh_rebuilds_active_log_selection_from_new_timestamped_rows() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("log.csv");
+    let write = |last: &str, value: u32| std::fs::write(&path, format!(
+        "timestamp,Probe[V]\n2026-11-18 08:00:00.000,2\n2026-11-18 08:00:00.123,4\n2026-11-18 08:00:00.{last},{value}\n"
+    )).unwrap();
+    write("456", 8);
+    let run = Runtime::start(vna_ui::Product::Analysis);
+    run.request(Request::Import { path: path.clone(), options: vna_formats::external_import::Options {
+        kind: vna_formats::external_import::Kind::Log, ..Default::default()
+    }});
+    let loaded = idle_after(&run, 0);
+    let key = loaded.workspace.log_sources.keys().next().unwrap().clone();
+    run.request(Request::PlotLog { source: key.clone(), slot: PlotSlot::Lower, options: vna_core::logs::Options {
+        channels: vec![0], start: 2, end: Some(3), demean: true, ..Default::default()
+    }});
+    let plotted = idle_after(&run, loaded.revision);
+    assert_eq!(plotted.log_lower.as_ref().unwrap().curves[0].data.as_real().unwrap().y, [-2., 2.]);
+    write("789", 14);
+    run.request(Request::RefreshDataSources);
+    let refreshed = idle_after(&run, plotted.revision);
+    assert!(refreshed.load_report.as_ref().unwrap().outcomes[0].result.is_ok());
+    let plot = refreshed.log_lower.as_ref().unwrap();
+    assert_ne!(plot.source, key);
+    assert_eq!(plot.curves[0].id, plotted.log_lower.as_ref().unwrap().curves[0].id);
+    assert_eq!(plot.curves[0].data.as_real().unwrap().y, [-5., 5.]);
+    assert!(refreshed.workspace.log_sources[&plot.source].raw_time_text[2].ends_with(".789"));
+}
+
+#[test]
+fn spectral_and_mixed_vna_reopen_with_archived_channels_and_only_original_time_samples() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bridge = root.join("../target/format-bridge/Release/vna_formats.dll");
+    assert!(bridge.is_file());
+    std::env::set_var("VNA_FORMATS_DLL", bridge);
+    let folder = tempfile::tempdir().unwrap();
+    let source = folder.path().join("只有频谱.vna");
+    let mixed = folder.path().join("混合测量.vna");
+    let project = folder.path().join("存档谱.vnaproject");
+    let exported = folder.path().join("重存.vna");
+    let runtime = Runtime::start(vna_ui::Product::Analysis);
+    runtime.request(Request::Load { path: root.join("../../dsa/vna/sample.vna") });
+    let ordinary = wait(&runtime, |view| !view.busy && view.dataset.is_some());
+    let original = ordinary.datasets.last().unwrap().recorded_vna.as_ref().unwrap();
+    vna_formats::legacy_vna::write_archived_spectra(&source, &ordinary.session, None, original).unwrap();
+    assert!(vna_formats::load_dataset(&source, 1000.).is_err(), "replay reader cannot use stored spectra as samples");
+
+    let runtime = Runtime::start(vna_ui::Product::Analysis);
+    runtime.request(Request::Load { path: source.clone() });
+    let archive = idle_after(&runtime, 0);
+    assert_eq!(archive.error, None);
+    assert_eq!(archive.samples, 0);
+    assert!(archive.frame.is_none() && archive.analysis.is_none() && archive.measurement.is_none());
+    assert!(archive.dataset.as_ref().unwrap().values.is_empty());
+    assert_eq!(archive.channels, ordinary.channels);
+    let ids = &archive.datasets[0].vna_curves;
+    assert!(archive.workspace.curves.iter().any(|curve| ids.contains(&curve.id)
+        && curve.trace == TraceKind::Frf && matches!(curve.data, CurveData::Complex { .. })));
+    runtime.request(Request::RefreshDataSources);
+    let refreshed = idle_after(&runtime, archive.revision);
+    assert!(refreshed.load_report.as_ref().unwrap().outcomes[0].result.is_ok());
+    assert_eq!(refreshed.datasets[0].vna_curves, *ids);
+    assert_eq!(refreshed.datasets[0].recorded_vna.as_deref(), archive.datasets[0].recorded_vna.as_deref());
+    let entry = &archive.datasets[0];
+    let transfer = archive.workspace.curves.iter().find(|curve| {
+        ids.contains(&curve.id) && curve.trace == TraceKind::Frf
+            && curve.provenance.metadata["vna_channel"] != curve.provenance.metadata["vna_reference"]
+    }).unwrap();
+    let channel = |key| entry.dataset.channel_names.iter().position(|name|
+        Some(name.as_str()) == transfer.provenance.metadata[key].as_str()).unwrap();
+    let selection = vna_ui::foundation::Selection {
+        vibration_source: None,
+        vibration_channels: vec![],
+        stiffness_source: Some(vna_ui::foundation::SourceKey::Dataset(entry.id)),
+        reference_channel: channel("vna_reference"),
+        response_channels: vec![channel("vna_channel")],
+    };
+    runtime.request(Request::Foundation(selection));
+    let analyzed = wait(&runtime, |view| !view.busy && view.foundation_report.is_some());
+    assert_eq!(analyzed.error, None);
+    let foundation = analyzed.foundation_report.as_ref().unwrap();
+    assert_eq!(foundation.stiffness[0].provenance.parent_ids, vec![transfer.id]);
+    assert!(foundation.stiffness[0].provenance.analysis_options.is_none());
+    let mut display = vna_formats::project::Display { bottom: TraceKind::Frf, ..Default::default() };
+    display.views[1].show_vna_spectra = true;
+    display.views[1].value_mode = Some(ValueMode::Phase);
+    runtime.request(Request::SaveProject { path: project.clone(), display, modal_draft: None });
+    let saved = idle_after(&runtime, analyzed.revision);
+    assert_eq!(saved.error, None);
+    assert!(project.is_file());
+    std::fs::remove_file(source).unwrap();
+
+    let reopened = Runtime::start(vna_ui::Product::Analysis);
+    reopened.request(Request::Load { path: project });
+    let restored = idle_after(&reopened, 0);
+    assert_eq!(restored.error, None);
+    assert_eq!(restored.samples, 0);
+    assert!(restored.analysis.is_none() && restored.frame.is_none());
+    assert_eq!(restored.average_count, archive.average_count);
+    let display = restored.project_display.as_ref().unwrap();
+    assert_eq!(display.bottom, TraceKind::Frf);
+    assert!(display.views[1].show_vna_spectra);
+    assert_eq!(display.views[1].value_mode, Some(ValueMode::Phase));
+    assert_eq!(restored.datasets[0].vna_curves, *ids);
+    assert_eq!(serde_json::to_value(&restored.workspace.curves).unwrap(),
+        serde_json::to_value(&archive.workspace.curves).unwrap());
+    reopened.request(Request::Analyze { options: AnalysisOptions::default() });
+    let rejected = idle_after(&reopened, restored.revision);
+    assert!(rejected.error.as_deref().unwrap().contains("仅含存档谱"));
+
+    reopened.request(Request::Save { path: exported.clone(), vna_display: None, notes: None });
+    let done = wait(&reopened, |view| !view.busy && view.status.starts_with("已导出 VNA 存档谱"));
+    assert_eq!(done.error, None);
+    let vna_formats::mat::AnalysisSource::Legacy(dataset, _, Some(recorded)) =
+        vna_formats::mat::load_for_analysis(&exported, 1000., &Default::default()).unwrap()
+    else { panic!("expected a stored VNA spectrum"); };
+    assert!(dataset.values.is_empty());
+    assert_eq!(recorded.as_ref(), restored.datasets[0].recorded_vna.as_deref().unwrap());
+
+    // Reuse the original archived slots with a frame that has only its first channel.
+    let frame = ordinary.frame.as_ref().unwrap();
+    let sampled = &frame.channel_names[..1];
+    let mut archive_value = serde_json::to_value(original).unwrap();
+    archive_value["sampled_channels"] = serde_json::json!(sampled);
+    let recorded = serde_json::from_value(archive_value).unwrap();
+    let mut sparse_frame = (**frame).clone();
+    sparse_frame.channel_names.truncate(1);
+    sparse_frame.volts.truncate(1);
+    let mut session = ordinary.session.clone();
+    session.ai_channels.retain(|channel| sampled.contains(&channel.name));
+    session.acquisition.reference_channel = sampled[0].clone();
+    vna_formats::legacy_vna::write_recorded(&mixed, &session, &sparse_frame, None, &recorded).unwrap();
+    let mixed_run = Runtime::start(vna_ui::Product::Analysis);
+    mixed_run.request(Request::Load { path: mixed.clone() });
+    let imported = idle_after(&mixed_run, 0);
+    assert_eq!(imported.error, None);
+    assert_eq!(imported.channels, sampled);
+    assert_eq!(imported.analysis.as_ref().unwrap().channels.len(), 1);
+    assert_eq!(imported.datasets[0].archived_channels(), original.channel_names());
+    let mixed_entry = &imported.datasets[0];
+    let unsampled_transfer = imported.workspace.curves.iter().find(|curve| {
+        curve.trace == TraceKind::Frf
+            && curve.provenance.metadata["vna_channel"].as_str().is_some_and(|name| name != sampled[0])
+            && curve.provenance.metadata["vna_channel"] != curve.provenance.metadata["vna_reference"]
+    }).unwrap();
+    let find_channel = |key| mixed_entry.archived_channels().iter().position(|name|
+        Some(name.as_str()) == unsampled_transfer.provenance.metadata[key].as_str()).unwrap();
+    mixed_run.request(Request::Foundation(vna_ui::foundation::Selection {
+        vibration_source: None,
+        vibration_channels: vec![],
+        stiffness_source: Some(vna_ui::foundation::SourceKey::Dataset(mixed_entry.id)),
+        reference_channel: find_channel("vna_reference"),
+        response_channels: vec![find_channel("vna_channel")],
+    }));
+    let mixed_analyzed = wait(&mixed_run, |view| !view.busy && view.foundation_report.is_some());
+    assert_eq!(mixed_analyzed.foundation_report.as_ref().unwrap().stiffness[0].provenance.parent_ids,
+        vec![unsampled_transfer.id]);
+    let x_channel = original.channel_names().last().unwrap();
+    let mut display = vna_formats::project::Display { bottom: TraceKind::Fft, ..Default::default() };
+    display.views[1].show_vna_spectra = true;
+    display.views[1].fft_channel_plane = true;
+    display.views[1].xy_channel = Some(x_channel.clone());
+    display.views[1].channel_selection = Some(sampled.to_vec());
+    let project = folder.path().join("混合工程.vnaproject");
+    mixed_run.request(Request::SaveProject { path: project.clone(), display, modal_draft: None });
+    assert_eq!(idle_after(&mixed_run, mixed_analyzed.revision).error, None);
+    std::fs::remove_file(mixed).unwrap();
+
+    let report = folder.path().join("egui.json");
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_VIanalysis"))
+        .arg("--open").arg(&project).args(["--smoke-ms", "1800", "--size", "960x600", "--report"])
+        .arg(&report).arg("--no-dialog").spawn().unwrap();
+    let started = Instant::now();
+    let mut child = child;
+    let exit = loop {
+        if let Some(exit) = child.try_wait().unwrap() { break exit; }
+        if started.elapsed() >= Duration::from_secs(15) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("mixed VNA project window did not close");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(exit.success());
+    let report: serde_json::Value = serde_json::from_reader(std::fs::File::open(report).unwrap()).unwrap();
+    assert!(report["error"].is_null(), "{report}");
+    assert_eq!(report["bottom_trace"], "fft");
+    assert_eq!(report["plots"][1]["x_channel"], x_channel.as_str());
+    assert!(report["plots"][1]["series_points"].as_array().unwrap()[0].as_u64().unwrap() > 1);
+
+    let archive = folder.path().join("混合工程转存.vna");
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_vna-native-check"))
+        .arg("--convert").arg(&project).arg("--output").arg(&archive).arg("--no-dialog")
+        .output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let vna_formats::mat::AnalysisSource::Legacy(dataset, _, Some(exported)) =
+        vna_formats::mat::load_for_analysis(&archive, 1000., &Default::default()).unwrap()
+    else { panic!("expected a mixed VNA export"); };
+    assert_eq!(dataset.channel_names, sampled);
+    assert_eq!(dataset.values, sparse_frame.volts);
+    assert_eq!(exported.as_ref(), mixed_entry.recorded_vna.as_deref().unwrap());
+}
+
+#[test]
+fn legacy_manual_and_psd_ratio_recipes_rebind_open_datasets_and_derive() {
+    use vna_core::workspace::BatchDerivation;
+    let folder = tempfile::tempdir().unwrap();
+    let input = folder.path().join("input.csv");
+    let response = folder.path().join("response.csv");
+    for (path, gain) in [(&input, 1.), (&response, 2.)] {
+        let mut text = String::from("time_s,Z[m/s^2]\n");
+        for index in 0..512 {
+            let value = ((index * 7919 + 23) % 65537) as f64 / 65537. - 0.5;
+            text.push_str(&format!("{},{value_out}\n", index as f64 / 512., value_out = gain * value));
+        }
+        std::fs::write(path, text).unwrap();
+    }
+    let runtime = Runtime::start(vna_ui::Product::Analysis);
+    runtime.request(Request::LoadMany { paths: vec![input.clone(), response.clone()] });
+    let initial = wait(&runtime, |view| view.datasets.len() == 2 && !view.busy);
+    assert!(initial.workspace.curves.is_empty());
+    let file = folder.path().join("旧换算配方.json");
+    let mut recipe = serde_json::json!({
+        "transfer": {"name": "手工传递率 | 控制点(dB)", "curve_type": "transfer", "unit": "",
+            "frequency_min_hz": 10., "frequency_max_hz": 80., "point_count": 512, "sample_rate_hz": null},
+        "targets": [{"name": "input.csv+ch1", "unit": "m/s^2", "curve_type": "series"}],
+        "direction": "base_to_top", "transfer_factor": 1., "input_factor": 1.,
+        "frequency_min_hz": 10., "frequency_max_hz": 80., "regularization_floor": 0.,
+        "quantity": "Acceleration", "result_mode": "PSD", "coherence_correction": true,
+        "allow_dimensionless": true, "output_name_template": "{name}_{mode}",
+        "curve_edits": {"mode": "transfer", "identity": ["manual_transfer"],
+            "frequency_hz": [10., 80.], "values_db": [6.020599913279624, 6.020599913279624]}
+    });
+    let load = |json: &serde_json::Value| {
+        std::fs::write(&file, serde_json::to_vec(json).unwrap()).unwrap();
+        let revision = runtime.snapshot().revision;
+        runtime.request(Request::Workspace(WorkspaceRequest::OpenRecipe { path: file.clone() }));
+        idle_after(&runtime, revision)
+    };
+    let derive = |loaded: &Snapshot| {
+        assert!(loaded.error.is_none(), "{:?}", loaded.error);
+        let recipe = loaded.restored_derivation_recipe.as_ref().unwrap();
+        let transfer = recipe.transfer.resolve(&loaded.workspace, TraceKind::Frf).unwrap();
+        let targets = recipe.resolve_targets(&loaded.workspace).unwrap();
+        assert_eq!(targets.len(), 1);
+        let curve = loaded.workspace.curves.iter().find(|curve| curve.id == transfer).unwrap();
+        assert!(!curve.has_transfer_phase());
+        assert!(recipe.coherence.is_none());
+        runtime.request(Request::Workspace(WorkspaceRequest::Execute(Command::DeriveBatch(BatchDerivation {
+            targets: targets.clone(), transfer, name_template: recipe.name_template.clone(),
+            output_unit: recipe.output_unit.clone(), trace: recipe.trace, result: recipe.result,
+            options: recipe.options.clone(), coherence_id: None,
+        }))));
+        let result = idle_after(&runtime, loaded.revision);
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let find = |id| result.workspace.curves.iter().find(|curve| curve.id == id).unwrap();
+        let source = find(targets[0]).data.as_real().unwrap();
+        let values = find(result.last_derivation_ids[0]).data.as_real().unwrap();
+        assert!(values.x.len() > 20);
+        for (&frequency, &value) in values.x.iter().zip(&values.y) {
+            let expected = 4. * source.y[source.x.binary_search_by(|sample| sample.total_cmp(&frequency)).unwrap()];
+            assert!((value / expected - 1.).abs() < 1e-10);
+        }
+    };
+    let manual = load(&recipe);
+    assert_eq!(manual.workspace.curves.len(), 2);
+    assert_eq!(manual.workspace.curves[0].transfer_control_points().unwrap().x, [10., 80.]);
+    derive(&manual);
+
+    recipe["transfer"]["name"] = "PSD比值 | input.csv+ch1->response.csv+ch1".into();
+    recipe["curve_edits"] = serde_json::json!({"mode": "transfer",
+        "identity": ["psd_pair", "1:ai0->2:ai0", 1, "ai0", 2, "ai0"], "frequency_hz": [], "values_db": []});
+    let ratio = load(&recipe);
+    derive(&ratio);
+    let transfer = ratio.workspace.curves.iter().find(|curve| curve.psd_ratio_units().is_some()).unwrap();
+    assert_eq!(transfer.provenance.parent_ids.len(), 2);
+    assert_eq!(transfer.provenance.source_files.len(), 2);
+
+    let before = runtime.snapshot();
+    recipe["transfer"]["name"] = "手工传递率 | 控制点(dB)".into();
+    recipe["curve_edits"] = serde_json::json!({"mode": "transfer", "identity": ["manual_transfer"],
+        "frequency_hz": [10., 80.], "values_db": [0., 0.]});
+    recipe["targets"][0]["name"] = "missing.csv+ch1".into();
+    let failed = load(&recipe);
+    assert!(failed.error.as_deref().unwrap().contains("missing.csv+ch1"));
+    assert!(failed.restored_derivation_recipe.is_none());
+    assert!(Arc::ptr_eq(&before.workspace, &failed.workspace));
+
+    let project = folder.path().join("PSD 换算.vnaproject");
+    runtime.request(Request::SaveProject { path: project.clone(), display: Default::default(), modal_draft: None });
+    let saved = wait(&runtime, |view| !view.busy && view.status == "分析工程已保存");
+    assert!(saved.error.is_none());
+    for path in [input, response, file] {
+        std::fs::remove_file(path).unwrap();
+    }
+    let reopened = Runtime::start(vna_ui::Product::Analysis);
+    reopened.request(Request::Load { path: project });
+    let restored = wait(&reopened, |view| !view.busy && view.status == "分析工程已恢复");
+    assert_eq!(restored.last_derivation_ids, before.last_derivation_ids);
+    assert_eq!(restored.last_derivation_ids.len(), 1);
+    let derived_id = restored.last_derivation_ids[0];
+    let derived = restored.workspace.curves.iter().find(|curve| curve.id == derived_id).unwrap();
+    reopened.request(Request::Workspace(WorkspaceRequest::ExportCurves {
+        ids: restored.last_derivation_ids.clone(), directory: folder.path().to_path_buf(),
+    }));
+    let exported = idle_after(&reopened, restored.revision);
+    assert!(exported.error.is_none(), "{:?}", exported.error);
+    let mut files: Vec<_> = std::fs::read_dir(folder.path().join("VIanalysis-results")).unwrap()
+        .map(|entry| entry.unwrap().path()).collect();
+    files.sort();
+    assert_eq!(files.len(), 2);
+    let loaded = vna_formats::workspace::import_curve(&files[0]).unwrap();
+    assert_eq!(loaded.trace, derived.trace);
+    assert_eq!(loaded.unit, derived.unit);
+    assert_eq!(serde_json::to_value(loaded.data).unwrap(), serde_json::to_value(&derived.data).unwrap());
+}
+
 #[test]
 fn embedded_project_restores_datasets_processing_notes_logs_and_view_without_source_files(){
     let folder=tempfile::tempdir().unwrap();
@@ -63,9 +534,12 @@ fn embedded_project_restores_datasets_processing_notes_logs_and_view_without_sou
     let key=logs.workspace.log_sources.keys().next().unwrap().clone();
     runtime.request(Request::SelectDataset{id:a_id});
     wait(&runtime,|s|s.active_dataset==Some(a_id));
-    let log_options=vna_core::logs::Options{channels:vec![0,1],start:2,end:Some(3),demean:true,..Default::default()};
+    let log_options=vna_core::logs::Options{channels:vec![0,1],start:3,end:Some(2),demean:true,..Default::default()};
     runtime.request(Request::PlotLog{source:key.clone(),options:log_options,slot:PlotSlot::Lower});
     let before=wait(&runtime,|s|!s.busy&&s.log_lower.is_some());
+    let selected_log = before.log_lower.as_ref().unwrap();
+    assert_eq!((selected_log.options.start, selected_log.options.end), (2, Some(3)));
+    assert_eq!(selected_log.curves[0].data.as_real().unwrap().y, [-5., 5.]);
     let mut display=vna_formats::project::Display{
         top:TraceKind::Psd,bottom:TraceKind::Time,value_mode:Some(ValueMode::Db),visible_channels:vec!["Response".into()],
         dark:true,views:[vna_formats::project::PlotView{x:Some([0.5,2.]),y:Some([-40.,20.]),cursor:Some(16.),
@@ -73,8 +547,12 @@ fn embedded_project_restores_datasets_processing_notes_logs_and_view_without_sou
             tracking:false,log_axes:[true,false],x_unit:vna_core::traces::XAxisUnit::Rpm,..Default::default()},Default::default()],
         ..Default::default()
     };
+    display.views[0].appearance = vna_formats::project::PlotAppearance {
+        show_grid: false, show_axis_labels: false, legend_size: vna_formats::project::LegendSize::Small,
+    };
     display.views[0].curve_styles.insert("Response [V²/Hz]".into(), vna_formats::project::CurveStyle {
         palette_index: 5, width: 3, pattern: vna_formats::project::StrokePattern::Dot,
+        color_rgba: None, width_hundredths: None,
     });
     display.views[0].curve_presentation.insert("Response [V²/Hz]".into(), vna_formats::project::CurvePresentation {
         label: Some("校核用响应".into()), hidden: true,
@@ -110,6 +588,11 @@ fn embedded_project_restores_datasets_processing_notes_logs_and_view_without_sou
     assert_eq!(serde_json::to_value(&opened.workspace).unwrap(),serde_json::to_value(&before.workspace).unwrap());
     assert_eq!(serde_json::to_value(&opened.log_lower.as_ref().unwrap().curves).unwrap(),
         serde_json::to_value(&before.log_lower.as_ref().unwrap().curves).unwrap());
+    let restored_log = opened.log_lower.as_ref().unwrap();
+    let timestamps = &opened.workspace.log_sources[&restored_log.source];
+    let axis = restored_log.curves[0].data.axis();
+    assert_eq!(vna_core::logs::cursor_timestamp(timestamps, &restored_log.options, axis, axis[0]),
+        Some("2026-11-18 09:00:01"));
     assert_eq!(serde_json::to_value(opened.project_display.unwrap()).unwrap(),serde_json::to_value(display).unwrap());
     restored.request(Request::SelectDataset{id:b_id});
     let selected=wait(&restored,|s|s.active_dataset==Some(b_id));
@@ -154,6 +637,119 @@ fn project_with_only_frequency_tables_keeps_exportable_raw_table_and_notes(){
     assert_eq!(restored.notes,"频域工况");
     assert_eq!(serde_json::to_value(&restored.imported.as_ref().unwrap().table).unwrap(),serde_json::to_value(table).unwrap());
     assert_eq!(serde_json::to_value(restored.workspace).unwrap(),serde_json::to_value(loaded.workspace).unwrap());
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut document = vna_formats::project::load(&folder.path().join("频域.vnaproject"), cancel.clone()).unwrap();
+    let old_entry = document.tables.pop().unwrap();
+    document.active_table = None;
+    document.imported = Some(old_entry.imported);
+    document.readme = old_entry.readme;
+    let legacy = folder.path().join("legacy-table.vnaproject");
+    vna_formats::project::save(&legacy, &document, cancel).unwrap();
+    reopened.request(Request::Load { path: legacy });
+    let migrated = idle_after(&reopened, restored.revision);
+    assert_eq!(migrated.status, "分析工程已恢复", "{:?}", migrated.error);
+    assert_eq!(migrated.tables.len(), 1);
+    assert_eq!(migrated.active_table, Some(migrated.tables[0].id));
+    assert_eq!(migrated.notes, "频域工况");
+}
+
+#[test]
+fn selected_workbook_sheets_keep_raw_data_notes_and_curves_after_source_removal() {
+    use vna_formats::{external_import::{FrfEncoding, Kind, Options}, tables::{self, Cell, Table}};
+
+    let folder = tempfile::tempdir().unwrap();
+    let measurement = folder.path().join("测量.csv");
+    source(&measurement, 2.0);
+    let workbook = folder.path().join("Measurement006.xlsx");
+    std::fs::write(folder.path().join("readme.txt"), "006：试验工况\n").unwrap();
+    let number = Cell::Number;
+    let table = |name: &str, headers: &[&str], rows| Table {
+        name: name.into(),
+        headers: headers.iter().map(|&header| header.into()).collect(),
+        rows,
+        metadata: Default::default(),
+    };
+    let power = table("功率谱", &["频率", "轴1[V^2/Hz]"], vec![
+        vec![number(1.), number(4.)],
+        vec![number(2.), Cell::Empty],
+        vec![number(3.), number(9.)],
+    ]);
+    let transfer = table("传递函数", &["频率", "轴1[V/V]", "相位"], vec![
+        vec![number(1.), number(2.), number(-90.)],
+        vec![number(2.), number(2.), number(0.)],
+        vec![number(3.), number(2.), number(90.)],
+    ]);
+    tables::write_workbook(&workbook, &[power.clone(), transfer.clone()]).unwrap();
+    let runtime = Runtime::start(vna_ui::Product::Analysis);
+    runtime.request(Request::Load { path: measurement.clone() });
+    let signal = idle_after(&runtime, 0);
+    let dataset = signal.active_dataset.unwrap();
+    let mut current = signal;
+    for (sheet, kind) in [(&power, Kind::Psd), (&transfer, Kind::Frf)] {
+        runtime.request(Request::InspectImport { path: workbook.clone(), sheet: Some(sheet.name.clone()) });
+        let inspected = idle_after(&runtime, current.revision);
+        assert!(inspected.error.is_none(), "{:?}", inspected.error);
+        assert_eq!(inspected.import_preview.as_ref().unwrap().name, sheet.name);
+        runtime.request(Request::Import {
+            path: workbook.clone(),
+            options: Options {
+                kind, sheet: Some(sheet.name.clone()), frf_encoding: FrfEncoding::MagnitudePhase,
+                ..Default::default()
+            },
+        });
+        current = idle_after(&runtime, inspected.revision);
+        assert!(current.error.is_none(), "{:?}", current.error);
+        assert_eq!(current.imported.as_ref().unwrap().table.name, sheet.name);
+    }
+    assert_eq!(current.notes, "试验工况");
+    assert_eq!(current.tables.len(), 2);
+    let power_id = current.tables[0].id;
+    let transfer_id = current.tables[1].id;
+    assert!(matches!(current.workspace.curves[0].data, CurveData::Real { ref y, .. } if y == &[Some(4.), None, Some(9.)]));
+    assert!(matches!(current.workspace.curves[1].data, CurveData::Complex { ref y, .. }
+        if (y[0].unwrap() - num_complex::Complex64::new(0., -2.)).norm() < 1e-10));
+    runtime.request(Request::SetNotes { notes: "传递率复测".into() });
+    let edited = idle_after(&runtime, current.revision);
+    runtime.request(Request::SelectDataset { id: dataset });
+    let selected = idle_after(&runtime, edited.revision);
+    assert!(selected.analysis.is_some());
+    let project = folder.path().join("便携.vnaproject");
+    runtime.request(Request::SaveProject { path: project.clone(), display: Default::default(), modal_draft: None });
+    let saved = idle_after(&runtime, selected.revision);
+    assert_eq!(saved.status, "分析工程已保存", "{:?}", saved.error);
+    std::fs::remove_file(measurement).unwrap();
+    std::fs::remove_file(workbook).unwrap();
+    std::fs::remove_file(folder.path().join("readme.txt")).unwrap();
+
+    let restored = Runtime::start(vna_ui::Product::Analysis);
+    restored.request(Request::Load { path: project });
+    let open = idle_after(&restored, 0);
+    assert_eq!(open.active_dataset, Some(dataset));
+    assert_eq!(open.tables.len(), 2);
+    let mut revision = open.revision;
+    for (id, table, notes) in [
+        (power_id, &power, "试验工况"),
+        (transfer_id, &transfer, "传递率复测"),
+    ] {
+        restored.request(Request::SelectTable { id });
+        let current = idle_after(&restored, revision);
+        assert_eq!(current.active_table, Some(id));
+        assert_eq!(current.notes, notes);
+        assert_eq!(current.workspace_lower.len(), 1);
+        let target = folder.path().join(format!("导出{}.xlsx", table.name));
+        restored.request(Request::ExportImportedTable { path: target.clone() });
+        let exported = idle_after(&restored, current.revision);
+        assert_eq!(exported.status, "原始表格已导出", "{:?}", exported.error);
+        let raw = tables::read_workbook(&target, Some(&table.name)).unwrap();
+        assert_eq!(raw.headers, table.headers);
+        assert_eq!(serde_json::to_value(raw.rows).unwrap(), serde_json::to_value(&table.rows).unwrap());
+        revision = exported.revision;
+    }
+    restored.request(Request::RemoveTable { id: transfer_id });
+    let closed = idle_after(&restored, revision);
+    assert_eq!(closed.active_table, Some(power_id));
+    assert_eq!(closed.workspace.curves.len(), 2);
 }
 
 #[test]
@@ -209,6 +805,9 @@ fn project_reopens_modal_draft_and_both_directions_of_workspace_history() {
                     preview_only: true,
                 },
             }),
+            playback_speed: Some(1.5),
+            show_labels: Some(false),
+            ..Default::default()
         },
         ..Default::default()
     });

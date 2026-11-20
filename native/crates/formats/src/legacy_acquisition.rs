@@ -149,14 +149,21 @@ fn parse(fields: &BTreeMap<String, MatValue>, matlab_limits: bool) -> Result<Leg
     config.averaging.exponential_alpha = (1.0 - at(average, 2).unwrap_or(0.637)).clamp(0.0, 1.0);
     let window = at(average, 4).or_else(|| scalar(slm.field("winsel"))).unwrap_or(1.0).round() as i32;
     config.processing_window = match window {
-        1 | 15..=19 => "boxcar", 2 => "hann",
-        _ => return Err(Error::Invalid(format!("旧版 VNA 的窗函数档位 {window} 尚未迁移"))),
+        1..=14 => vna_core::dsp::ACQUISITION_WINDOWS[window as usize - 1].name,
+        15..=19 => "boxcar",
+        _ => return Err(Error::Invalid(format!("旧版 VNA 的窗函数档位 {window} 无效"))),
     }.into();
-    config.overlap_percent = match at(average, 5).unwrap_or(1.0).round() as i32 {
+    config.zero_padding = at(average, 7).or_else(|| scalar(slm.field("zpad")))
+        .is_some_and(|value| value.round() != 0.0);
+    let dialog_overlap = match at(average, 5).unwrap_or(1.0).round() as i32 {
         2 => 50,
-        3 => return Err(Error::Invalid("旧版 VNA 的 100% 重叠无法用于当前采集".into())),
+        3 => 100,
         _ => 0,
     };
+    config.overlap_percent = native["overlap_percent"].as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value <= 100)
+        .unwrap_or(dialog_overlap);
     let modal = &mut config.modal;
     modal.force_window_enabled = (17..=19).contains(&window);
     modal.exponential_window_enabled = (15..=19).contains(&window);
@@ -181,8 +188,8 @@ fn parse(fields: &BTreeMap<String, MatValue>, matlab_limits: bool) -> Result<Leg
     }
 
     let mut notices = Vec::new();
-    if at(average, 7).or_else(|| scalar(slm.field("zpad"))).is_some_and(|value| value.round() != 0.0) {
-        notices.push("旧版采集补零未迁移，FFT 使用实际帧长".into());
+    if config.zero_padding {
+        notices.push("已恢复旧版相关补零，频谱计算使用前半帧，原始采样完整保留".into());
     }
     let mode = at(trigger, 6).unwrap_or(1.0).round() as usize;
     if (2..=5).contains(&mode) {
@@ -273,5 +280,21 @@ mod tests {
             dims: vec![5, 2], imaginary: vec![], real: vec![1.; 10],
         });
         assert!(matches!(parse(&fields, false), Err(Error::Invalid(message)) if message.contains("第 5 个输入")));
+    }
+
+    #[test]
+    fn restores_all_legacy_fft_window_slots_and_uses_dialog_padding_flag() {
+        for (index, window) in vna_core::dsp::ACQUISITION_WINDOWS.iter().enumerate() {
+            let mut fields = settings_only();
+            fields.insert("SLm".into(), structure(1, 1, vec![
+                [("zpad".into(), numeric(vec![1.]))].into(),
+            ]));
+            fields.insert("vdlg2_s1".into(), numeric(vec![
+                1., 3., 0.75, 1., (index + 1) as f64, 1., 1., 0.,
+            ]));
+            let settings = parse(&fields, false).unwrap();
+            assert_eq!(settings.session.acquisition.processing_window, window.name);
+            assert!(!settings.session.acquisition.zero_padding);
+        }
     }
 }

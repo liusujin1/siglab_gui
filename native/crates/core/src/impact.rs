@@ -1,4 +1,4 @@
-use crate::{dsp::{self, Processor, Window}, trigger::{median, round_even}, AcquisitionConfig,
+use crate::{dsp::{self, Processor}, trigger::{median, round_even}, AcquisitionConfig, ChannelConfig,
     Error, Frame, Measurement, ModalConfig, Result, SessionConfig};
 use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
@@ -9,16 +9,22 @@ pub fn smart_active(config: &AcquisitionConfig, average: bool) -> bool {
         && config.averaging.count >= 3 && config.trigger.enabled
         && config.trigger.mode.trim().eq_ignore_ascii_case("every frame")
 }
-pub fn prepare_session(mut session:SessionConfig,average:bool)->Result<SessionConfig>{
+pub fn refresh_percentage_trigger(session: &mut SessionConfig) -> Result<()> {
     let trigger=&mut session.acquisition.trigger;
     if let Some(percent)=trigger.level_percent{
         if trigger.enabled{
             let source=trigger.source.rsplit('/').next().unwrap_or("");
             let range=session.ai_channels.iter().find(|c|c.enabled&&c.name.rsplit('/').next()==Some(source))
-                .map(|c|c.full_scale.abs()).filter(|v|*v>0.).ok_or_else(||Error::Invalid("百分比触发需要有效通道量程".into()))?;
+                .and_then(|c| ChannelConfig::threshold_full_scale(c.full_scale))
+                .ok_or_else(||Error::Invalid("百分比触发需要有效通道量程".into()))?;
             trigger.level=range*percent/100.;
         }
     }
+    Ok(())
+}
+
+pub fn prepare_session(mut session:SessionConfig,average:bool)->Result<SessionConfig>{
+    refresh_percentage_trigger(&mut session)?;
     if smart_active(&session.acquisition,average)&&session.acquisition.modal.smart_hit_auto_range_enabled{
         session.acquisition.trigger.level=session.acquisition.modal.smart_hit_initial_trigger_v;
     }
@@ -88,8 +94,7 @@ pub fn windowed(frame: &Frame, config: &AcquisitionConfig) -> Vec<Vec<f64>> {
     values
 }
 pub fn spectrum(frame: &Frame, config: &AcquisitionConfig) -> Result<Vec<Vec<Complex64>>> {
-    let kind = if matches!(config.processing_window.as_str(), "hann" | "hanning") { Window::HannPeriodic } else { Window::Boxcar };
-    windowed(frame, config).iter().map(|row| dsp::legacy_fft(row, kind)).collect()
+    dsp::acquisition_fft(&windowed(frame, config), config)
 }
 fn reference(frame: &Frame, config: &AcquisitionConfig) -> usize {
     let name = config.reference_channel.rsplit('/').next().unwrap_or("");
@@ -195,7 +200,8 @@ fn overloads(frame: &Frame, raw: &[Vec<f64>], session: &SessionConfig, skip_refe
         let limit = if index==reference(frame,&session.acquisition) { first_range } else { None }
             .or_else(|| source.and_then(|v|v.get(name)).and_then(serde_json::Value::as_f64))
             .or_else(|| source.and_then(|v|v.get(index)).and_then(serde_json::Value::as_f64))
-            .or_else(|| session.ai_channels.iter().find(|c| c.name==*name).map(|c|c.full_scale)).unwrap_or(0.).abs();
+            .or_else(|| session.ai_channels.iter().find(|c| c.name==*name).map(|c|c.full_scale))
+            .and_then(ChannelConfig::threshold_full_scale).unwrap_or(0.);
         let peak = raw[index].iter().map(|v|v.abs()).fold(0.,f64::max);
         if limit>0. && peak>=0.999*limit {
             result.push(Overload { kind: "software".into(), channel: name.clone(), peak_v: Some(peak), limit_v: Some(limit) });
@@ -432,7 +438,12 @@ impl AcquisitionProcessor {
         });
         if self.selector.is_some()||flags.rejected{measurement.time_data=frame.volts.clone();}
         measurement.frame_index=frame.frame_index;
-        for (key,value) in frame.metadata.clone(){measurement.metadata.insert(key,value);}
+        for (key,value) in frame.metadata.clone(){
+            if !matches!(key.as_str(), "processing_window" | "window_power_correction"
+                | "zero_padding" | "correlation_bin_factor") {
+                measurement.metadata.insert(key,value);
+            }
+        }
         measurement.metadata.insert("rejected".into(),serde_json::json!(flags.rejected));
         measurement.metadata.insert("double_hit_rejected".into(),serde_json::json!(flags.double_hit_rejected));
         measurement.metadata.insert("overload_rejected".into(),serde_json::json!(flags.overload_rejected));

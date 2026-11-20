@@ -8,6 +8,7 @@ const TABS:usize=10;
 const MODE:usize=100;const SOURCE:usize=101;const THRESHOLD_MODE:usize=102;const LEVEL:usize=103;
 const DELAY:usize=104;const TIMEOUT:usize=105;const REFERENCE:usize=106;const RESPONSES:usize=107;const OVERLAP:usize=108;
 const AVG_MODE:usize=120;const COUNT:usize=121;const ALPHA:usize=122;const MODAL:usize=123;
+const ZERO_PADDING: usize = 132;
 const FORCE_WINDOW:usize=124;const FORCE_FRACTION:usize=125;const EXP_WINDOW:usize=126;const EXP_DECAY:usize=127;
 const DOUBLE:usize=128;const DOUBLE_THRESHOLD:usize=129;const DOUBLE_DELAY:usize=130;const OVERLOAD:usize=131;
 const SMART:usize=140;const AUTO_RANGE:usize=141;const INITIAL_LEVEL:usize=142;const TOLERANCE:usize=143;
@@ -85,7 +86,7 @@ impl State{
             (DOUBLE_DELAY,config.modal.double_hit_delay_fraction*100.),(INITIAL_LEVEL,config.modal.smart_hit_initial_trigger_v),
             (TOLERANCE,config.modal.smart_hit_tolerance*100.),(MIN_FREQ,config.modal.smart_hit_min_hz),(MAX_FREQ,config.modal.smart_hit_max_hz),
             (FORCE_MIN,config.modal.smart_hit_force_min),(FORCE_MAX,config.modal.smart_hit_force_max)]{self.set_text(id,&value.to_string());}
-        for (id,on) in [(MODAL,config.modal.enabled),(FORCE_WINDOW,config.modal.force_window_enabled),
+        for (id,on) in [(ZERO_PADDING, config.zero_padding),(MODAL,config.modal.enabled),(FORCE_WINDOW,config.modal.force_window_enabled),
             (EXP_WINDOW,config.modal.exponential_window_enabled),(DOUBLE,config.modal.reject_double_hit),(OVERLOAD,config.modal.reject_overload),
             (SMART,config.modal.smart_hit_enabled),(AUTO_RANGE,config.modal.smart_hit_auto_range_enabled),(FORCE_LIMIT,config.modal.smart_hit_force_limits)]{
             SendMessageW(self.control(id),BM_SETCHECK,if on{BST_CHECKED}else{BST_UNCHECKED}as usize,0);
@@ -197,13 +198,14 @@ impl State{
             return Err(Error::Invalid("响应通道需为已有通道名，且不能包含参考通道".into()));
         }
         let overlap=self.number(OVERLAP,"重叠")?;
-        if overlap.fract()!=0.||!(0. ..100.).contains(&overlap){return Err(Error::Invalid("重叠需为 0 到 99 的整数百分比".into()));}
+        if overlap.fract()!=0.||!(0. ..=100.).contains(&overlap){return Err(Error::Invalid("重叠需为 0 到 100 的整数百分比（100 为最大重叠档）".into()));}
         config.overlap_percent=overlap as u32;
         config.excitation = self.excitation()?;
         if config.excitation.enabled {
             excitation::validate(&config.excitation, config.sample_rate, config.frame_size)?;
         }
         config.averaging.mode=AVG_MODES[self.selected(AVG_MODE)].into();
+        config.zero_padding = self.checked(ZERO_PADDING);
         let count=self.number(COUNT,"平均次数")?;
         if count.fract()!=0.||!(1. ..=1_000_000.).contains(&count){return Err(Error::Invalid("平均次数需为 1 到 1000000 的整数".into()));}
         config.averaging.count=count as usize;config.averaging.exponential_alpha=self.number(ALPHA,"指数平均 α")?;
@@ -282,6 +284,7 @@ impl State{
         self.check(1,"响应指数窗",EXP_WINDOW,24,228);self.entry(1,"指数窗末值 / %",EXP_DECAY,390,228);
         self.check(1,"剔除双击",DOUBLE,24,282);self.entry(1,"双击阈值 / %",DOUBLE_THRESHOLD,390,282);
         self.entry(1,"双击忽略间隔 / %",DOUBLE_DELAY,24,336);self.check(1,"剔除过载",OVERLOAD,390,336);
+        self.check(1, "相关补零（计算时后半帧置零）", ZERO_PADDING, 24, 390);
         self.check(2,"智能选锤",SMART,24,66);self.check(2,"首锤自动量程",AUTO_RANGE,390,66);
         self.entry(2,"一致性容差 / %",TOLERANCE,24,120);self.entry(2,"首锤捕获阈值 / V",INITIAL_LEVEL,390,120);
         self.entry(2,"判定下限 / Hz",MIN_FREQ,24,174);self.entry(2,"判定上限 / Hz",MAX_FREQ,390,174);
