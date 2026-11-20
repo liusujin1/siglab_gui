@@ -182,17 +182,16 @@ fn refresh_dataset(mut entry: DatasetEntry, state: &Arc<Mutex<Snapshot>>, worksp
     entry.recorded_vna = recorded;
     entry.readme = Some(Arc::new(readme));
     entry.source_curve_ids = ids;
-    let (upper, lower) = refresh_log_views(state, &candidate.document, &entry.source_curve_ids, cancel)?;
+    let logs = refresh_log_views(state, &candidate.document, &entry.source_curve_ids, cancel)?;
     if cancel.load(Ordering::Relaxed) { return Ok(()); }
     install_workspace(state, workspace, candidate, |view| {
         if view.active_dataset == Some(entry.id) {
-            let assignments = (view.workspace_upper.clone(), view.workspace_lower.clone());
+            let assignments = view.take_plot_assignments();
             activate_dataset(view, &entry);
-            (view.workspace_upper, view.workspace_lower) = assignments;
+            view.restore_plot_assignments(assignments);
         }
         if let Some(previous) = view.datasets.iter_mut().find(|item| item.id == entry.id) { *previous = entry; }
-        view.log_upper = upper;
-        view.log_lower = lower;
+        [view.log_upper, view.log_lower, view.log_third] = logs;
     });
     Ok(())
 }
@@ -219,26 +218,25 @@ fn refresh_table(mut entry: TableEntry, state: &Arc<Mutex<Snapshot>>, workspace:
             .fold(entry.cell_count(), usize::saturating_add);
         if cells > MAX_STANDALONE_TABLE_CELLS { return Err(Error::Invalid("刷新后的表格超过当前工程容量".into())); }
     }
-    let (upper, lower) = refresh_log_views(state, &candidate.document, &ids, cancel)?;
+    let logs = refresh_log_views(state, &candidate.document, &ids, cancel)?;
     if cancel.load(Ordering::Relaxed) { return Ok(()); }
     install_workspace(state, workspace, candidate, |view| {
         if view.active_table == Some(entry.id) {
-            let assignments = (view.workspace_upper.clone(), view.workspace_lower.clone());
+            let assignments = view.take_plot_assignments();
             activate_table(view, &entry);
-            (view.workspace_upper, view.workspace_lower) = assignments;
+            view.restore_plot_assignments(assignments);
         }
         if let Some(previous) = view.tables.iter_mut().find(|item| item.id == entry.id) { *previous = entry; }
-        view.log_upper = upper;
-        view.log_lower = lower;
+        [view.log_upper, view.log_lower, view.log_third] = logs;
     });
     Ok(())
 }
 
 fn refresh_log_views(state: &Arc<Mutex<Snapshot>>, workspace: &Document, ids: &[u64],
-    cancel: &AtomicBool) -> Result<(Option<Arc<LogPlot>>, Option<Arc<LogPlot>>)> {
-    let (upper, lower) = {
+    cancel: &AtomicBool) -> Result<[Option<Arc<LogPlot>>; 3]> {
+    let [upper, lower, third] = {
         let view = state.lock().unwrap_or_else(|error| error.into_inner());
-        (view.log_upper.clone(), view.log_lower.clone())
+        PlotSlot::ALL.map(|slot| view.plot_log(slot).cloned())
     };
     let refresh = |plot: Option<Arc<LogPlot>>| -> Result<Option<Arc<LogPlot>>> {
         let Some(plot) = plot else { return Ok(None); };
@@ -256,7 +254,7 @@ fn refresh_log_views(state: &Arc<Mutex<Snapshot>>, workspace: &Document, ids: &[
         let curves = logs::select(definition, &curves, &plot.options, cancel)?;
         Ok(Some(Arc::new(LogPlot { source: source.to_owned(), options: plot.options.clone(), curves })))
     };
-    Ok((refresh(upper)?, refresh(lower)?))
+    Ok([refresh(upper)?, refresh(lower)?, refresh(third)?])
 }
 
 fn install_workspace(state: &Arc<Mutex<Snapshot>>, workspace: &Arc<Mutex<Workspace>>, candidate: Workspace,

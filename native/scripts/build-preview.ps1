@@ -60,6 +60,7 @@ try {
     $previewDocs = Join-Path $OutputDirectory 'docs'
     New-Item -ItemType Directory -Path $previewDocs -Force | Out-Null
     foreach ($name in @('migration-roadmap.md', 'offline-development.md', 'validation-usb2404-2026-11-20.md',
+        'validation-ni-usb4431-2026-11-20.md',
         'stage-d-preview-checklist.md')) {
         Copy-Item -LiteralPath (Join-Path $nativeRoot "docs\$name") -Destination $previewDocs -Force
     }

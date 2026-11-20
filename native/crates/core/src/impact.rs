@@ -9,15 +9,20 @@ pub fn smart_active(config: &AcquisitionConfig, average: bool) -> bool {
         && config.averaging.count >= 3 && config.trigger.enabled
         && config.trigger.mode.trim().eq_ignore_ascii_case("every frame")
 }
+pub fn percentage_trigger_level(channels: &[ChannelConfig], source: &str, percent: f64) -> Result<f64> {
+    let source = source.rsplit('/').next().unwrap_or("");
+    let range = channels.iter().find(|channel| {
+        channel.enabled && channel.name.rsplit('/').next() == Some(source)
+    }).and_then(|channel| ChannelConfig::threshold_full_scale(channel.full_scale))
+        .ok_or_else(|| Error::Invalid("百分比触发需要有效通道量程".into()))?;
+    Ok(range * percent / 100.)
+}
+
 pub fn refresh_percentage_trigger(session: &mut SessionConfig) -> Result<()> {
     let trigger=&mut session.acquisition.trigger;
     if let Some(percent)=trigger.level_percent{
         if trigger.enabled{
-            let source=trigger.source.rsplit('/').next().unwrap_or("");
-            let range=session.ai_channels.iter().find(|c|c.enabled&&c.name.rsplit('/').next()==Some(source))
-                .and_then(|c| ChannelConfig::threshold_full_scale(c.full_scale))
-                .ok_or_else(||Error::Invalid("百分比触发需要有效通道量程".into()))?;
-            trigger.level=range*percent/100.;
+            trigger.level = percentage_trigger_level(&session.ai_channels, &trigger.source, percent)?;
         }
     }
     Ok(())

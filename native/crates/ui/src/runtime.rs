@@ -16,7 +16,10 @@ mod source_refresh;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode { Instant, Average, Record }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum PlotSlot{Upper,Lower}
+pub enum PlotSlot{Upper,Lower,Third}
+impl PlotSlot {
+    pub const ALL: [Self; 3] = [Self::Upper, Self::Lower, Self::Third];
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DatasetCurveSource {
     Analyzed { channel: usize, trace: vna_core::traces::TraceKind },
@@ -144,7 +147,23 @@ impl LoadReport {
 }
 
 #[derive(Clone)]
+struct HardwareTarget {
+    backend: String,
+    device: String,
+}
+
+impl HardwareTarget {
+    fn new(backend: &str, device: Option<&str>) -> Option<Self> {
+        matches!(backend, "ni" | "usb" | "netdaq").then(|| Self {
+            backend: backend.into(),
+            device: device.unwrap_or_default().trim().into(),
+        })
+    }
+}
+
+#[derive(Clone)]
 pub struct Snapshot {
+    analysis_three_plots: bool,
     pub session: SessionConfig,
     pub channels: Vec<String>,
     pub time: Arc<Vec<Vec<f64>>>,
@@ -172,8 +191,10 @@ pub struct Snapshot {
     pub restored_derivation_recipe: Option<Arc<vna_formats::workspace::DerivationRecipe>>,
     pub workspace_upper:Vec<u64>,
     pub workspace_lower:Vec<u64>,
+    pub workspace_third:Vec<u64>,
     pub log_upper:Option<Arc<LogPlot>>,
     pub log_lower:Option<Arc<LogPlot>>,
+    pub log_third:Option<Arc<LogPlot>>,
     pub mimo_model:Option<Arc<vna_core::coupling::Model>>,
     pub mimo_result:Option<Arc<vna_core::coupling::Evaluation>>,
     pub foundation_report: Option<Arc<crate::foundation::Report>>,
@@ -184,6 +205,7 @@ pub struct Snapshot {
     pub modal_local:Option<Arc<vna_core::modal::LocalPreview>>,
     pub modal_document:Option<Arc<vna_formats::modal::Document>>,
     pub devices: Vec<Device>,
+    last_hardware_connection: Option<(HardwareTarget, bool)>,
     pub backend: String,
     pub restored_acquisition_default: Option<Arc<crate::acquisition_defaults::Settings>>,
     pub acquisition_import_notices: Vec<String>,
@@ -207,7 +229,7 @@ pub struct Snapshot {
 }
 impl Default for Snapshot {
     fn default() -> Self {
-        Self { session: SessionConfig::default(), channels: vec![], time: Arc::default(),
+        Self { analysis_three_plots: false, session: SessionConfig::default(), channels: vec![], time: Arc::default(),
             measurement: None, frame: None, dataset: None,datasets:vec![],load_report:None,active_dataset:None,project_display:None,
             project_modal_draft: None, next_dataset_id:1,
             tables: Vec::new(), active_table: None, next_table_id: 1,
@@ -216,16 +238,69 @@ impl Default for Snapshot {
             workspace:Arc::new(vna_core::workspace::Document::default()),workspace_can_undo:false,workspace_can_redo:false,
             last_derivation_ids: Vec::new(),
             restored_derivation_recipe: None,
-            workspace_upper:vec![],workspace_lower:vec![],log_upper:None,log_lower:None,
+            workspace_upper:vec![],workspace_lower:vec![],workspace_third:vec![],
+            log_upper:None,log_lower:None,log_third:None,
             mimo_model:None,mimo_result:None,modal_input:None,modal_result:None,
             foundation_report:None,
             modal_candidates:None,modal_local_input:None,modal_local:None,modal_document:None,
-            devices: vec![], backend: "simulated".into(), restored_acquisition_default: None,
+            devices: vec![], last_hardware_connection: None, backend: "simulated".into(), restored_acquisition_default: None,
             acquisition_import_notices: Vec::new(),
             status: "就绪".into(), error: None, running: false, busy: false, average_count: 0,
             trigger:None,impact:None,first_hit:None,acquisition_quality:None,
             samples: 0, elapsed_seconds: 0.0, dsp_ms: 0.0, notes: String::new(), readme: None,
             test_notes_edited: false, test_condition_file: None, revision: 0 }
+    }
+}
+
+type PlotAssignments = ([Vec<u64>; 3], [Option<Arc<LogPlot>>; 3]);
+
+impl Snapshot {
+    pub fn plot_curves(&self, slot: PlotSlot) -> &Vec<u64> {
+        match slot {
+            PlotSlot::Upper => &self.workspace_upper,
+            PlotSlot::Lower => &self.workspace_lower,
+            PlotSlot::Third => &self.workspace_third,
+        }
+    }
+
+    pub fn plot_log(&self, slot: PlotSlot) -> Option<&Arc<LogPlot>> {
+        match slot {
+            PlotSlot::Upper => &self.log_upper,
+            PlotSlot::Lower => &self.log_lower,
+            PlotSlot::Third => &self.log_third,
+        }.as_ref()
+    }
+
+    fn clear_plot_assignments(&mut self) {
+        self.restore_plot_assignments(Default::default());
+    }
+
+    fn take_plot_assignments(&mut self) -> PlotAssignments {
+        use std::mem::take;
+        ([take(&mut self.workspace_upper), take(&mut self.workspace_lower), take(&mut self.workspace_third)],
+         [self.log_upper.take(), self.log_lower.take(), self.log_third.take()])
+    }
+
+    fn restore_plot_assignments(&mut self, (curves, logs): PlotAssignments) {
+        [self.workspace_upper, self.workspace_lower, self.workspace_third] = curves;
+        [self.log_upper, self.log_lower, self.log_third] = logs;
+    }
+    pub fn hardware_connection(&self, backend: &str, device: &str) -> Option<bool> {
+        if !matches!(backend, "ni" | "usb" | "netdaq") {
+            return None;
+        }
+        let device = device.trim();
+        if let Some((last, connected)) = &self.last_hardware_connection {
+            if last.backend == backend && last.device == device {
+                return Some(*connected);
+            }
+        }
+        if backend == "netdaq" || self.devices.is_empty() {
+            return None;
+        }
+        Some(self.devices.iter().any(|item| {
+            item.backend == backend && (device.is_empty() || item.name == device)
+        }))
     }
 }
 pub enum Request {
@@ -317,8 +392,14 @@ impl Runtime {
     /// Select an isolated native host for embedding and process integration tests.
     /// Production windows use their own executable through `start`.
     pub fn with_host_executable(product:Product,host_executable:Option<PathBuf>)->Self{
+        Self::launch(product, host_executable, false)
+    }
+    pub fn start_three_plot_analysis() -> Self {
+        Self::launch(Product::Analysis, None, true)
+    }
+    fn launch(product: Product, host_executable: Option<PathBuf>, analysis_three_plots: bool) -> Self {
         let (sender, requests) = mpsc::channel();
-        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let snapshot = Arc::new(Mutex::new(Snapshot { analysis_three_plots, ..Default::default() }));
         let state = snapshot.clone();
         std::thread::spawn(move || controller(product, requests, state,host_executable));
         Self { sender, snapshot }
@@ -335,9 +416,10 @@ struct Host {
     input: ChildStdin,
     output: mpsc::Receiver<HostMessage>,
     closing: Option<Instant>,
+    hardware: Option<HardwareTarget>,
 }
 impl Host {
-    fn spawn(executable:Option<&Path>) -> Result<Self> {
+    fn spawn(executable: Option<&Path>, hardware: Option<HardwareTarget>) -> Result<Self> {
         use std::os::windows::process::CommandExt;
         let executable=match executable{Some(path)=>path.to_path_buf(),None=>std::env::current_exe()?};
         if !executable.is_absolute(){return Err(Error::Invalid("采集宿主必须为原生程序的绝对路径".into()));}
@@ -359,7 +441,12 @@ impl Host {
             let closed=matches!(&item,HostMessage::Event(Event::Closed));
             if sender.send(item).is_err()||closed { break; }
         });
-        Ok(Self { process: child, input, output: receiver, closing: None })
+        Ok(Self { process: child, input, output: receiver, closing: None, hardware })
+    }
+    fn observe_connection(&self, view: &mut Snapshot, connected: bool) {
+        if let Some(target) = &self.hardware {
+            view.last_hardware_connection = Some((target.clone(), connected));
+        }
     }
     fn send(&mut self, command: &Command) -> Result<()> { protocol::write_message(&mut self.input, command) }
     fn close(&mut self) -> Result<()> {
@@ -579,8 +666,9 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                         if backend == "usb" { vna_core::dc_baselines::apply_usb_defaults(&mut session); }
                         let session=vna_core::impact::prepare_session(session,mode==Mode::Average)?;
                         processing = Some(Processing::new(session.clone(), mode, record_directory, backend.clone())?);
+                        let hardware = HardwareTarget::new(&backend, device.as_deref());
                         pending = Some(Command::Configure { backend: backend.clone(), device, profile, session: session.clone() });
-                        host = Some(Host::spawn(host_executable.as_deref())?);
+                        host = Some(Host::spawn(host_executable.as_deref(), hardware)?);
                         update(&state, |view| {
                             if product == Product::Test && view.notes != session.notes {
                                 view.test_notes_edited = true;
@@ -593,7 +681,7 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                             view.frame = None; view.measurement = None; view.time = Arc::default(); view.channels.clear();
                             view.trigger=None;view.impact=None;view.first_hit=None;view.acquisition_quality=None;
                             view.dataset = None; view.analysis = None;view.imported=None;view.active_dataset=None;view.active_table=None;
-                            view.log_upper=None;view.log_lower=None;view.workspace_upper.clear();view.workspace_lower.clear();
+                            view.clear_plot_assignments();
                             view.status = "正在连接设备…".into();
                         });
                     }
@@ -718,11 +806,15 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                         if host.is_some() || offline.is_some() { return Err(Error::Invalid("Stop the current task before device enumeration".into())); }
                         update(&state, |view| { view.busy = true; view.error = None; view.status = "正在查询设备…".into(); });
                         // Probe itself is isolated so a driver query cannot block this controller.
-                        pending = Some(match request {
-                            Request::ProbeNetDaq { device } => Command::ProbeNetDaq { device },
-                            _ => Command::Enumerate,
-                        });
-                        host = Some(Host::spawn(host_executable.as_deref())?);
+                        let (command, hardware) = match request {
+                            Request::ProbeNetDaq { device } => {
+                                let hardware = HardwareTarget::new("netdaq", Some(&device));
+                                (Command::ProbeNetDaq { device }, hardware)
+                            }
+                            _ => (Command::Enumerate, None),
+                        };
+                        pending = Some(command);
+                        host = Some(Host::spawn(host_executable.as_deref(), hardware)?);
                     }
                     Request::Load { path } => {
                         if host.is_some() || offline.is_some() { return Err(Error::Invalid("Stop the current task before opening data".into())); }
@@ -947,10 +1039,7 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                                     entry.analysis = Some(result.clone());
                                 }
                                 view.analysis = Some(result);
-                                view.workspace_upper.clear();
-                                view.workspace_lower.clear();
-                                view.log_upper = None;
-                                view.log_lower = None;
+                                view.clear_plot_assignments();
                                 view.status = "离线计算完成".into();
                             });
                             Ok(())
@@ -1033,10 +1122,7 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                                     }
                                     if view.active_dataset == Some(*id) {
                                         view.analysis = Some(analysis.clone());
-                                        view.workspace_upper.clear();
-                                        view.workspace_lower.clear();
-                                        view.log_upper = None;
-                                        view.log_lower = None;
+                                        view.clear_plot_assignments();
                                     }
                                 }
                                 view.status = format!("IDE 批量校准完成 · {} 个文件 · {channels} 个通道", changes.len());
@@ -1061,6 +1147,7 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                                 match slot{
                                     PlotSlot::Upper=>{view.log_upper=plot;view.workspace_upper.clear();},
                                     PlotSlot::Lower=>{view.log_lower=plot;view.workspace_lower.clear();},
+                                    PlotSlot::Third=>{view.log_third=plot;view.workspace_third.clear();},
                                 }
                                 view.status="日志曲线已绘制".into();
                             });Ok(())
@@ -1131,7 +1218,8 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                         if let WorkspaceRequest::ClearPlot{slot}=&request{
                             update(&state,|view|match slot{
                                 PlotSlot::Upper=>{view.workspace_upper.clear();view.log_upper=None;},
-                                PlotSlot::Lower=>{view.workspace_lower.clear();view.log_lower=None;}
+                                PlotSlot::Lower=>{view.workspace_lower.clear();view.log_lower=None;},
+                                PlotSlot::Third=>{view.workspace_third.clear();view.log_third=None;}
                             });
                             return Ok(());
                         }
@@ -1428,6 +1516,7 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                             current.send(&Command::Start)?;
                         }
                         HostMessage::Event(Event::Started) if current.closing.is_none() => update(&state, |view| {
+                            current.observe_connection(view, true);
                             view.running = true; view.busy = offline.is_some(); view.status = "采集中".into();
                         }),
                         HostMessage::Frame(frame) => {
@@ -1446,12 +1535,19 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                             }
                         }
                         HostMessage::Event(Event::Devices { devices }) => {
-                            update(&state, |view| { view.devices = devices; view.busy = false; view.status = "设备查询完成".into(); });
+                            update(&state, |view| {
+                                if view.last_hardware_connection.as_ref().is_some_and(|(target, _)| target.backend != "netdaq") {
+                                    view.last_hardware_connection = None;
+                                }
+                                view.devices = devices;
+                                view.status = "设备查询完成".into();
+                            });
                             current.close()?;
                         }
                         HostMessage::Event(Event::NetDaqProbed { descriptor_hex }) => {
                             if current.closing.is_some() { return Ok(()); }
                             update(&state, |view| {
+                                current.observe_connection(view, true);
                                 view.status = format!("NetDAQ 设备描述  {descriptor_hex}");
                             });
                             current.send(&Command::Close)?;
@@ -1463,6 +1559,7 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                         }
                         HostMessage::Event(Event::Closed) => { remove = true; }
                         HostMessage::Event(Event::Error { message, device_state_uncertain }) => {
+                            update(&state, |view| current.observe_connection(view, false));
                             if processing.as_ref().is_some_and(|value| value.quality.backend() == "usb") { usb_baselines.clear(); }
                             if let Some(value) = &mut processing { value.finish(Some(&message))?; }
                             fail(&state, if device_state_uncertain { format!("{message}\n设备停止状态未确认，请检查设备后再开始。") } else { message });
@@ -1470,6 +1567,7 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                         }
                         HostMessage::Error(message) => {
                             if current.closing.is_none() {
+                                update(&state, |view| current.observe_connection(view, false));
                                 if processing.as_ref().is_some_and(|value| value.quality.backend() == "usb") { usb_baselines.clear(); }
                                 if let Some(value) = &mut processing { value.finish(Some(&message))?; }
                                 fail(&state, message);
@@ -1481,6 +1579,7 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                     Ok(())
                 })();
                 if let Err(error) = result {
+                    update(&state, |view| current.observe_connection(view, false));
                     if processing.as_ref().is_some_and(|value| value.quality.backend() == "usb") { usb_baselines.clear(); }
                     fail(&state, &error);
                     if let Some(value) = &mut processing { let _ = value.finish(Some(&error.to_string())); }
@@ -1493,7 +1592,11 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                     fail(&state, "设备宿主未确认关闭，界面保持响应。请检查设备状态；记录已标记不完整。");
                     if let Some(value) = &mut processing { let _ = value.finish(Some("Acquisition host did not stop in time")); }
                     // Do not kill a process while an old USB driver may still own its buffers.
-                    update(&state, |view| { view.running = false; view.busy = true; });
+                    update(&state, |view| {
+                        current.observe_connection(view, false);
+                        view.running = false;
+                        view.busy = true;
+                    });
                     current.closing = Some(Instant::now());
                 }
             }
@@ -1794,6 +1897,7 @@ fn workspace_operation(request:WorkspaceRequest,workspace:&Arc<Mutex<vna_core::w
         if replace_document {
             view.workspace_upper.clear();
             view.workspace_lower.clear();
+            view.workspace_third.clear();
             view.last_derivation_ids.clear();
             for entry in &mut view.datasets {
                 entry.attached_lower.clear();
@@ -1819,14 +1923,15 @@ fn workspace_operation(request:WorkspaceRequest,workspace:&Arc<Mutex<vna_core::w
         }
         view.workspace_upper.retain(|id|view.workspace.curves.iter().any(|c|c.id==*id));
         view.workspace_lower.retain(|id|view.workspace.curves.iter().any(|c|c.id==*id));
-        for slot in [PlotSlot::Upper,PlotSlot::Lower]{
-            let log=if slot==PlotSlot::Upper{&mut view.log_upper}else{&mut view.log_lower};
+        view.workspace_third.retain(|id|view.workspace.curves.iter().any(|c|c.id==*id));
+        for log in [&mut view.log_upper, &mut view.log_lower, &mut view.log_third] {
             if replace_document||log.as_ref().map_or(false,|p|p.curves.iter().any(|curve|
                 !view.workspace.curves.iter().any(|raw|raw.id==curve.id))){*log=None;}
         }
         if let Some((slot,ids))=plot{match slot{
             PlotSlot::Upper=>{view.workspace_upper=ids;view.log_upper=None;},
-            PlotSlot::Lower=>{view.workspace_lower=ids;view.log_lower=None;}
+            PlotSlot::Lower=>{view.workspace_lower=ids;view.log_lower=None;},
+            PlotSlot::Third=>{view.workspace_third=ids;view.log_third=None;}
         }}
         view.status=status.into();
     });
@@ -2026,15 +2131,9 @@ fn adjust_sdm(mut entry: DatasetEntry, sampling: vna_formats::sdm::Sampling, sta
             *saved = entry.clone();
         }
         if view.active_dataset == Some(entry.id) {
-            let upper = view.workspace_upper.clone();
-            let lower = view.workspace_lower.clone();
-            let log_upper = view.log_upper.clone();
-            let log_lower = view.log_lower.clone();
+            let assignments = view.take_plot_assignments();
             activate_dataset(view, &entry);
-            view.workspace_upper = upper;
-            view.workspace_lower = lower;
-            view.log_upper = log_upper;
-            view.log_lower = log_lower;
+            view.restore_plot_assignments(assignments);
         }
         view.status = format!("SDM 采样率已更新为 {:.6} Hz", entry.dataset.sample_rate);
     });
@@ -2120,10 +2219,7 @@ fn clear_data_selection(view: &mut Snapshot) {
     view.samples = 0;
     view.average_count = 0;
     view.session = SessionConfig::default();
-    view.workspace_upper.clear();
-    view.workspace_lower.clear();
-    view.log_upper = None;
-    view.log_lower = None;
+    view.clear_plot_assignments();
     view.error = None;
 }
 
@@ -2158,9 +2254,17 @@ fn activate_dataset(view:&mut Snapshot,entry:&DatasetEntry){
         .filter(|&count| count != 0)
         .or_else(|| entry.measurement.as_ref().map(|measurement| measurement.average_count))
         .unwrap_or(0);
-    view.workspace_upper.clear();view.workspace_lower=entry.attached_lower.iter().copied()
-        .filter(|id|view.workspace.curves.iter().any(|curve|curve.id==*id)).collect();
-    view.log_upper=None;view.log_lower=None;view.error=None;
+    view.clear_plot_assignments();
+    let attached = entry.attached_lower.iter().copied()
+        .filter(|id|view.workspace.curves.iter().any(|curve|curve.id==*id)).collect::<Vec<_>>();
+    if view.analysis_three_plots && attached.first().is_some_and(|id| {
+        view.workspace.curves.iter().any(|curve| curve.id == *id && curve.trace == vna_core::traces::TraceKind::Frf)
+    }) {
+        view.workspace_third = attached;
+    } else {
+        view.workspace_lower = attached;
+    }
+    view.error=None;
     view.status=format!("当前数据集：{}",entry.dataset.title);
 }
 

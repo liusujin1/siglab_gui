@@ -106,6 +106,7 @@ pub fn render_data_options(
             if ui
                 .add(
                     egui::DragValue::new(&mut first)
+                        .update_while_editing(false)
                         .clamp_range(1..=count - 1)
                         .prefix("起 "),
                 )
@@ -117,6 +118,7 @@ pub fn render_data_options(
             if ui
                 .add(
                     egui::DragValue::new(&mut last)
+                        .update_while_editing(false)
                         .clamp_range(2..=count)
                         .prefix("止 "),
                 )
@@ -138,6 +140,7 @@ pub fn render_data_options(
             if let Some(frequency) = &mut draft.integration_highpass_hz {
                 ui.add(
                     egui::DragValue::new(frequency)
+                        .update_while_editing(false)
                         .speed(0.1)
                         .suffix(" Hz")
                         .clamp_range((ceiling * 1e-6).min(0.001)..=ceiling * 0.999),

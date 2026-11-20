@@ -153,9 +153,11 @@ fn packed_tcp_recording_preserves_rate_order_and_counts_and_stops_during_idle_re
     let runtime = exercise(&fixture, &profile, Some(recorded.clone()));
     let state = wait(&runtime, |state| state.samples >= 8 || state.error.is_some());
     assert!(state.error.is_none(), "{:?}", state.error);
+    assert_eq!(state.hardware_connection("netdaq", &fixture.endpoint), Some(true));
     let stopping = Instant::now();
     runtime.request(Request::Stop);
-    wait(&runtime, |state| !state.running && !state.busy && state.status == "已停止");
+    let idle = wait(&runtime, |state| !state.running && !state.busy && state.status == "已停止");
+    assert_eq!(idle.hardware_connection("netdaq", &fixture.endpoint), Some(true));
     assert!(stopping.elapsed() < Duration::from_millis(500));
     let mut reader = vna_formats::recording::RecordingReader::open(&recorded).unwrap();
     let frame = reader.read(8).unwrap().unwrap();
@@ -185,6 +187,7 @@ fn failed_preflight_writes_no_settings_and_unconfirmed_stop_is_reported() {
     let fixture = Fixture::new(&profile, false, true, true);
     let runtime = exercise(&fixture, &profile, None);
     let state = wait(&runtime, |state| state.error.is_some());
+    assert_eq!(state.hardware_connection("netdaq", &fixture.endpoint), Some(false));
     assert!(state.error.unwrap().contains("设备停止状态未确认"));
     let commands = fixture.wait();
     assert_eq!(commands[commands.len()-2].0, b'S');
@@ -199,5 +202,7 @@ fn read_only_probe_only_requests_device_descriptor() {
     runtime.request(Request::ProbeNetDaq { device: fixture.endpoint.clone() });
     let state = wait(&runtime, |state| !state.busy && state.status.starts_with("NetDAQ 设备描述"));
     assert!(state.status.ends_with("0d"));
+    assert_eq!(state.hardware_connection("netdaq", &fixture.endpoint), Some(true));
+    assert_eq!(state.hardware_connection("netdaq", "127.0.0.1:1"), None);
     assert_eq!(fixture.wait(), vec![(b'D', vec![])]);
 }

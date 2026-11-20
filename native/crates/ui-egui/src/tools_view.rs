@@ -965,7 +965,7 @@ fn render_log_groups(
                 });
             });
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(!snapshot.busy && !state.log_opts.channels.is_empty(), |ui| {
                     if theme::primary_button(ui, "投送到上图", p).clicked() {
                         runtime.request(Request::PlotLog {
@@ -982,6 +982,13 @@ fn render_log_groups(
                             slot: PlotSlot::Lower,
                         });
                         *status_toast = Some("已投送日志分组曲线到「振动与频谱」下图".into());
+                    }
+                    if ui.button("投送图窗 3").clicked() {
+                        runtime.request(Request::PlotLog {
+                            source: state.selected_log_key.clone(),
+                            options: state.log_opts.clone(),
+                            slot: PlotSlot::Third,
+                        });
                     }
                 });
             });

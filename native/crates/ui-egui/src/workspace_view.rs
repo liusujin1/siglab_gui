@@ -438,10 +438,17 @@ pub fn render_workspace_page(
                 state.selected_ids.clear();
                 runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::Delete { ids })));
             }
-            if !snapshot.workspace_upper.is_empty() || !snapshot.workspace_lower.is_empty() {
+            if ui.add_enabled(has_sel && !snapshot.busy, egui::Button::new("投送图窗 3")).clicked() {
+                runtime.request(Request::Workspace(WorkspaceRequest::Plot {
+                    ids: state.selected_ids.iter().copied().collect(),
+                    slot: PlotSlot::Third,
+                }));
+            }
+            if PlotSlot::ALL.into_iter().any(|slot| !snapshot.plot_curves(slot).is_empty()) {
                 if ui.small_button("清投送").clicked() {
-                    runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot: PlotSlot::Upper }));
-                    runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot: PlotSlot::Lower }));
+                    for slot in PlotSlot::ALL {
+                        runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot }));
+                    }
                 }
             }
         });

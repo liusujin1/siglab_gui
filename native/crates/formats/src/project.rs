@@ -256,6 +256,8 @@ pub struct Display {
     pub all_channels_hidden: bool,
     pub dark: bool,
     pub views: [PlotView; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analysis_third: Option<(TraceKind, PlotView)>,
     pub overlays: vna_core::overlays::Store,
     pub vc_levels: Vec<vna_core::vc::Level>,
     pub integration_index: usize,
@@ -269,7 +271,7 @@ impl Default for Display {
     fn default() -> Self {
         Self { top: TraceKind::Time, bottom: TraceKind::Psd, value_mode: None,
             visible_channels: vec![], all_channels_hidden: false, dark: false, views: Default::default(),
-            overlays: Default::default(), vc_levels: vec![], integration_index: 1, single_plot: false,
+            analysis_third: None, overlays: Default::default(), vc_levels: vec![], integration_index: 1, single_plot: false,
             link_x_axes: false, hold_plots: false }
     }
 }
@@ -287,7 +289,8 @@ impl Display {
             return Err(Error::Invalid("工程绘图的积分档位无效".into()));
         }
         self.overlays.validate()?;
-        for levels in std::iter::once(&self.vc_levels).chain(self.views.iter().filter_map(|view| view.vc_levels.as_ref())) {
+        let views = self.views.iter().chain(self.analysis_third.iter().map(|(_, view)| view));
+        for levels in std::iter::once(&self.vc_levels).chain(views.clone().filter_map(|view| view.vc_levels.as_ref())) {
             if levels.len() > 6 || levels.iter().enumerate().any(|(i, v)| levels[..i].contains(v)) {
                 return Err(Error::Invalid("Invalid project VC reference selection".into()));
             }
@@ -295,7 +298,7 @@ impl Display {
         if self.visible_channels.len() > 256 || (self.all_channels_hidden && !self.visible_channels.is_empty()) {
             return Err(Error::Invalid("Invalid project channel visibility".into()));
         }
-        for view in &self.views {
+        for view in views {
             if let Some(grid) = view.interpolation { grid.validate()?; }
             if view.held_curves.len() > HELD_CURVES_LIMIT
                 || view.held_curves.iter().map(|curve| curve.x.len()).sum::<usize>() > HELD_POINTS_LIMIT {
@@ -432,9 +435,13 @@ pub struct Document {
     pub workspace_upper: Vec<u64>,
     pub workspace_lower: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_third: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub last_derivation_ids: Vec<u64>,
     pub log_upper: Option<LogSelection>,
     pub log_lower: Option<LogSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_third: Option<LogSelection>,
     pub mimo_model: Option<Arc<Model>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mimo_result: Option<Arc<Evaluation>>,
@@ -562,6 +569,7 @@ impl Document {
         };
         check_curves(&self.workspace_upper)?;
         check_curves(&self.workspace_lower)?;
+        check_curves(&self.workspace_third)?;
         check_curves(&self.last_derivation_ids)?;
         let mut ids = HashSet::new();
         let mut total = 0usize;
@@ -642,7 +650,7 @@ impl Document {
                 .ok_or_else(|| Error::Invalid("工程中缺少与校核结果对应的耦合模型".into()))?)?;
         }
         if let Some(report) = &self.foundation_report { report.validate()?; }
-        for log in [&self.log_upper, &self.log_lower].into_iter().flatten() {
+        for log in [&self.log_upper, &self.log_lower, &self.log_third].into_iter().flatten() {
             let source = self.workspace.log_sources.get(&log.source).ok_or_else(|| Error::Invalid("Project log source is missing".into()))?;
             if log.options.start == 0 || log.options.end.map_or(false, |end| end < log.options.start || end > source.rows)
                 || log.options.start > source.rows || log.options.group >= source.groups.len()
@@ -745,7 +753,8 @@ mod tests {
             session: SessionConfig::default(), notes: "中文工况".into(), readme: None, datasets: vec![], active_dataset: None,
             tables: vec![], active_table: None,
             imported: None, workspace: Arc::new(workspace::Document::default()), workspace_upper: vec![],
-            workspace_lower: vec![], last_derivation_ids: vec![], log_upper: None, log_lower: None, mimo_model: None, mimo_result: None,
+            workspace_lower: vec![], workspace_third: vec![], last_derivation_ids: vec![],
+            log_upper: None, log_lower: None, log_third: None, mimo_model: None, mimo_result: None,
             foundation_report: None, display: Display::default(),
             workspace_history: Default::default(), modal_draft: None, modal_results: Default::default() }
     }

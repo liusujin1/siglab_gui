@@ -216,8 +216,15 @@ try {
                 $result.acquisition_quality.bytes_read -ne (4 * 8 * $result.samples_received))) {
                 throw 'Simulated acquisition quality did not account for the received raw samples.'
             }
-            if ($product -eq 'VIanalysis' -and ($result.workspace_curve_count -lt 1 -or $result.bottom_trace -ne 'frf')) {
-                throw 'Stored VNA transfer curves were not opened in the analysis workspace.'
+            if ($product -eq 'VIanalysis') {
+                $emptyPlots = @((@($result.plots) + @($result.third_plot)) | Where-Object {
+                    -not $_ -or -not ($_.series_points | Where-Object { $_ -gt 0 })
+                })
+                if ($result.workspace_curve_count -lt 1 -or $result.top_trace -ne 'time' -or
+                    $result.bottom_trace -ne 'psd' -or $result.third_trace -ne 'frf' -or
+                    @($result.plots).Count -ne 2 -or $emptyPlots.Count -gt 0) {
+                    throw 'The historical VNA did not populate the Time, PSD and Trans plots.'
+                }
             }
             if ($product -eq 'VIanalysis' -and ($result.readme_number -cne '006' -or -not $result.readme_matched)) {
                 throw "Analysis did not bind the numbered readme to the imported dataset: $($result | ConvertTo-Json -Compress)"

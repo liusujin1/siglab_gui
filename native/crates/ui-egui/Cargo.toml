@@ -13,6 +13,7 @@ vna-ui.workspace = true
 eframe = { version = "=0.27.2", default-features = false, features = ["glow", "default_fonts"] }
 egui = "=0.27.2"
 egui_plot = "=0.27.2"
+raw-window-handle = "=0.6.2"
 num-complex.workspace = true
 serde_json.workspace = true
 csv.workspace = true

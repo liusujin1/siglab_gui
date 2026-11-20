@@ -1479,6 +1479,7 @@ fn project_display(app:&App)->vna_formats::project::Display{
         top:app.top.kind(),bottom:app.bottom.kind(),value_mode:app.display_mode,dark:app.dark,
         overlays:app.overlays.clone(),vc_levels:app.vc_levels.clone(),
         integration_index:app.integration_index,single_plot:app.single_plot,link_x_axes:false,hold_plots:false,
+        analysis_third: app.snapshot.project_display.as_ref().and_then(|display| display.analysis_third.clone()),
         visible_channels:app.display_channels.iter().zip(&app.visible).filter(|(_,visible)|**visible).map(|(name,_)|name.clone()).collect(),
         all_channels_hidden:!app.display_channels.is_empty() && !app.visible.iter().any(|&visible| visible),
         views:std::array::from_fn(|i|{

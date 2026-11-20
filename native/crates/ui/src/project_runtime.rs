@@ -46,9 +46,11 @@ pub(super) fn document(snapshot: &Snapshot, display: Display,
         modal_draft,
         modal_results,
         workspace_lower:snapshot.workspace_lower.clone(),
+        workspace_third:snapshot.workspace_third.clone(),
         last_derivation_ids:snapshot.last_derivation_ids.clone(),
         log_upper:snapshot.log_upper.as_ref().map(|p|LogSelection{source:p.source.clone(),options:p.options.clone()}),
         log_lower:snapshot.log_lower.as_ref().map(|p|LogSelection{source:p.source.clone(),options:p.options.clone()}),
+        log_third:snapshot.log_third.as_ref().map(|p|LogSelection{source:p.source.clone(),options:p.options.clone()}),
         mimo_model:snapshot.mimo_model.clone(), mimo_result:snapshot.mimo_result.clone(),
         foundation_report:snapshot.foundation_report.clone(), display,
     }
@@ -153,14 +155,17 @@ pub(super) fn restore(document: Document, state:&Arc<Mutex<Snapshot>>,
     }
     candidate.workspace_upper=document.workspace_upper;
     candidate.workspace_lower=document.workspace_lower;
+    candidate.workspace_third=document.workspace_third;
     candidate.last_derivation_ids=document.last_derivation_ids;
     candidate.log_upper=restore_log(document.log_upper,&candidate.workspace,&cancel)?;
     candidate.log_lower=restore_log(document.log_lower,&candidate.workspace,&cancel)?;
+    candidate.log_third=restore_log(document.log_third,&candidate.workspace,&cancel)?;
     candidate.project_display=Some(Arc::new(document.display));
     candidate.status="分析工程已恢复".into();
     if cancel.load(Ordering::Relaxed){return Ok(());}
     *workspace.lock().unwrap_or_else(|e|e.into_inner())=candidate_workspace;
     update(state,|view|{
+        candidate.analysis_three_plots = view.analysis_three_plots;
         candidate.devices=std::mem::take(&mut view.devices);
         candidate.backend=std::mem::take(&mut view.backend);
         candidate.revision=view.revision;

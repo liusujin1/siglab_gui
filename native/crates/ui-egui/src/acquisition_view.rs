@@ -171,9 +171,77 @@ fn usb_range_label(value: f64) -> String {
     if value == -1. { "Auto".into() } else { format!("{value} V") }
 }
 
+pub(crate) const TRIGGER_PERCENT_PRESETS: [f64; 8] = [71., 62., 53., 44., 35., 27., 18., 9.];
+
+pub(crate) fn trigger_percent_preset(percent: f64) -> Option<f64> {
+    TRIGGER_PERCENT_PRESETS.iter().copied().zip((1..=8).rev()).find_map(|(nominal, step)| {
+        let legacy = (f64::from(step) * 100. * std::f64::consts::SQRT_2 / 16. * 1e6).round() / 1e6;
+        ((percent - nominal).abs() <= 1e-10 || (percent - legacy).abs() <= 1e-6).then_some(nominal)
+    })
+}
+
+pub(crate) fn render_trigger_volts(
+    ui: &mut egui::Ui,
+    trigger: &mut vna_core::TriggerConfig,
+    channels: &[vna_core::ChannelConfig],
+) {
+    if ui.is_enabled() {
+        if let Some(percent) = trigger.level_percent {
+            match vna_core::impact::percentage_trigger_level(channels, &trigger.source, percent) {
+                Ok(level) => trigger.level = level,
+                Err(_) => {
+                    ui.label("请选择有效通道");
+                    return;
+                }
+            }
+        }
+    }
+    let range = trigger.level.min(0.0001)..=trigger.level.max(100.);
+    if ui.add(egui::DragValue::new(&mut trigger.level).speed(0.05)
+        .clamp_range(range).max_decimals(10).suffix(" V"))
+        .on_hover_text("手动修改电压后使用绝对阈值").changed() {
+        trigger.level_percent = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trigger_readout_uses_actual_channel_range_without_rounding_historical_percent() {
+        let mut session = SessionConfig::default();
+        session.ai_channels = vec![
+            vna_core::ChannelConfig::default(),
+            vna_core::ChannelConfig { name: "ai1".into(), full_scale: 1.25, ..Default::default() },
+        ];
+        let trigger = &mut session.acquisition.trigger;
+        trigger.source = "ai0".into();
+        trigger.level_percent = Some(35.);
+        let ctx = egui::Context::default();
+        let paint = |trigger: &mut vna_core::TriggerConfig| {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_trigger_volts(ui, trigger, &session.ai_channels);
+                });
+            });
+        };
+        paint(trigger);
+        assert_eq!(trigger.level, 3.5);
+        trigger.source = "Dev1/ai1".into();
+        paint(trigger);
+        assert_eq!(trigger.level, 0.4375);
+        trigger.level_percent = Some(35.355339);
+        paint(trigger);
+        assert_eq!(trigger_percent_preset(35.355339), Some(35.));
+        assert_eq!(trigger_percent_preset(35.5), None);
+        assert_eq!(trigger.level_percent, Some(35.355339));
+        assert!((trigger.level - 0.4419417375).abs() < 1e-12);
+        trigger.level_percent = None;
+        trigger.level = 0.2;
+        paint(trigger);
+        assert_eq!(trigger.level, 0.2);
+    }
 
     #[test]
     fn start_routes_usb_netdaq_and_replay_profiles_independently() {
@@ -287,9 +355,41 @@ pub enum AcqTab {
 
 pub struct AcquisitionViewState {
     pub tab: AcqTab,
-    pub dasp_preview: Option<vna_formats::dasp::Import>,
-    pub dasp_selected: Vec<bool>,
+    dasp_preview: Option<DaspPreview>,
     pub(crate) usb_ranges: UsbDisplayRanges,
+}
+
+struct DaspPreview {
+    path: PathBuf,
+    import: vna_formats::dasp::Import,
+    rows: Vec<(bool, Option<String>)>,
+}
+
+impl DaspPreview {
+    fn new(path: PathBuf, import: vna_formats::dasp::Import, session: &SessionConfig) -> Self {
+        let rows = import.channels.iter().map(|channel| {
+            let target = channel.index.checked_sub(1).and_then(|index| {
+                session.ai_channels.iter()
+                    .find(|target| vna_formats::dasp::channel_index(&target.name) == Some(index))
+                    .map(|target| target.name.clone())
+            });
+            (true, target)
+        }).collect();
+        Self { path, import, rows }
+    }
+
+    fn apply(&self, session: &SessionConfig) -> vna_core::Result<(SessionConfig, usize)> {
+        let selection = self.rows.iter().enumerate().filter(|(_, (selected, _))| *selected)
+            .map(|(source, (_, target))| {
+                let name = target.as_deref().ok_or_else(|| {
+                    vna_core::Error::Invalid("请为每个选中的 DASP 参数选择目标通道".into())
+                })?;
+                session.ai_channels.iter().position(|channel| channel.name == name)
+                    .map(|index| (source, index))
+                    .ok_or_else(|| vna_core::Error::Invalid(format!("DASP 目标通道 {name} 已不存在，请重新选择")))
+            }).collect::<vna_core::Result<Vec<_>>>()?;
+        Ok((vna_formats::dasp::apply(session, &self.import, &selection)?, selection.len()))
+    }
 }
 
 impl Default for AcquisitionViewState {
@@ -297,10 +397,78 @@ impl Default for AcquisitionViewState {
         Self {
             tab: AcqTab::Channels,
             dasp_preview: None,
-            dasp_selected: Vec::new(),
             usb_ranges: UsbDisplayRanges::default(),
         }
     }
+}
+
+impl AcquisitionViewState {
+    pub(crate) fn choose_dasp(&mut self, session: &SessionConfig, status: &mut Option<String>) -> bool {
+        let Some(path) = dialogs::open_file("导入 DASP 通道参数", &[("DASP 参数 (*.ini;*.par)", "*.ini;*.par")]) else {
+            return false;
+        };
+        match vna_formats::dasp::load_channels(&path) {
+            Ok(import) => {
+                self.dasp_preview = Some(DaspPreview::new(path, import, session));
+                self.tab = AcqTab::DefaultsDasp;
+                true
+            }
+            Err(error) => {
+                *status = Some(format!("读取 DASP 失败：{error}"));
+                false
+            }
+        }
+    }
+}
+
+pub(crate) fn save_default(runtime: &Runtime, settings: acquisition_defaults::Settings, status: &mut Option<String>) {
+    match acquisition_defaults::directory() {
+        Ok(directory) => {
+            runtime.request(Request::SaveAcquisitionDefault { directory, settings });
+            *status = None;
+        }
+        Err(error) => *status = Some(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dasp_preview_keeps_explicit_targets_and_rejects_duplicates_atomically() {
+    use vna_formats::dasp::{Channel, Import};
+
+    let session = SessionConfig::default();
+    let make_source = |index| Channel {
+        index,
+        label: format!("Sensor {index}"),
+        enabled: true,
+        unit: "N".into(),
+        eu_per_volt: 20.,
+        source_sensitivity: 50.,
+        gain: 1.,
+        external_gain: 1.,
+        voltage_unit: "mV",
+        transducer: String::new(),
+    };
+    let import = Import { channels: vec![make_source(1), make_source(2)], rejected: vec![] };
+    let mut preview = DaspPreview::new("Channel.ini".into(), import, &session);
+    assert_eq!(preview.rows, [(true, Some("ai0".into())), (true, Some("ai1".into()))]);
+    preview.rows[0].1 = Some("ai1".into());
+    assert!(preview.apply(&session).is_err());
+    preview.rows[0].0 = false;
+    let mut session = session;
+    session.ai_channels.swap(0, 1);
+    let (mapped, count) = preview.apply(&session).unwrap();
+    assert_eq!(count, 1);
+    let mut expected = session.clone();
+    let destination = &mut expected.ai_channels[0];
+    destination.label = "Sensor 2".into();
+    destination.enabled = true;
+    destination.engineering_unit = "N".into();
+    destination.sensitivity = 20.;
+    destination.per_eu_mode = "/Volt".into();
+    assert_eq!(mapped, expected);
+    session.ai_channels.remove(0);
+    assert!(preview.apply(&session).unwrap_err().to_string().contains("ai1"));
 }
 
 pub fn render_acquisition_settings_page(
@@ -466,10 +634,6 @@ fn render_trigger_avg_tab(ui: &mut egui::Ui, session: &mut SessionConfig, p: Pal
                         });
                     ui.end_row();
 
-                    ui.label("阈值 (V):");
-                    ui.add(egui::DragValue::new(&mut trig.level).speed(0.05).clamp_range(0.0001..=100.0));
-                    ui.end_row();
-
                     ui.label("按量程百分比:");
                     let mut use_pct = trig.level_percent.is_some();
                     ui.horizontal(|ui| {
@@ -477,9 +641,14 @@ fn render_trigger_avg_tab(ui: &mut egui::Ui, session: &mut SessionConfig, p: Pal
                             trig.level_percent = if use_pct { Some(10.0) } else { None };
                         }
                         if let Some(pct) = &mut trig.level_percent {
-                            ui.add(egui::DragValue::new(pct).speed(1.0).clamp_range(0.1..=100.0).suffix(" %"));
+                            let minimum = pct.min(0.1);
+                            ui.add(egui::DragValue::new(pct).speed(1.0).clamp_range(minimum..=100.0).suffix(" %"));
                         }
                     });
+                    ui.end_row();
+
+                    ui.label("阈值 (V):");
+                    render_trigger_volts(ui, trig, &session.ai_channels);
                     ui.end_row();
 
                     ui.label("Delay (% 帧长):");
@@ -732,19 +901,12 @@ fn render_defaults_dasp_tab(
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     if theme::primary_button(ui, "保存为当前后端默认", p).clicked() {
-                        if let Ok(directory) = acquisition_defaults::directory() {
-                            let settings = acquisition_defaults::Settings {
-                                backend: backend_id.to_string(),
-                                device: device_text.to_string(),
-                                session: session.clone(),
-                                display: vna_formats::project::Display {
-                                    overlays: Default::default(),
-                                    ..display.clone()
-                                },
-                            };
-                            runtime.request(Request::SaveAcquisitionDefault { directory, settings });
-                            *status_toast = Some(format!("已保存 {backend_id} 后端默认配置"));
-                        }
+                        save_default(runtime, acquisition_defaults::Settings {
+                            backend: backend_id.to_owned(),
+                            device: device_text.to_owned(),
+                            session: session.clone(),
+                            display: display.clone(),
+                        }, status_toast);
                     }
                     if ui.button("恢复当前后端默认").clicked() {
                         if let Ok(directory) = acquisition_defaults::directory() {
@@ -788,54 +950,58 @@ fn render_defaults_dasp_tab(
                 theme::section_title(ui, "导入 DASP 通道传感器参数", Some("支持 Channel.ini / CH n.par，仅映射工程单位灵敏度"), p);
                 ui.add_space(6.0);
                 if ui.button("选择 DASP 通道文件…").clicked() {
-                    if let Some(path) = dialogs::open_file("选择 DASP 参数文件", &[("DASP 参数 (*.ini;*.par)", "*.ini;*.par")]) {
-                        match vna_formats::dasp::load_channels(&path) {
-                            Ok(imp) => {
-                                state.dasp_selected = vec![true; imp.channels.len()];
-                                state.dasp_preview = Some(imp);
-                            }
-                            Err(e) => *status_toast = Some(format!("读取 DASP 失败：{e}")),
-                        }
-                    }
+                    state.choose_dasp(session, status_toast);
                 }
-                if let Some(imp) = &state.dasp_preview {
+                let mut close_preview = false;
+                if let Some(preview) = &mut state.dasp_preview {
                     ui.add_space(6.0);
-                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    ui.label(preview.path.file_name().and_then(|name| name.to_str()).unwrap_or("DASP"));
+                    egui::ScrollArea::both().max_height(220.0).show(ui, |ui| {
                         egui::Grid::new("dasp_preview_grid").striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
                             ui.strong("选");
                             ui.strong("源通道");
                             ui.strong("单位");
                             ui.strong("有效 EU/V");
+                            ui.strong("目标通道");
                             ui.end_row();
-                            for (i, ch) in imp.channels.iter().enumerate() {
-                                if let Some(sel) = state.dasp_selected.get_mut(i) {
-                                    ui.checkbox(sel, "");
-                                }
-                                ui.label(&ch.label);
+                            for (ch, (selected, target)) in preview.import.channels.iter().zip(&mut preview.rows) {
+                                ui.checkbox(selected, "");
+                                ui.label(format!("CH {} {}", ch.index, ch.label)).on_hover_text(&ch.transducer);
                                 ui.label(&ch.unit);
-                                ui.label(format!("{:.4}", ch.eu_per_volt));
+                                ui.label(crate::plot::format_eng(ch.eu_per_volt));
+                                let name = target.as_deref().unwrap_or("请选择").to_owned();
+                                egui::ComboBox::from_id_source(("dasp_target", ch.index)).selected_text(name).show_ui(ui, |ui| {
+                                    for channel in &session.ai_channels {
+                                        if vna_formats::dasp::channel_index(&channel.name).is_some() {
+                                            ui.selectable_value(target, Some(channel.name.clone()), &channel.name);
+                                        }
+                                    }
+                                });
                                 ui.end_row();
                             }
                         });
                     });
+                    if !preview.import.rejected.is_empty() {
+                        ui.collapsing("未识别的通道参数", |ui| {
+                            for notice in &preview.import.rejected { ui.label(notice); }
+                        });
+                    }
                     ui.add_space(6.0);
-                    if theme::primary_button(ui, "映射选中通道到当前会话", p).clicked() {
-                        let mut applied = 0usize;
-                        for (i, ch) in imp.channels.iter().enumerate() {
-                            if !state.dasp_selected.get(i).copied().unwrap_or(false) {
-                                continue;
-                            }
-                            if let Some(dst) = session.ai_channels.get_mut(applied) {
-                                dst.label = ch.label.clone();
-                                dst.engineering_unit = ch.unit.clone();
-                                dst.sensitivity = ch.eu_per_volt;
-                                dst.per_eu_mode = "/Volt".into();
-                                applied += 1;
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(preview.rows.iter().any(|(selected, _)| *selected), egui::Button::new("应用选中")).clicked() {
+                            match preview.apply(session) {
+                                Ok((mapped, count)) => {
+                                    *session = mapped;
+                                    *status_toast = Some(format!("已映射 {count} 个 DASP 通道，量程、耦合与 IEPE 保持原值"));
+                                    close_preview = true;
+                                }
+                                Err(error) => *status_toast = Some(error.to_string()),
                             }
                         }
-                        *status_toast = Some(format!("已将 {applied} 个 DASP 通道校准映射到当前会话"));
-                    }
+                        close_preview |= ui.button("取消").clicked();
+                    });
                 }
+                if close_preview { state.dasp_preview = None; }
             });
         });
     });

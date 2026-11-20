@@ -7,6 +7,7 @@ mod mimo_view;
 mod modal_view;
 mod plot;
 mod theme;
+mod tray;
 mod tools_view;
 mod workspace_view;
 
