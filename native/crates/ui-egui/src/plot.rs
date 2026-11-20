@@ -1720,37 +1720,33 @@ fn render_plot_channel_selector(
     p: Palette,
 ) {
     let channels = channels_for_plot(snapshot, panel);
-    if channels.is_empty() {
-        ui.label(egui::RichText::new("暂无通道").size(11.0).color(p.muted_text));
-        return;
-    }
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("通道选择").size(11.0).color(p.muted_text));
-        if ui.small_button("全").clicked() {
-            panel.channel_selection = Some(channels.to_vec());
+    ui.label(egui::RichText::new("通道选择").size(11.0).color(p.muted_text));
+    theme::white_list_frame(p).show(ui, |ui| {
+        ui.set_min_width(ui.available_width().max(48.0));
+        if channels.is_empty() {
+            ui.label(egui::RichText::new("暂无通道").size(11.0).color(p.muted_text));
+            return;
         }
-        if ui.small_button("清").clicked() {
-            panel.channel_selection = Some(Vec::new());
-        }
-    });
-    for name in channels {
-        let mut selected = panel.channel_selection.as_ref().map_or_else(
-            || snapshot.channels.iter().position(|channel| channel == name)
-                .and_then(|index| visible_channels.get(index)).copied().unwrap_or(true),
-            |selection| selection.contains(name),
-        );
-        if ui.checkbox(&mut selected, name).changed() {
-            let selection = panel.channel_selection.get_or_insert_with(|| {
-                channels.iter().filter(|channel| snapshot.channels.iter().position(|n| n == *channel)
-                    .and_then(|index| visible_channels.get(index)).copied().unwrap_or(true))
-                    .cloned().collect()
-            });
-            selection.retain(|channel| channel != name);
-            if selected {
-                selection.push(name.clone());
+        for (idx, name) in channels.iter().enumerate() {
+            let mut selected = panel.channel_selection.as_ref().map_or_else(
+                || snapshot.channels.iter().position(|channel| channel == name)
+                    .and_then(|index| visible_channels.get(index)).copied().unwrap_or(true),
+                |selection| selection.contains(name),
+            );
+            let label = format!("{}  {}", idx + 1, name);
+            if ui.checkbox(&mut selected, label).changed() {
+                let selection = panel.channel_selection.get_or_insert_with(|| {
+                    channels.iter().filter(|channel| snapshot.channels.iter().position(|n| n == *channel)
+                        .and_then(|index| visible_channels.get(index)).copied().unwrap_or(true))
+                        .cloned().collect()
+                });
+                selection.retain(|channel| channel != name);
+                if selected {
+                    selection.push(name.clone());
+                }
             }
         }
-    }
+    });
 }
 
 fn render_plot_data_source_menu(
@@ -1863,14 +1859,22 @@ fn render_plot(
     let log_source = log_plot.as_ref().and_then(|log| snapshot.workspace.log_sources.get(&log.source));
     let log_export = log_source.zip(log_plot.as_ref()).map(|(source, plot)| (source, &plot.options));
 
-    let frame = theme::card_frame(p);
+    let frame = match chrome {
+        PlotChrome::LeftAxisSidebar => egui::Frame::none()
+            .fill(p.plot_workspace_bg)
+            .inner_margin(egui::Margin::symmetric(6.0, 4.0)),
+        PlotChrome::AnalysisHeaderBar => egui::Frame::none()
+            .fill(p.window_bg)
+            .inner_margin(egui::Margin::symmetric(0.0, 2.0)),
+        PlotChrome::Standard => theme::card_frame(p),
+    };
     let plot_bottom = ui.next_widget_position().y + height - frame.inner_margin.bottom - frame.stroke.width;
     let mut open_detached = false;
     let mut export_csv = false;
     frame.show(ui, |ui| {
         let total_width = ui.available_width().max(64.0);
         let strip_width = if chrome == PlotChrome::LeftAxisSidebar && total_width >= 320.0 {
-            if total_width < 560.0 { (total_width * 0.34).clamp(118.0, 156.0) } else { 184.0 }
+            if total_width < 560.0 { (total_width * 0.32).clamp(118.0, 152.0) } else { 176.0 }
         } else {
             0.0
         };
@@ -1894,17 +1898,15 @@ fn render_plot(
         if chrome == PlotChrome::AnalysisHeaderBar {
             let slot_name = match slot { PlotSlot::Upper => "图窗 1:", PlotSlot::Lower => "图窗 2:" };
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(egui::RichText::new(slot_name).strong().color(p.text));
-                render_trace_combo(ui, panel, snapshot, 118.0, log_plot.is_none());
+                render_trace_combo(ui, panel, snapshot, 128.0, log_plot.is_none());
                 if allow_detach && ui.button("图窗").clicked() {
                     open_detached = true;
                 }
                 ui.add_enabled_ui(can_interpolate, |ui| ui.menu_button("插值", |ui| {
                     edit_interpolation(ui, panel, status_toast);
                 }));
-                ui.add_enabled_ui(!panel.cleared, |ui| {
-                    ui.menu_button("坐标范围", |ui| render_range_controls(ui, panel, status_toast));
-                });
                 if ui.add_enabled(!panel.cleared, egui::Button::new("导出数据")).clicked() {
                     export_csv = true;
                 }
@@ -1931,6 +1933,9 @@ fn render_plot(
                         });
                     }
                     ui.separator();
+                    ui.add_enabled_ui(!panel.cleared, |ui| {
+                        ui.menu_button("坐标范围", |ui| render_range_controls(ui, panel, status_toast));
+                    });
                     render_plot_data_source_menu(ui, panel, snapshot, visible_channels);
                     if panel.trace == TraceKind::ThirdOctave {
                         ui.menu_button("VC 参考", |ui| {
@@ -2415,6 +2420,27 @@ fn render_plot(
                 image_actions(ui, panel);
             });
             ui.menu_button("数据源与通道平面", |ui| render_plot_data_source_menu(ui, panel, snapshot, visible_channels));
+            ui.menu_button("坐标轴与刻度", |ui| {
+                if ui.checkbox(&mut panel.log_x, "X 对数轴 (LogX)").changed() { panel.reset_view_once = true; }
+                if ui.checkbox(&mut panel.log_y, "Y 对数轴 (LogY)").changed() { panel.reset_view_once = true; }
+                ui.horizontal(|ui| {
+                    ui.label("X 单位:");
+                    render_xunit_combo(ui, panel, log_source.is_some_and(|s| s.sample_axis), 70.0);
+                });
+                if panel.supports_integration() {
+                    let cur = INTEGRATION_LABELS.get(panel.integration_index.saturating_sub(1)).copied().unwrap_or("原始");
+                    ui.horizontal(|ui| {
+                        ui.label("积分阶次:");
+                        egui::ComboBox::from_id_source((panel.id, "ctx_integ")).selected_text(cur).width(70.0).show_ui(ui, |ui| {
+                            for (idx, &label) in INTEGRATION_LABELS.iter().enumerate() {
+                                ui.selectable_value(&mut panel.integration_index, idx + 1, label);
+                            }
+                        });
+                    });
+                }
+                ui.separator();
+                render_range_controls(ui, panel, status_toast);
+            });
             ui.menu_button("显示选项", |ui| render_appearance_menu(ui, &mut panel.appearance));
             if can_interpolate && (chrome == PlotChrome::AnalysisHeaderBar || !allow_detach) {
                 ui.menu_button("插值", |ui| edit_interpolation(ui, panel, status_toast));
@@ -2475,6 +2501,8 @@ fn render_plot(
                     egui::vec2(strip_width, strip_height),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
                         egui::ScrollArea::vertical()
                             .id_source((panel.id, "axis_strip_scroll"))
                             .max_height(strip_height)
@@ -2482,77 +2510,70 @@ fn render_plot(
                             .show(ui, |ui| {
                                 let panel_heading = match slot { PlotSlot::Upper => "Upper", PlotSlot::Lower => "Lower" };
                                 ui.vertical_centered(|ui| {
-                                    ui.label(egui::RichText::new(panel_heading).strong().color(p.accent));
+                                    ui.label(egui::RichText::new(panel_heading).strong().size(12.5).color(p.accent));
                                 });
                                 let inner_w = (strip_width - 10.0).max(60.0);
-                                let combo_w = (inner_w - 28.0).max(48.0);
+                                let combo_w = (inner_w - 22.0).max(48.0);
+                                // Row 1: x: [linear / log]
                                 ui.horizontal(|ui| {
-                                    ui.label("x:");
+                                    ui.label(egui::RichText::new("x:").size(11.5).color(p.text));
                                     egui::ComboBox::from_id_source((panel.id, "xlog"))
-                                        .width((combo_w * 0.56).max(36.0))
-                                        .selected_text(if panel.log_x { "Log" } else { "Linear" })
-                                        .show_ui(ui, |ui| {
-                                            if ui.selectable_value(&mut panel.log_x, false, "Linear").changed() {
-                                                panel.reset_view_once = true;
-                                            }
-                                            if ui.selectable_value(&mut panel.log_x, true, "Log").changed() {
-                                                panel.reset_view_once = true;
-                                            }
-                                        });
-                                    render_xunit_combo(ui, panel, log_source.is_some_and(|s| s.sample_axis), 44.0);
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("y:");
-                                    egui::ComboBox::from_id_source((panel.id, "ylog"))
                                         .width(combo_w)
-                                        .selected_text(if panel.log_y { "Log" } else { "Linear" })
+                                        .selected_text(if panel.log_x { "log" } else { "linear" })
                                         .show_ui(ui, |ui| {
-                                            if ui.selectable_value(&mut panel.log_y, false, "Linear").changed() {
+                                            if ui.selectable_value(&mut panel.log_x, false, "linear").changed() {
                                                 panel.reset_view_once = true;
                                             }
-                                            if ui.selectable_value(&mut panel.log_y, true, "Log").changed() {
+                                            if ui.selectable_value(&mut panel.log_x, true, "log").changed() {
                                                 panel.reset_view_once = true;
                                             }
                                         });
                                 });
-                                render_mode_combo(ui, panel, inner_w);
+                                // Row 2: y: [trace kind: y(t) / aspec / CumPSD / xfer / coh / ...]
                                 ui.horizontal(|ui| {
-                                    ui.label("active");
-                                    render_trace_combo(ui, panel, snapshot, (inner_w - 46.0).max(48.0), log_plot.is_none());
+                                    ui.label(egui::RichText::new("y:").size(11.5).color(p.text));
+                                    render_trace_combo(ui, panel, snapshot, combo_w, log_plot.is_none());
                                 });
-                                if panel.supports_integration() {
-                                    let cur = INTEGRATION_LABELS
-                                        .get(panel.integration_index.saturating_sub(1))
-                                        .copied()
-                                        .unwrap_or("原始");
-                                    egui::ComboBox::from_id_source((panel.id, "integ"))
-                                        .selected_text(cur)
-                                        .width(inner_w)
+                                // Row 3: full-width value mode (real / mag / imag / dB / log mag / phase)
+                                render_mode_combo(ui, panel, inner_w);
+                                // Row 4: active [channel]
+                                let ch_list = channels_for_plot(snapshot, panel);
+                                let active_name = ch_list
+                                    .get(panel.xy_channel)
+                                    .or_else(|| ch_list.first())
+                                    .map(String::as_str)
+                                    .unwrap_or("Ch 1");
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("active").size(11.0).color(p.text));
+                                    egui::ComboBox::from_id_source((panel.id, "active_ch"))
+                                        .width((inner_w - 40.0).max(44.0))
+                                        .selected_text(active_name)
                                         .show_ui(ui, |ui| {
-                                            for (idx, &label) in INTEGRATION_LABELS.iter().enumerate() {
-                                                ui.selectable_value(&mut panel.integration_index, idx + 1, label);
+                                            for (idx, name) in ch_list.iter().enumerate() {
+                                                ui.selectable_value(&mut panel.xy_channel, idx, name);
                                             }
                                         });
-                                }
+                                });
+                                // Row 5: 通道选择 + white checkbox list box
                                 render_plot_channel_selector(ui, panel, snapshot, visible_channels, p);
                             });
                     },
                 );
-                let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(6.0, strip_height), egui::Sense::hover());
-                ui.painter().vline(
-                    sep_rect.center().x,
-                    sep_rect.y_range(),
-                    ui.visuals().widgets.noninteractive.bg_stroke,
-                );
+                ui.add_space(4.0);
                 let remaining_w = ui.available_width().max(64.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(remaining_w, strip_height),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        draw_canvas_area(ui, panel, remaining_w);
+                        theme::plot_paper_frame(p).show(ui, |ui| {
+                            let inner_plot_w = ui.available_width().max(64.0);
+                            draw_canvas_area(ui, panel, inner_plot_w);
+                        });
                     },
                 );
             });
+        } else if chrome == PlotChrome::AnalysisHeaderBar {
+            draw_canvas_area(ui, panel, total_width);
         } else {
             draw_canvas_area(ui, panel, total_width);
         }

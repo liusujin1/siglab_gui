@@ -218,61 +218,64 @@ pub fn render(ui: &mut egui::Ui, state: &mut State, snapshot: &Snapshot, runtime
         });
     });
 
-    let Some(report) = &snapshot.foundation_report else {
-        return;
-    };
-    let current = state.selection();
-    if current != report.selection || snapshot.error.is_some() || snapshot.busy {
-        ui.colored_label(p.warning, "显示上一次计算结果");
-    }
-    for warning in &report.warnings {
-        ui.colored_label(p.warning, warning);
+    if let Some(report) = &snapshot.foundation_report {
+        let current = state.selection();
+        if current != report.selection || snapshot.error.is_some() || snapshot.busy {
+            ui.colored_label(p.warning, "显示上一次计算结果");
+        }
+        for warning in &report.warnings {
+            ui.colored_label(p.warning, warning);
+        }
     }
 
     let levels: Vec<_> = state.levels.iter().zip(vc::LEVELS).filter_map(|(&enabled, level)| enabled.then_some(level)).collect();
-    let plot_h = ((ui.available_height() - 96.0) / 3.0).clamp(150.0, 260.0);
+    let plot_h = ((ui.available_height() - 108.0) / 3.0).clamp(150.0, 260.0);
+    let empty_curves: &[WorkspaceCurve] = &[];
     for (trace, title, plot_id) in [
         (TraceKind::ThirdOctave, "Ground Vibration", "foundation-vibration-plot"),
         (TraceKind::DynamicStiffness, "Dynamic Stiffness", "foundation-stiffness-plot"),
         (TraceKind::Coherence, "Coherence", "foundation-coherence-plot"),
     ] {
-        let curves = report.curves(trace);
+        let curves = snapshot.foundation_report.as_ref().map_or(empty_curves, |r| r.curves(trace));
         let references = if trace != TraceKind::DynamicStiffness || state.reference_line {
             foundation::reference_curves(trace, curves, &levels)
         } else {
             vec![]
         };
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(title).strong().color(p.text));
-            if ui.button("图窗").clicked() {
-                state.trace = trace;
-                state.detached = true;
-            }
-            if ui.add_enabled(!curves.is_empty(), egui::Button::new("导出数据")).clicked() {
-                if let Some(path) = dialogs::save_file("导出地面振动", "foundation.csv", "csv", &[("CSV", "*.csv")]) {
-                    let columns: Vec<_> = curves.iter().enumerate().map(|(index, curve)| {
-                        (curve.name.clone(), index, vna_ui::plot_data::workspace_curve(curve, &Default::default()))
-                    }).collect();
-                    *toast = Some(match vna_ui::plot_interactions::export(&path, &columns, &Default::default(), Default::default()) {
-                        Ok(()) => format!("已导出 {}", path.display()), Err(error) => error.to_string(),
-                    });
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(!snapshot.busy && !curves.is_empty(), egui::Button::new("加入工作区")).clicked() {
+                    runtime.request(Request::Workspace(WorkspaceRequest::AddCurves(curves.to_vec())));
                 }
-            }
-            if ui.add_enabled(!snapshot.busy && !curves.is_empty(), egui::Button::new("加入工作区")).clicked() {
-                runtime.request(Request::Workspace(WorkspaceRequest::AddCurves(curves.to_vec())));
-            }
+                if ui.add_enabled(!curves.is_empty(), egui::Button::new("导出数据")).clicked() {
+                    if let Some(path) = dialogs::save_file("导出地面振动", "foundation.csv", "csv", &[("CSV", "*.csv")]) {
+                        let columns: Vec<_> = curves.iter().enumerate().map(|(index, curve)| {
+                            (curve.name.clone(), index, vna_ui::plot_data::workspace_curve(curve, &Default::default()))
+                        }).collect();
+                        *toast = Some(match vna_ui::plot_interactions::export(&path, &columns, &Default::default(), Default::default()) {
+                            Ok(()) => format!("已导出 {}", path.display()), Err(error) => error.to_string(),
+                        });
+                    }
+                }
+                if ui.button("图窗").clicked() {
+                    state.trace = trace;
+                    state.detached = true;
+                }
+            });
         });
-        if curves.is_empty() {
-            ui.label(egui::RichText::new("当前结果没有此类曲线").color(p.muted_text));
-        } else {
+        theme::plot_paper_frame(p).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new(title).size(11.5).strong().color(p.text));
+            });
             draw(ui, plot_id, curves, &references, trace, p, plot_h);
-        }
+        });
+        ui.add_space(4.0);
     }
 
     if state.detached {
         let mut open = true;
         let trace = state.trace;
-        let curves = report.curves(trace);
+        let curves = snapshot.foundation_report.as_ref().map_or(empty_curves, |r| r.curves(trace));
         let references = if trace != TraceKind::DynamicStiffness || state.reference_line {
             foundation::reference_curves(trace, curves, &levels)
         } else {

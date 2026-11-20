@@ -1,4 +1,5 @@
 use crate::{dialogs, theme::{self, Palette}};
+use egui_plot::{Legend, Line, Plot, PlotPoints};
 use std::{path::PathBuf, sync::{Arc, Weak}};
 use vna_core::logs;
 use vna_formats::{
@@ -16,8 +17,21 @@ pub enum ToolsTab {
     BatchAndReadme,
 }
 
+const TRACE_SUBTABS: [&str; 5] = [
+    "IDE Trace",
+    "HAC Trace",
+    "Cangfu Trace",
+    "IDE Trans",
+    "HAC Trans",
+];
+
 pub struct ToolsViewState {
     pub tab: ToolsTab,
+    pub trace_subtab: usize,
+    pub plot_mode_subplot: bool,
+    pub hold_curves: bool,
+    pub trace_x_time: bool,
+    pub trace_rename: String,
     // Table import state
     pub import_path: Option<PathBuf>,
     pub import_opts: ImportOptions,
@@ -36,6 +50,11 @@ impl Default for ToolsViewState {
     fn default() -> Self {
         Self {
             tab: ToolsTab::TableImport,
+            trace_subtab: 0,
+            plot_mode_subplot: false,
+            hold_curves: false,
+            trace_x_time: false,
+            trace_rename: String::new(),
             import_path: None,
             import_opts: ImportOptions::default(),
             sdm_source: None,
@@ -66,108 +85,230 @@ pub fn render_tools_page(
     }
 
     let total_w = ui.available_width().max(200.0);
-    let left_w = if total_w >= 680.0 { 294.0 } else { total_w };
+    let left_w = if total_w >= 680.0 { 280.0 } else { total_w };
 
     if total_w >= 680.0 {
-        let col_h = ui.available_height().clamp(260.0, 900.0);
+        let col_h = ui.available_height().clamp(320.0, 920.0);
         ui.horizontal_top(|ui| {
-            // Left column: 1. 数据 / 2. 分析设置 / 3. 操作 (matching Python VibrationAnalysisPage)
+            // Left column: 1. 数据 / 2. 分析设置 / 3. 操作 (matches py_vi_p3.png)
             ui.allocate_ui_with_layout(egui::vec2(left_w, col_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-                theme::card_frame(p).show(ui, |ui| {
-                    theme::section_title(ui, "1. 数据", None, p);
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(!snapshot.busy, egui::Button::new("加载文件").fill(p.accent_soft)).clicked() {
-                            if let Some(path) = dialogs::open_file(
-                                "选择表格/Excel/SDM/测试文件",
-                                &[("表格与 SDM", "*.csv;*.txt;*.dat;*.xlsx;*.xls;*.xlsb;*.ods;*.sdm;*.rpt;*.para"), ("所有文件 (*.*)", "*.*")],
-                            ) {
-                                state.import_path = Some(path.clone());
-                                state.import_opts = ImportOptions::default();
-                                state.tab = ToolsTab::TableImport;
-                                runtime.request(Request::InspectImport { path, sheet: None });
+                egui::ScrollArea::vertical().id_source("vib_left_scroll").show(ui, |ui| {
+                    theme::group_label_above(ui, "1. 数据", p);
+                    theme::group_box_frame(p).show(ui, |ui| {
+                        ui.columns(3, |cols| {
+                            if cols[0].add_enabled(!snapshot.busy, egui::Button::new(egui::RichText::new("加载文件").color(egui::Color32::WHITE).strong()).fill(p.accent).min_size(egui::vec2(cols[0].available_width(), 24.0))).clicked() {
+                                if let Some(path) = dialogs::open_file(
+                                    "选择表格/Excel/SDM/测试文件",
+                                    &[("表格与 SDM", "*.csv;*.txt;*.dat;*.xlsx;*.xls;*.xlsb;*.ods;*.sdm;*.rpt;*.para"), ("所有文件 (*.*)", "*.*")],
+                                ) {
+                                    state.import_path = Some(path.clone());
+                                    state.import_opts = ImportOptions::default();
+                                    state.tab = ToolsTab::TableImport;
+                                    runtime.request(Request::InspectImport { path, sheet: None });
+                                }
                             }
-                        }
-                        if ui.add_enabled(!snapshot.busy && snapshot.active_table.is_some(), egui::Button::new("删除")).clicked() {
-                            if let Some(id) = snapshot.active_table {
-                                runtime.request(Request::RemoveTable { id });
+                            if cols[1].add_enabled(!snapshot.busy && snapshot.active_table.is_some(), egui::Button::new(egui::RichText::new("删除").color(egui::Color32::WHITE).strong()).fill(p.danger).min_size(egui::vec2(cols[1].available_width(), 24.0))).clicked() {
+                                if let Some(id) = snapshot.active_table {
+                                    runtime.request(Request::RemoveTable { id });
+                                }
                             }
-                        }
-                        if ui.add_enabled(!snapshot.busy && !snapshot.tables.is_empty(), egui::Button::new("清空全部")).clicked() {
-                            runtime.request(Request::CloseDataSources);
-                        }
-                    });
-                    egui::ScrollArea::vertical().id_source("vib_file_list").max_height(96.0).show(ui, |ui| {
-                        for entry in &snapshot.tables {
-                            let active = snapshot.active_table == Some(entry.id);
-                            if ui.selectable_label(active, entry.title()).clicked() && !active {
-                                runtime.request(Request::SelectTable { id: entry.id });
+                            if cols[2].add_enabled(!snapshot.busy && (!snapshot.tables.is_empty() || !snapshot.workspace.log_sources.is_empty()), egui::Button::new("清空全部").min_size(egui::vec2(cols[2].available_width(), 24.0))).clicked() {
+                                runtime.request(Request::CloseDataSources);
                             }
-                        }
-                        for (key, src) in &snapshot.workspace.log_sources {
-                            let active = state.selected_log_key == *key;
-                            if ui.selectable_label(active, &src.file_name).clicked() {
-                                state.selected_log_key = key.clone();
-                                state.log_opts = log_defaults(src);
-                            }
-                        }
-                    });
-                });
-                ui.add_space(5.0);
-                theme::card_frame(p).show(ui, |ui| {
-                    theme::section_title(ui, "2. 分析设置", None, p);
-                    ui.add_space(4.0);
-                    if ui.button("选择连续记录目录…").clicked() {
-                        if let Some(dir) = dialogs::pick_folder("选择连续记录目录") {
-                            state.rec_path = Some(dir);
-                            state.tab = ToolsTab::RecordingRange;
-                        }
-                    }
-                    ui.selectable_value(&mut state.tab, ToolsTab::TableImport, "频响 / 表格与 SDM");
-                    ui.selectable_value(&mut state.tab, ToolsTab::LogGroups, "日志 / 传感器分组");
-                    ui.selectable_value(&mut state.tab, ToolsTab::RecordingRange, "连续记录区间");
-                    ui.selectable_value(&mut state.tab, ToolsTab::BatchAndReadme, "批量报告 & Readme");
-                });
-                ui.add_space(5.0);
-                theme::card_frame(p).show(ui, |ui| {
-                    theme::section_title(ui, "3. 操作", None, p);
-                    ui.add_space(4.0);
-                    egui::Grid::new("vib_action_grid").spacing([6.0, 4.0]).show(ui, |ui| {
-                        if ui.add_enabled(!snapshot.busy && !state.log_opts.channels.is_empty() && !state.selected_log_key.is_empty(),
-                            egui::Button::new("绘图").fill(p.accent_soft)).clicked() {
-                            runtime.request(Request::PlotLog {
-                                source: state.selected_log_key.clone(),
-                                options: state.log_opts.clone(),
-                                slot: PlotSlot::Upper,
+                        });
+                        ui.add_space(4.0);
+                        theme::white_list_frame(p).show(ui, |ui| {
+                            egui::ScrollArea::vertical().id_source("vib_file_list").max_height(100.0).auto_shrink([false, false]).show(ui, |ui| {
+                                for entry in &snapshot.tables {
+                                    let active = snapshot.active_table == Some(entry.id);
+                                    if ui.selectable_label(active, entry.title()).clicked() && !active {
+                                        runtime.request(Request::SelectTable { id: entry.id });
+                                    }
+                                }
+                                for (key, src) in &snapshot.workspace.log_sources {
+                                    let active = state.selected_log_key == *key;
+                                    if ui.selectable_label(active, &src.file_name).clicked() {
+                                        state.selected_log_key = key.clone();
+                                        state.log_opts = log_defaults(src);
+                                    }
+                                }
+                                if snapshot.tables.is_empty() && snapshot.workspace.log_sources.is_empty() {
+                                    ui.allocate_space(egui::vec2(ui.available_width(), 72.0));
+                                }
                             });
-                            *status_toast = Some("已投送日志曲线到主图窗".into());
-                        }
-                        if ui.add_enabled(snapshot.imported.is_some() && !snapshot.busy, egui::Button::new("导出当前数据")).clicked() {
-                            if let Some(path) = dialogs::save_file("导出 Excel 表格", "exported_table.xlsx", "xlsx", &[("Excel (*.xlsx)", "*.xlsx")]) {
-                                runtime.request(Request::ExportImportedTable { path });
+                        });
+                    });
+
+                    ui.add_space(5.0);
+                    theme::group_label_above(ui, "2. 分析设置", p);
+                    theme::group_box_frame(p).show(ui, |ui| {
+                        egui::Grid::new("vib_settings_grid").spacing([6.0, 4.0]).show(ui, |ui| {
+                            theme::gray_cell_label(ui, "绘图模式", p);
+                            egui::ComboBox::from_id_source("vib_plot_mode")
+                                .width(156.0)
+                                .selected_text(if state.plot_mode_subplot { "子图" } else { "叠加" })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut state.plot_mode_subplot, false, "叠加");
+                                    ui.selectable_value(&mut state.plot_mode_subplot, true, "子图");
+                                });
+                            ui.end_row();
+                        });
+                        ui.add_space(3.0);
+                        theme::gray_cell_label(ui, "频响曲线", p);
+                        theme::white_list_frame(p).show(ui, |ui| {
+                            egui::ScrollArea::vertical().id_source("vib_frf_list").max_height(88.0).auto_shrink([false, false]).show(ui, |ui| {
+                                if let Some(imported) = &snapshot.imported {
+                                    for c in &imported.curves {
+                                        ui.label(egui::RichText::new(&c.name).size(11.0));
+                                    }
+                                } else {
+                                    ui.allocate_space(egui::vec2(ui.available_width(), 64.0));
+                                }
+                            });
+                        });
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            theme::gray_cell_label(ui, "日志分组", p);
+                            let cur_group = snapshot.workspace.log_sources.get(&state.selected_log_key)
+                                .and_then(|s| s.groups.get(state.log_opts.group))
+                                .map_or("未选择", |g| g.name.as_str());
+                            egui::ComboBox::from_id_source("vib_log_grp").width(156.0).selected_text(cur_group).show_ui(ui, |ui| {
+                                if let Some(src) = snapshot.workspace.log_sources.get(&state.selected_log_key) {
+                                    for (idx, g) in src.groups.iter().enumerate() {
+                                        if ui.selectable_value(&mut state.log_opts.group, idx, &g.name).changed() {
+                                            state.log_opts.channels.clone_from(&g.indices);
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            theme::gray_cell_label(ui, "样本范围", p);
+                            ui.add(egui::DragValue::new(&mut state.log_opts.start).clamp_range(1..=10_000_000));
+                            ui.label("至");
+                            let mut end_v = state.log_opts.end.unwrap_or(1);
+                            if ui.add(egui::DragValue::new(&mut end_v).clamp_range(1..=10_000_000)).changed() {
+                                state.log_opts.end = Some(end_v);
                             }
-                        }
-                        ui.end_row();
-                        ui.checkbox(&mut state.log_opts.demean, "去均值");
-                        ui.label(format!("样本起 {}", state.log_opts.start));
-                        ui.end_row();
+                        });
+                        theme::gray_cell_label(ui, "日志通道", p);
+                        theme::white_list_frame(p).show(ui, |ui| {
+                            egui::ScrollArea::vertical().id_source("vib_log_ch_list").max_height(88.0).auto_shrink([false, false]).show(ui, |ui| {
+                                if let Some(src) = snapshot.workspace.log_sources.get(&state.selected_log_key) {
+                                    if let Some(group) = src.groups.get(state.log_opts.group) {
+                                        for &col_idx in &group.indices {
+                                            let label = src.headers.get(col_idx).map_or("通道", String::as_str);
+                                            let mut on = state.log_opts.channels.contains(&col_idx);
+                                            if ui.checkbox(&mut on, label).changed() {
+                                                if on { state.log_opts.channels.push(col_idx); }
+                                                else { state.log_opts.channels.retain(|&v| v != col_idx); }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    ui.allocate_space(egui::vec2(ui.available_width(), 64.0));
+                                }
+                            });
+                        });
+                    });
+
+                    ui.add_space(5.0);
+                    theme::group_label_above(ui, "3. 操作", p);
+                    theme::group_box_frame(p).show(ui, |ui| {
+                        ui.columns(2, |cols| {
+                            let can_plot = !snapshot.busy && !state.log_opts.channels.is_empty() && !state.selected_log_key.is_empty();
+                            if cols[0].add_enabled(can_plot, egui::Button::new(egui::RichText::new("绘图").color(egui::Color32::WHITE).strong()).fill(p.accent).min_size(egui::vec2(cols[0].available_width(), 24.0))).clicked() {
+                                runtime.request(Request::PlotLog {
+                                    source: state.selected_log_key.clone(),
+                                    options: state.log_opts.clone(),
+                                    slot: PlotSlot::Upper,
+                                });
+                                *status_toast = Some("已投送日志曲线到主图窗".into());
+                            }
+                            if cols[1].add_enabled(snapshot.imported.is_some() && !snapshot.busy, egui::Button::new("导出当前数据").min_size(egui::vec2(cols[1].available_width(), 24.0))).clicked() {
+                                if let Some(path) = dialogs::save_file("导出 Excel 表格", "exported_table.xlsx", "xlsx", &[("Excel (*.xlsx)", "*.xlsx")]) {
+                                    runtime.request(Request::ExportImportedTable { path });
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.columns(2, |cols| {
+                            let dm_txt = if state.log_opts.demean { "去均值:开" } else { "去均值:关" };
+                            if cols[0].add_sized([cols[0].available_width(), 24.0], egui::Button::new(dm_txt)).clicked() {
+                                state.log_opts.demean = !state.log_opts.demean;
+                            }
+                            let hold_txt = if state.hold_curves { "保持曲线:开" } else { "保持曲线:关" };
+                            if cols[1].add_sized([cols[1].available_width(), 24.0], egui::Button::new(hold_txt)).clicked() {
+                                state.hold_curves = !state.hold_curves;
+                            }
+                        });
                     });
                 });
             });
             ui.add_space(8.0);
             let right_w = ui.available_width().max(200.0);
             ui.allocate_ui_with_layout(egui::vec2(right_w, col_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut state.tab, ToolsTab::TableImport, "频响分析 / 表格导入");
-                    ui.selectable_value(&mut state.tab, ToolsTab::LogGroups, "日志 / 传感器");
-                    ui.selectable_value(&mut state.tab, ToolsTab::RecordingRange, "连续记录区间");
-                    ui.selectable_value(&mut state.tab, ToolsTab::BatchAndReadme, "批量报告 & Readme");
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if theme::tab_button(ui, state.tab == ToolsTab::TableImport, "频响分析", p).clicked() {
+                        state.tab = ToolsTab::TableImport;
+                    }
+                    if theme::tab_button(ui, state.tab == ToolsTab::LogGroups, "日志 / 传感器", p).clicked() {
+                        state.tab = ToolsTab::LogGroups;
+                    }
+                    if theme::tab_button(ui, state.tab == ToolsTab::RecordingRange, "连续记录区间", p).clicked() {
+                        state.tab = ToolsTab::RecordingRange;
+                    }
+                    if theme::tab_button(ui, state.tab == ToolsTab::BatchAndReadme, "批量报告", p).clicked() {
+                        state.tab = ToolsTab::BatchAndReadme;
+                    }
                 });
-                ui.separator();
+                ui.add_space(2.0);
+                let plot_h = (ui.available_height() - 28.0).clamp(220.0, 680.0);
                 match state.tab {
-                    ToolsTab::TableImport => render_table_import(ui, state, snapshot, runtime, p, status_toast),
+                    ToolsTab::TableImport => {
+                        if state.import_path.is_some() && snapshot.import_preview.is_some() {
+                            egui::ScrollArea::vertical().id_source("vib_import_scroll").show(ui, |ui| {
+                                render_table_import(ui, state, snapshot, runtime, p, status_toast);
+                            });
+                        } else {
+                            theme::plot_paper_frame(p).show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.label(egui::RichText::new("频响曲线").size(12.0).strong().color(p.text));
+                                });
+                                Plot::new("vib_frf_canvas").height(plot_h).legend(Legend::default())
+                                    .x_axis_label("频率 (Hz)").y_axis_label("幅值")
+                                    .show(ui, |plot_ui| {
+                                        if let Some(imported) = &snapshot.imported {
+                                            for (idx, c) in imported.curves.iter().enumerate() {
+                                                let d = vna_ui::plot_data::workspace_curve(c, &Default::default());
+                                                let pts: Vec<[f64; 2]> = d.x.iter().zip(d.y.iter())
+                                                    .filter(|(x, y)| x.is_finite() && y.is_finite())
+                                                    .map(|(&x, &y)| [x, y]).collect();
+                                                plot_ui.line(Line::new(PlotPoints::new(pts)).name(&c.name).color(theme::trace_color(idx, p.dark)));
+                                            }
+                                        }
+                                    });
+                            });
+                        }
+                    }
+                    ToolsTab::LogGroups => {
+                        if !snapshot.workspace.log_sources.is_empty() {
+                            egui::ScrollArea::vertical().id_source("vib_log_scroll").show(ui, |ui| {
+                                render_log_groups(ui, state, snapshot, runtime, p, status_toast);
+                            });
+                        } else {
+                            theme::plot_paper_frame(p).show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.label(egui::RichText::new("日志 / 传感器时程").size(12.0).strong().color(p.text));
+                                });
+                                Plot::new("vib_log_canvas").height(plot_h).legend(Legend::default())
+                                    .x_axis_label("样本 / 时间").y_axis_label("数值")
+                                    .show(ui, |_plot_ui| {});
+                            });
+                        }
+                    }
                     ToolsTab::RecordingRange => render_recording_range(ui, state, snapshot, runtime, p, status_toast),
-                    ToolsTab::LogGroups => render_log_groups(ui, state, snapshot, runtime, p, status_toast),
                     ToolsTab::BatchAndReadme => render_batch_readme(ui, snapshot, p),
                 }
             });
@@ -208,67 +349,229 @@ pub fn render_trace_tools_page(
             if ui.button("取消").clicked() { runtime.request(Request::Stop); }
         });
     }
-    ui.columns(2, |cols| {
-        cols[0].vertical(|ui| {
-            theme::card_frame(p).show(ui, |ui| {
-                theme::section_title(ui, "1. 数据", None, p);
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(!snapshot.busy, egui::Button::new("加载文件").fill(p.accent_soft)).clicked() {
-                        if let Some(path) = dialogs::open_file("打开减振器测试文件", dialogs::DATA_FILTERS) {
-                            runtime.request(Request::Load { path });
-                        }
+
+    let total_w = ui.available_width().max(240.0);
+    let left_w = if total_w >= 680.0 { 280.0 } else { total_w };
+    let col_h = ui.available_height().clamp(340.0, 920.0);
+    let active_tab_name = TRACE_SUBTABS[state.trace_subtab.min(TRACE_SUBTABS.len() - 1)];
+
+    let render_trace_left = |ui: &mut egui::Ui, state: &mut ToolsViewState| {
+        // 1. 数据 (matches py_vi_p4.png)
+        theme::group_label_above(ui, "1. 数据", p);
+        theme::group_box_frame(p).show(ui, |ui| {
+            ui.columns(3, |cols| {
+                if cols[0].add_enabled(!snapshot.busy, egui::Button::new(egui::RichText::new("加载文件").color(egui::Color32::WHITE).strong()).fill(p.accent).min_size(egui::vec2(cols[0].available_width(), 24.0))).clicked() {
+                    if let Some(path) = dialogs::open_file("打开减振器测试文件", dialogs::DATA_FILTERS) {
+                        state.import_path = Some(path.clone());
+                        runtime.request(Request::Load { path });
                     }
-                    if ui.add_enabled(!snapshot.busy && snapshot.active_table.is_some(), egui::Button::new("删除")).clicked() {
-                        if let Some(id) = snapshot.active_table {
-                            runtime.request(Request::RemoveTable { id });
-                        }
+                }
+                if cols[1].add_enabled(!snapshot.busy && snapshot.active_table.is_some(), egui::Button::new(egui::RichText::new("删除").color(egui::Color32::WHITE).strong()).fill(p.danger).min_size(egui::vec2(cols[1].available_width(), 24.0))).clicked() {
+                    if let Some(id) = snapshot.active_table {
+                        runtime.request(Request::RemoveTable { id });
                     }
-                    if ui.add_enabled(!snapshot.busy && (!snapshot.tables.is_empty() || !snapshot.workspace.log_sources.is_empty()), egui::Button::new("清空全部")).clicked() {
-                        runtime.request(Request::CloseDataSources);
-                    }
-                });
+                }
+                if cols[2].add_enabled(!snapshot.busy && (!snapshot.tables.is_empty() || !snapshot.workspace.log_sources.is_empty()), egui::Button::new("清空全部").min_size(egui::vec2(cols[2].available_width(), 24.0))).clicked() {
+                    runtime.request(Request::CloseDataSources);
+                }
             });
-            ui.add_space(6.0);
-            render_log_groups(ui, state, snapshot, runtime, p, status_toast);
-            ui.add_space(6.0);
-            theme::card_frame(p).show(ui, |ui| {
-                theme::section_title(ui, "3. 操作", None, p);
-                ui.add_space(4.0);
-                egui::Grid::new("trace_action_grid").spacing([6.0, 4.0]).show(ui, |ui| {
-                    if ui.add_enabled(!snapshot.busy && !state.log_opts.channels.is_empty() && !state.selected_log_key.is_empty(),
-                        egui::Button::new("绘图").fill(p.accent_soft)).clicked() {
-                        runtime.request(Request::PlotLog {
-                            source: state.selected_log_key.clone(),
-                            options: state.log_opts.clone(),
-                            slot: PlotSlot::Upper,
-                        });
-                    }
-                    if ui.add_enabled(snapshot.imported.is_some() && !snapshot.busy, egui::Button::new("导出当前数据")).clicked() {
-                        if let Some(path) = dialogs::save_file("导出 Excel 表格", "trace_export.xlsx", "xlsx", &[("Excel (*.xlsx)", "*.xlsx")]) {
-                            runtime.request(Request::ExportImportedTable { path });
+            ui.add_space(4.0);
+            let cur_file = state.import_path.as_ref()
+                .and_then(|fp| fp.file_name()).and_then(|s| s.to_str())
+                .unwrap_or("未选择文件");
+            theme::gray_cell_bar(ui, cur_file, p);
+            ui.horizontal(|ui| {
+                theme::gray_cell_label(ui, "重命名", p);
+                ui.add(egui::TextEdit::singleline(&mut state.trace_rename).desired_width(ui.available_width().max(80.0)).hint_text("输入别名"));
+            });
+            theme::white_list_frame(p).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_source("trace_file_list").max_height(88.0).auto_shrink([false, false]).show(ui, |ui| {
+                    for entry in &snapshot.tables {
+                        let active = snapshot.active_table == Some(entry.id);
+                        if ui.selectable_label(active, entry.title()).clicked() && !active {
+                            runtime.request(Request::SelectTable { id: entry.id });
                         }
                     }
-                    ui.end_row();
-                    ui.checkbox(&mut state.log_opts.demean, "去均值");
-                    if ui.button("导入表格向导…").clicked() {
-                        if let Some(path) = dialogs::open_file(
-                            "选择表格/Excel/SDM 文件",
-                            &[("表格与 SDM", "*.csv;*.txt;*.dat;*.xlsx;*.xls;*.xlsb;*.ods;*.sdm;*.rpt;*.para"), ("所有文件 (*.*)", "*.*")],
-                        ) {
-                            state.import_path = Some(path.clone());
-                            state.import_opts = ImportOptions::default();
-                            runtime.request(Request::InspectImport { path, sheet: None });
+                    for (key, src) in &snapshot.workspace.log_sources {
+                        let active = state.selected_log_key == *key;
+                        if ui.selectable_label(active, &src.file_name).clicked() {
+                            state.selected_log_key = key.clone();
+                            state.log_opts = log_defaults(src);
                         }
                     }
-                    ui.end_row();
+                    if snapshot.tables.is_empty() && snapshot.workspace.log_sources.is_empty() {
+                        ui.allocate_space(egui::vec2(ui.available_width(), 60.0));
+                    }
                 });
             });
         });
-        cols[1].vertical(|ui| {
+
+        ui.add_space(5.0);
+        // 2. <Tab> 设置 (matches py_vi_p4.png)
+        theme::group_label_above(ui, &format!("2. {active_tab_name} 设置"), p);
+        theme::group_box_frame(p).show(ui, |ui| {
+            egui::Grid::new("trace_settings_grid").spacing([6.0, 4.0]).show(ui, |ui| {
+                theme::gray_cell_label(ui, "X 轴", p);
+                egui::ComboBox::from_id_source("trace_xaxis_combo")
+                    .width(156.0)
+                    .selected_text(if state.trace_x_time { "时间 (s)" } else { "样本序号" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut state.trace_x_time, false, "样本序号");
+                        ui.selectable_value(&mut state.trace_x_time, true, "时间 (s)");
+                    });
+                ui.end_row();
+                theme::gray_cell_label(ui, "绘图模式", p);
+                egui::ComboBox::from_id_source("trace_mode_combo")
+                    .width(156.0)
+                    .selected_text(if state.plot_mode_subplot { "子图" } else { "叠加" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut state.plot_mode_subplot, false, "叠加");
+                        ui.selectable_value(&mut state.plot_mode_subplot, true, "子图");
+                    });
+                ui.end_row();
+                theme::gray_cell_label(ui, "样本范围", p);
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut state.log_opts.start).clamp_range(1..=10_000_000));
+                    ui.label("至");
+                    let mut end_v = state.log_opts.end.unwrap_or(1);
+                    if ui.add(egui::DragValue::new(&mut end_v).clamp_range(1..=10_000_000)).changed() {
+                        state.log_opts.end = Some(end_v);
+                    }
+                });
+                ui.end_row();
+            });
+            ui.add_space(3.0);
+            theme::gray_cell_label(ui, "通道", p);
+            theme::white_list_frame(p).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_source("trace_ch_list").max_height(88.0).auto_shrink([false, false]).show(ui, |ui| {
+                    if let Some(src) = snapshot.workspace.log_sources.get(&state.selected_log_key) {
+                        if let Some(group) = src.groups.get(state.log_opts.group) {
+                            for &col_idx in &group.indices {
+                                let label = src.headers.get(col_idx).map_or("通道", String::as_str);
+                                let mut on = state.log_opts.channels.contains(&col_idx);
+                                if ui.checkbox(&mut on, label).changed() {
+                                    if on { state.log_opts.channels.push(col_idx); }
+                                    else { state.log_opts.channels.retain(|&v| v != col_idx); }
+                                }
+                            }
+                        }
+                    } else if let Some(ds) = &snapshot.dataset {
+                        for name in &ds.channel_names {
+                            ui.label(egui::RichText::new(name).size(11.0));
+                        }
+                    } else {
+                        ui.allocate_space(egui::vec2(ui.available_width(), 64.0));
+                    }
+                });
+            });
+        });
+
+        ui.add_space(5.0);
+        // 3. 操作 (2x2 button grid, matches py_vi_p4.png)
+        theme::group_label_above(ui, "3. 操作", p);
+        theme::group_box_frame(p).show(ui, |ui| {
+            ui.columns(2, |cols| {
+                let can_plot = !snapshot.busy && !state.log_opts.channels.is_empty() && !state.selected_log_key.is_empty();
+                if cols[0].add_enabled(can_plot, egui::Button::new(egui::RichText::new("绘图").color(egui::Color32::WHITE).strong()).fill(p.accent).min_size(egui::vec2(cols[0].available_width(), 24.0))).clicked() {
+                    runtime.request(Request::PlotLog {
+                        source: state.selected_log_key.clone(),
+                        options: state.log_opts.clone(),
+                        slot: PlotSlot::Upper,
+                    });
+                }
+                if cols[1].add_enabled(snapshot.imported.is_some() && !snapshot.busy, egui::Button::new("导出当前数据").min_size(egui::vec2(cols[1].available_width(), 24.0))).clicked() {
+                    if let Some(path) = dialogs::save_file("导出 Excel 表格", "trace_export.xlsx", "xlsx", &[("Excel (*.xlsx)", "*.xlsx")]) {
+                        runtime.request(Request::ExportImportedTable { path });
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.columns(2, |cols| {
+                let dm_txt = if state.log_opts.demean { "去均值:开" } else { "去均值:关" };
+                if cols[0].add_sized([cols[0].available_width(), 24.0], egui::Button::new(dm_txt)).clicked() {
+                    state.log_opts.demean = !state.log_opts.demean;
+                }
+                let hold_txt = if state.hold_curves { "保持曲线:开" } else { "保持曲线:关" };
+                if cols[1].add_sized([cols[1].available_width(), 24.0], egui::Button::new(hold_txt)).clicked() {
+                    state.hold_curves = !state.hold_curves;
+                }
+            });
+        });
+    };
+
+    let render_trace_right = |ui: &mut egui::Ui, state: &mut ToolsViewState, status_toast: &mut Option<String>| {
+        // 5 Underline tabs: IDE Trace | HAC Trace | Cangfu Trace | IDE Trans | HAC Trans (matches py_vi_p4.png)
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (idx, name) in TRACE_SUBTABS.iter().enumerate() {
+                if theme::tab_button(ui, state.trace_subtab == idx, name, p).clicked() {
+                    state.trace_subtab = idx;
+                }
+            }
+        });
+        ui.add_space(3.0);
+        // Header info row: left 2 summary lines + right [时域图] [PSD图] buttons (matches py_vi_p4.png)
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                let fname = state.import_path.as_ref()
+                    .and_then(|fp| fp.file_name()).and_then(|s| s.to_str()).unwrap_or("未选择");
+                ui.label(egui::RichText::new(format!("当前 {active_tab_name} 文件：{fname}")).size(11.5).strong().color(p.text));
+                ui.label(egui::RichText::new("模式 / X 轴 / 范围 / 采样率").size(10.5).color(p.muted_text));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("PSD图").clicked() {
+                    *status_toast = Some("已切换至 PSD 视图".into());
+                }
+                if ui.button("时域图").clicked() {
+                    *status_toast = Some("已切换至时域视图".into());
+                }
+            });
+        });
+        ui.add_space(4.0);
+        if state.import_path.is_some() && snapshot.import_preview.is_some() {
             render_table_import(ui, state, snapshot, runtime, p, status_toast);
+        } else {
+            let each_h = ((ui.available_height() - 48.0) * 0.5).clamp(140.0, 340.0);
+            theme::plot_paper_frame(p).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new(format!("{active_tab_name} 时域图")).size(11.5).strong().color(p.text));
+                });
+                Plot::new(("trace_time_plot", state.trace_subtab)).height(each_h).legend(Legend::default())
+                    .x_axis_label(if state.trace_x_time { "时间 (s)" } else { "样本序号" })
+                    .y_axis_label("幅值")
+                    .show(ui, |_plot_ui| {});
+            });
+            ui.add_space(6.0);
+            theme::plot_paper_frame(p).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new(format!("{active_tab_name} PSD图")).size(11.5).strong().color(p.text));
+                });
+                Plot::new(("trace_psd_plot", state.trace_subtab)).height(each_h).legend(Legend::default())
+                    .x_axis_label("频率 (Hz)")
+                    .y_axis_label("PSD")
+                    .show(ui, |_plot_ui| {});
+            });
+        }
+    };
+
+    if total_w >= 680.0 {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(egui::vec2(left_w, col_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                egui::ScrollArea::vertical().id_source("trace_left_scroll").show(ui, |ui| {
+                    render_trace_left(ui, state);
+                });
+            });
+            ui.add_space(8.0);
+            let right_w = ui.available_width().max(200.0);
+            ui.allocate_ui_with_layout(egui::vec2(right_w, col_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                render_trace_right(ui, state, status_toast);
+            });
         });
-    });
+    } else {
+        render_trace_left(ui, state);
+        ui.add_space(6.0);
+        render_trace_right(ui, state, status_toast);
+    }
 }
 
 fn render_table_import(

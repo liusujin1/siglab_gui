@@ -7,6 +7,8 @@ pub struct Palette {
     pub panel_bg: Color32,
     pub card_bg: Color32,
     pub plot_bg: Color32,
+    pub plot_workspace_bg: Color32,
+    pub cell_bg: Color32,
     pub control_bg: Color32,
     pub border: Color32,
     pub subtle_border: Color32,
@@ -33,10 +35,12 @@ impl Palette {
             Self {
                 dark: false,
                 window_bg: Color32::from_rgb(0xE8, 0xEE, 0xF1),
-                panel_bg: Color32::from_rgb(0xF4, 0xF8, 0xF9),
+                panel_bg: Color32::from_rgb(0xF7, 0xFA, 0xFB),
                 card_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
                 plot_bg: Color32::from_rgb(0xFB, 0xFD, 0xFE),
-                control_bg: Color32::from_rgb(0xF7, 0xFA, 0xFB),
+                plot_workspace_bg: Color32::from_rgb(0xDF, 0xE8, 0xEB),
+                cell_bg: Color32::from_rgb(0xE3, 0xEC, 0xEF),
+                control_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
                 border: Color32::from_rgb(0xC5, 0xD2, 0xD7),
                 subtle_border: Color32::from_rgb(0xDC, 0xE5, 0xE8),
                 text: Color32::from_rgb(0x15, 0x24, 0x2B),
@@ -49,7 +53,7 @@ impl Palette {
                 danger: Color32::from_rgb(0xC2, 0x3B, 0x4A),
                 nav_bg: Color32::from_rgb(0x10, 0x2A, 0x32),
                 nav_hover: Color32::from_rgb(0x1A, 0x3D, 0x48),
-                nav_selected_bg: Color32::from_rgb(0xF3, 0xF7, 0xF8),
+                nav_selected_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
                 nav_selected_text: Color32::from_rgb(0x10, 0x2A, 0x32),
                 nav_text: Color32::from_rgb(0xE4, 0xEE, 0xF1),
                 nav_muted: Color32::from_rgb(0x8E, 0xAB, 0xB4),
@@ -62,6 +66,8 @@ impl Palette {
                 panel_bg: Color32::from_rgb(0x14, 0x1E, 0x24),
                 card_bg: Color32::from_rgb(0x18, 0x25, 0x2C),
                 plot_bg: Color32::from_rgb(0x07, 0x0B, 0x0E),
+                plot_workspace_bg: Color32::from_rgb(0x0F, 0x18, 0x1D),
+                cell_bg: Color32::from_rgb(0x1C, 0x2B, 0x33),
                 control_bg: Color32::from_rgb(0x1E, 0x2D, 0x36),
                 border: Color32::from_rgb(0x2B, 0x3F, 0x4A),
                 subtle_border: Color32::from_rgb(0x21, 0x32, 0x3B),
@@ -263,4 +269,122 @@ pub fn section_title(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>, p: 
             ui.label(egui::RichText::new(sub).size(11.5).color(p.muted_text));
         }
     });
+}
+
+#[allow(dead_code)]
+pub fn group_box_frame(p: Palette) -> Frame {
+    Frame::none()
+        .fill(p.card_bg)
+        .stroke(Stroke::new(1.0, p.border))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(Margin::symmetric(8.0, 7.0))
+}
+
+pub fn white_list_frame(p: Palette) -> Frame {
+    Frame::none()
+        .fill(p.card_bg)
+        .stroke(Stroke::new(1.0, p.border))
+        .rounding(Rounding::same(5.0))
+        .inner_margin(Margin::symmetric(6.0, 5.0))
+}
+
+pub fn plot_paper_frame(p: Palette) -> Frame {
+    Frame::none()
+        .fill(p.plot_bg)
+        .stroke(Stroke::new(1.0, p.subtle_border))
+        .rounding(Rounding::same(4.0))
+        .inner_margin(Margin::symmetric(4.0, 4.0))
+}
+
+pub fn legacy_panel_header(ui: &mut egui::Ui, title: &str, p: Palette) {
+    let w = ui.available_width().max(40.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 20.0), egui::Sense::hover());
+    let bar = egui::Rect::from_min_size(
+        egui::pos2(rect.left(), rect.top() + 2.0),
+        Vec2::new(3.0, rect.height() - 4.0),
+    );
+    ui.painter().rect_filled(bar, Rounding::same(1.5), p.accent);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        title,
+        egui::FontId::proportional(12.5),
+        p.accent,
+    );
+}
+
+pub fn gray_cell_bar(ui: &mut egui::Ui, text: &str, p: Palette) {
+    Frame::none()
+        .fill(p.cell_bg)
+        .rounding(Rounding::same(4.0))
+        .inner_margin(Margin::symmetric(6.0, 3.0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width().max(24.0));
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new(text).size(11.0).color(p.text));
+            });
+        });
+}
+
+pub fn gray_cell_label(ui: &mut egui::Ui, text: &str, p: Palette) {
+    Frame::none()
+        .fill(p.cell_bg)
+        .rounding(Rounding::same(4.0))
+        .inner_margin(Margin::symmetric(5.0, 2.5))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(10.5).color(p.text));
+        });
+}
+
+pub fn success_toggle_button(ui: &mut egui::Ui, active: bool, text: &str, p: Palette) -> egui::Response {
+    let btn = if active {
+        egui::Button::new(egui::RichText::new(text).color(Color32::WHITE).strong())
+            .fill(p.success)
+            .stroke(Stroke::new(1.0, p.success))
+            .rounding(Rounding::same(5.0))
+    } else {
+        egui::Button::new(egui::RichText::new(text).color(p.text))
+            .fill(p.control_bg)
+            .stroke(Stroke::new(1.0, p.border))
+            .rounding(Rounding::same(5.0))
+    };
+    ui.add(btn)
+}
+
+#[allow(dead_code)]
+pub fn secondary_button(ui: &mut egui::Ui, text: &str, p: Palette) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).color(p.text))
+            .fill(p.control_bg)
+            .stroke(Stroke::new(1.0, p.border))
+            .rounding(Rounding::same(5.0)),
+    )
+}
+
+pub fn tab_button(ui: &mut egui::Ui, active: bool, text: &str, p: Palette) -> egui::Response {
+    let text_color = if active { p.accent } else { p.muted_text };
+    let fill = if active { p.card_bg } else { Color32::TRANSPARENT };
+    let resp = ui.add(
+        egui::Button::new(
+            egui::RichText::new(text)
+                .color(text_color)
+                .size(12.5)
+                .strong(),
+        )
+        .fill(fill)
+        .stroke(Stroke::NONE)
+        .rounding(Rounding { nw: 5.0, ne: 5.0, sw: 0.0, se: 0.0 }),
+    );
+    if active {
+        let r = resp.rect;
+        ui.painter().line_segment(
+            [egui::pos2(r.left() + 2.0, r.bottom() - 1.0), egui::pos2(r.right() - 2.0, r.bottom() - 1.0)],
+            Stroke::new(2.0, p.accent),
+        );
+    }
+    resp
+}
+
+pub fn group_label_above(ui: &mut egui::Ui, text: &str, p: Palette) {
+    ui.label(egui::RichText::new(text).size(11.5).strong().color(p.text));
 }

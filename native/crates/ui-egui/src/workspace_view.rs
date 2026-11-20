@@ -286,28 +286,30 @@ pub fn render_workspace_page(
     };
 
     let render_left_panel = |ui: &mut egui::Ui, state: &mut WorkspaceViewState, status_toast: &mut Option<String>| {
-        // 1. 数据
-        theme::card_frame(p).show(ui, |ui| {
-            theme::section_title(ui, "1. 数据", Some(&format!("{} 条曲线", curves.len())), p);
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("打开工作区").clicked() {
+        // 1. 数据 (matches py_vi_p1.png)
+        theme::group_label_above(ui, "1. 数据", p);
+        theme::group_box_frame(p).show(ui, |ui| {
+            ui.columns(2, |cols| {
+                if cols[0].add_sized([cols[0].available_width(), 24.0],
+                    egui::Button::new(egui::RichText::new("打开工作区").color(egui::Color32::WHITE).strong()).fill(p.accent)).clicked()
+                {
                     if let Some(path) = dialogs::open_file("打开曲线工作区", dialogs::WORKSPACE_FILTERS) {
                         runtime.request(Request::Workspace(WorkspaceRequest::Open { path }));
                     }
                 }
-                if ui.button("保存工作区").clicked() {
-                    if let Some(path) = dialogs::save_file("保存曲线工作区", "workspace.vnaworkspace", "vnaworkspace", dialogs::WORKSPACE_FILTERS) {
-                        runtime.request(Request::Workspace(WorkspaceRequest::Save { path }));
-                    }
-                }
-                if ui.button("导入曲线").clicked() {
+                if cols[1].add_sized([cols[1].available_width(), 24.0], egui::Button::new("导入曲线")).clicked() {
                     if let Some(path) = dialogs::open_file("导入曲线", CURVE_FILTERS) {
                         runtime.request(Request::Workspace(WorkspaceRequest::ImportCurve { path }));
                     }
                 }
             });
+            ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| {
+                if ui.button("保存工作区").clicked() {
+                    if let Some(path) = dialogs::save_file("保存曲线工作区", "workspace.vnaworkspace", "vnaworkspace", dialogs::WORKSPACE_FILTERS) {
+                        runtime.request(Request::Workspace(WorkspaceRequest::Save { path }));
+                    }
+                }
                 ui.add_enabled_ui(snapshot.workspace_can_undo, |ui| {
                     if ui.small_button("撤销").clicked() {
                         runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::Undo)));
@@ -344,25 +346,24 @@ pub fn render_workspace_page(
 
         ui.add_space(5.0);
 
-        // 2. 当前选择
-        theme::card_frame(p).show(ui, |ui| {
-            theme::section_title(ui, "2. 当前选择", None, p);
-            ui.add_space(4.0);
+        // 2. 当前选择 (matches py_vi_p1.png)
+        theme::group_label_above(ui, "2. 当前选择", p);
+        theme::group_box_frame(p).show(ui, |ui| {
             egui::Grid::new("ws_slot_select").spacing([6.0, 4.0]).show(ui, |ui| {
-                ui.label("传递率曲线");
+                theme::gray_cell_label(ui, "传递率曲线", p);
                 egui::ComboBox::from_id_source("ws_slot_right")
                     .selected_text(curve_label(state.right_id))
-                    .width(150.0)
+                    .width(142.0)
                     .show_ui(ui, |ui| {
                         for c in curves {
                             ui.selectable_value(&mut state.right_id, Some(c.id), format!("#{} {}", c.id, c.name));
                         }
                     });
                 ui.end_row();
-                ui.label("待换算数据");
+                theme::gray_cell_label(ui, "待换算数据", p);
                 egui::ComboBox::from_id_source("ws_slot_left")
                     .selected_text(curve_label(state.left_id))
-                    .width(150.0)
+                    .width(142.0)
                     .show_ui(ui, |ui| {
                         for c in curves {
                             ui.selectable_value(&mut state.left_id, Some(c.id), format!("#{} {}", c.id, c.name));
@@ -370,91 +371,93 @@ pub fn render_workspace_page(
                     });
                 ui.end_row();
             });
-            ui.checkbox(&mut state.derive_batch, "批量处理勾选的曲线目标");
+            ui.add_space(3.0);
+            ui.checkbox(&mut state.derive_batch, "批量待换算目标");
         });
 
         ui.add_space(5.0);
 
-        // 3. 工作区曲线
-        theme::card_frame(p).show(ui, |ui| {
-            theme::section_title(ui, "3. 工作区曲线", None, p);
-            ui.add_space(4.0);
+        // 3. 工作区曲线 (matches py_vi_p1.png)
+        theme::group_label_above(ui, &format!("3. 工作区曲线 ({})", curves.len()), p);
+        theme::group_box_frame(p).show(ui, |ui| {
             render_dataset_curve_picker(ui, state, snapshot, runtime);
-            egui::ScrollArea::vertical().id_source("ws_curve_list").max_height(180.0).show(ui, |ui| {
-                if curves.is_empty() {
-                    ui.label(egui::RichText::new("工作区为空，可从分析加入或打开文件。").size(11.0).color(p.muted_text));
-                } else {
-                    egui::Grid::new("ws_table").striped(true).spacing([6.0, 4.0]).show(ui, |ui| {
-                        ui.strong("选");
-                        ui.strong("名称");
-                        ui.strong("类型");
-                        ui.strong("点数");
-                        ui.end_row();
-                        for c in curves {
-                            let mut checked = state.selected_ids.contains(&c.id);
-                            if ui.checkbox(&mut checked, "").changed() {
-                                if checked {
-                                    state.selected_ids.insert(c.id);
-                                    if state.left_id.is_none() {
-                                        state.left_id = Some(c.id);
-                                    } else if state.right_id.is_none() && state.left_id != Some(c.id) {
-                                        state.right_id = Some(c.id);
-                                    }
-                                } else {
-                                    state.selected_ids.remove(&c.id);
-                                }
-                            }
-                            ui.label(format!("#{} {}", c.id, c.name));
-                            theme::pill_badge(ui, &format!("{:?}", c.trace), p.accent_soft, p.accent);
-                            ui.label(format!("{}", c.data.axis().len()));
+            theme::white_list_frame(p).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_source("ws_curve_list").max_height(175.0).auto_shrink([false, false]).show(ui, |ui| {
+                    if curves.is_empty() {
+                        ui.label(egui::RichText::new("工作区为空，可从分析加入或打开文件。").size(11.0).color(p.muted_text));
+                    } else {
+                        egui::Grid::new("ws_table").striped(true).spacing([6.0, 4.0]).show(ui, |ui| {
+                            ui.strong("选");
+                            ui.strong("名称");
+                            ui.strong("类型");
+                            ui.strong("点数");
                             ui.end_row();
-                        }
-                    });
+                            for c in curves {
+                                let mut checked = state.selected_ids.contains(&c.id);
+                                if ui.checkbox(&mut checked, "").changed() {
+                                    if checked {
+                                        state.selected_ids.insert(c.id);
+                                        if state.left_id.is_none() {
+                                            state.left_id = Some(c.id);
+                                        } else if state.right_id.is_none() && state.left_id != Some(c.id) {
+                                            state.right_id = Some(c.id);
+                                        }
+                                    } else {
+                                        state.selected_ids.remove(&c.id);
+                                    }
+                                }
+                                ui.label(format!("#{} {}", c.id, c.name));
+                                theme::pill_badge(ui, &format!("{:?}", c.trace), p.accent_soft, p.accent);
+                                ui.label(format!("{}", c.data.axis().len()));
+                                ui.end_row();
+                            }
+                        });
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            let has_sel = !state.selected_ids.is_empty();
+            ui.columns(2, |cols| {
+                if cols[0].add_enabled(has_sel, egui::Button::new("投送上图").min_size(egui::vec2(cols[0].available_width(), 24.0))).clicked() {
+                    runtime.request(Request::Workspace(WorkspaceRequest::Plot {
+                        ids: state.selected_ids.iter().copied().collect(),
+                        slot: PlotSlot::Upper,
+                    }));
+                    *status_toast = Some("已投送到主图窗".into());
+                }
+                if cols[1].add_enabled(has_sel, egui::Button::new(egui::RichText::new("绘制选中").color(egui::Color32::WHITE).strong()).fill(p.accent).min_size(egui::vec2(cols[1].available_width(), 24.0))).clicked() {
+                    runtime.request(Request::Workspace(WorkspaceRequest::Plot {
+                        ids: state.selected_ids.iter().copied().collect(),
+                        slot: PlotSlot::Lower,
+                    }));
                 }
             });
-            ui.horizontal_wrapped(|ui| {
-                if !state.selected_ids.is_empty() {
-                    if ui.small_button("投送上图").clicked() {
-                        runtime.request(Request::Workspace(WorkspaceRequest::Plot {
-                            ids: state.selected_ids.iter().copied().collect(),
-                            slot: PlotSlot::Upper,
-                        }));
-                        *status_toast = Some("已投送到主图窗".into());
-                    }
-                    if ui.small_button("投送下图").clicked() {
-                        runtime.request(Request::Workspace(WorkspaceRequest::Plot {
-                            ids: state.selected_ids.iter().copied().collect(),
-                            slot: PlotSlot::Lower,
-                        }));
-                    }
-                    if theme::danger_button(ui, "删除选中", p).clicked() {
-                        let ids: Vec<_> = state.selected_ids.iter().copied().collect();
-                        state.selected_ids.clear();
-                        runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::Delete { ids })));
-                    }
+            ui.add_space(3.0);
+            if ui.add_enabled(has_sel, egui::Button::new(egui::RichText::new("删除选中").color(egui::Color32::WHITE).strong()).fill(p.danger).min_size(egui::vec2(ui.available_width(), 24.0))).clicked() {
+                let ids: Vec<_> = state.selected_ids.iter().copied().collect();
+                state.selected_ids.clear();
+                runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::Delete { ids })));
+            }
+            if !snapshot.workspace_upper.is_empty() || !snapshot.workspace_lower.is_empty() {
+                if ui.small_button("清投送").clicked() {
+                    runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot: PlotSlot::Upper }));
+                    runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot: PlotSlot::Lower }));
                 }
-                if !snapshot.workspace_upper.is_empty() || !snapshot.workspace_lower.is_empty() {
-                    if ui.small_button("清投送").clicked() {
-                        runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot: PlotSlot::Upper }));
-                        runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot: PlotSlot::Lower }));
-                    }
-                }
-            });
+            }
         });
 
         ui.add_space(5.0);
 
-        // 4. 批量与配方
-        theme::card_frame(p).show(ui, |ui| {
-            theme::section_title(ui, "4. 批量与配方", None, p);
-            ui.add_space(4.0);
+        // 4. 批量与配方 (matches py_vi_p1.png)
+        theme::group_label_above(ui, "4. 批量与配方", p);
+        theme::group_box_frame(p).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("加载配方").clicked() {
                     if let Some(path) = dialogs::open_file("打开派生配方", &[("JSON", "*.json")]) {
                         runtime.request(Request::Workspace(WorkspaceRequest::OpenRecipe { path }));
                     }
                 }
-                if !state.selected_ids.is_empty() && ui.button("导出选中").clicked() {
+                if !state.selected_ids.is_empty() && ui.button("全部导出").clicked() {
                     if let Some(dir) = dialogs::pick_folder("选择曲线导出目录") {
                         runtime.request(Request::Workspace(WorkspaceRequest::ExportCurves {
                             ids: state.selected_ids.iter().copied().collect(),
@@ -487,46 +490,50 @@ pub fn render_workspace_page(
                     }
                 }
             });
+            ui.horizontal(|ui| {
+                theme::gray_cell_label(ui, "输出命名", p);
+                ui.add(egui::TextEdit::singleline(&mut state.op_name).desired_width(ui.available_width().max(80.0)));
+            });
         });
     };
 
     let render_workflow_card = |ui: &mut egui::Ui, state: &mut WorkspaceViewState| {
-        theme::card_frame(p).show(ui, |ui| {
-            theme::section_title(ui, "处理流程", None, p);
-            ui.add_space(4.0);
+        theme::group_label_above(ui, "处理流程", p);
+        theme::group_box_frame(p).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label("传递率:");
-                ui.strong(curve_label(state.right_id));
-                ui.separator();
-                ui.label("方向:");
+                theme::gray_cell_label(ui, "传递率", p);
+                egui::ComboBox::from_id_source("wf_transfer_combo")
+                    .selected_text(curve_label(state.right_id))
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for c in curves {
+                            ui.selectable_value(&mut state.right_id, Some(c.id), format!("#{} {}", c.id, c.name));
+                        }
+                    });
+                theme::gray_cell_label(ui, "方向", p);
                 egui::ComboBox::from_id_source("wf_dir")
                     .selected_text(match state.derive_dir {
                         DeriveDir::BaseToTop => "地基 -> 顶部",
                         DeriveDir::TopToBase => "顶部 -> 地基",
                     })
-                    .width(108.0)
+                    .width(110.0)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut state.derive_dir, DeriveDir::BaseToTop, "地基 -> 顶部");
                         ui.selectable_value(&mut state.derive_dir, DeriveDir::TopToBase, "顶部 -> 地基");
                     });
-                ui.separator();
-                ui.label("待换算:");
-                ui.strong(if state.derive_batch {
-                    format!("批量 {} 条目标", state.selected_ids.len())
-                } else {
-                    curve_label(state.left_id)
-                });
-                if let Some(transfer) = state.right_id {
-                    let targets: Vec<u64> = if state.derive_batch {
-                        state.selected_ids.iter().copied().filter(|&id| id != transfer).collect()
-                    } else {
-                        state.left_id.into_iter().collect()
-                    };
-                    let result = if state.derive_trace == TraceKind::Time { PsdResult::Psd } else { state.derive_result };
-                    let coherence_id = state.coh_id.filter(|_| state.derive_trace == TraceKind::Psd);
-                    let options = state.derivation_options(transfer);
-                    if ui.add_enabled(!snapshot.busy && !targets.is_empty(),
-                        egui::Button::new("计算 / 更新结果").fill(p.accent_soft)).clicked() {
+                let can_run = state.right_id.is_some()
+                    && !snapshot.busy
+                    && (if state.derive_batch { !state.selected_ids.is_empty() } else { state.left_id.is_some() });
+                if ui.add_enabled(can_run, egui::Button::new(egui::RichText::new("计算 / 更新结果").color(egui::Color32::WHITE).strong()).fill(p.accent)).clicked() {
+                    if let Some(transfer) = state.right_id {
+                        let targets: Vec<u64> = if state.derive_batch {
+                            state.selected_ids.iter().copied().filter(|&id| id != transfer).collect()
+                        } else {
+                            state.left_id.into_iter().collect()
+                        };
+                        let result = if state.derive_trace == TraceKind::Time { PsdResult::Psd } else { state.derive_result };
+                        let coherence_id = state.coh_id.filter(|_| state.derive_trace == TraceKind::Psd);
+                        let options = state.derivation_options(transfer);
                         runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::DeriveBatch(BatchDerivation {
                             targets, transfer, name_template: state.op_name.clone(),
                             output_unit: state.op_unit.clone(), trace: state.derive_trace, result,
@@ -535,51 +542,191 @@ pub fn render_workspace_page(
                     }
                 }
             });
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                theme::gray_cell_label(ui, "待换算数据", p);
+                egui::ComboBox::from_id_source("wf_target_combo")
+                    .selected_text(if state.derive_batch {
+                        format!("批量 {} 条目标", state.selected_ids.len())
+                    } else {
+                        curve_label(state.left_id)
+                    })
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for c in curves {
+                            ui.selectable_value(&mut state.left_id, Some(c.id), format!("#{} {}", c.id, c.name));
+                        }
+                    });
+            });
+            ui.add_space(2.0);
+            let dir_txt = match state.derive_dir {
+                DeriveDir::BaseToTop => "地基 -> 顶部",
+                DeriveDir::TopToBase => "顶部 -> 地基",
+            };
+            let verified_count = curves.iter().filter(|c| verification::has_metrics(c)).count();
+            theme::gray_cell_bar(
+                ui,
+                &format!(
+                    "传递率：{}  |  {}  |  目标：{}  |  结果校核：{}",
+                    curve_label(state.right_id),
+                    dir_txt,
+                    curve_label(state.left_id),
+                    if verified_count > 0 { format!("已生成 {verified_count} 条结果") } else { "等待计算".into() }
+                ),
+                p,
+            );
         });
+    };
+
+    let render_center_plots = |ui: &mut egui::Ui, state: &mut WorkspaceViewState, plot_each_h: f32, status_toast: &mut Option<String>| {
+        if state.right_tab == WsRightTab::DbEditor {
+            render_ws_db_editor(ui, state, snapshot, runtime, p, status_toast);
+            return;
+        }
+        // Top plot: 传递率曲线 (matches py_vi_p1.png)
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("传递率曲线").strong().color(p.text));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("曲线 dB 编辑").clicked() {
+                    state.right_tab = WsRightTab::DbEditor;
+                }
+            });
+        });
+        theme::plot_paper_frame(p).show(ui, |ui| {
+            Plot::new("ws_transfer_preview_plot")
+                .height(plot_each_h)
+                .legend(Legend::default())
+                .x_axis_label("频率 (Hz)")
+                .y_axis_label("幅值")
+                .show(ui, |plot_ui| {
+                    if let Some(c) = state.right_id.and_then(|id| curves.iter().find(|c| c.id == id)) {
+                        let d = vna_ui::plot_data::workspace_curve(c, &Default::default());
+                        let pts: Vec<[f64; 2]> = d.x.iter().zip(d.y.iter())
+                            .filter(|(x, y)| x.is_finite() && y.is_finite())
+                            .map(|(&x, &y)| [x, y])
+                            .collect();
+                        plot_ui.line(Line::new(PlotPoints::new(pts)).name(&c.name).color(theme::trace_color(0, p.dark)));
+                    }
+                });
+        });
+
+        ui.add_space(6.0);
+
+        // Bottom plot: 换算图窗 (matches py_vi_p1.png)
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("换算图窗").strong().color(p.text));
+            let res_label = match state.derive_result {
+                PsdResult::Psd => "PSD",
+                PsdResult::Cumulative => "CumPSD",
+                PsdResult::Foundation => "地基振动",
+                PsdResult::ApproximateTime => "近似时域",
+            };
+            egui::ComboBox::from_id_source("ws_result_plot_mode")
+                .selected_text(res_label)
+                .width(104.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.derive_result, PsdResult::Psd, "PSD");
+                    ui.selectable_value(&mut state.derive_result, PsdResult::Cumulative, "CumPSD");
+                    ui.selectable_value(&mut state.derive_result, PsdResult::Foundation, "地基振动");
+                    ui.selectable_value(&mut state.derive_result, PsdResult::ApproximateTime, "近似时域");
+                });
+        });
+        theme::plot_paper_frame(p).show(ui, |ui| {
+            Plot::new("ws_derived_result_plot")
+                .height(plot_each_h)
+                .legend(Legend::default())
+                .x_axis_label("频率 (Hz)")
+                .y_axis_label("幅值")
+                .show(ui, |plot_ui| {
+                    let preview_ids: Vec<u64> = if !snapshot.last_derivation_ids.is_empty() {
+                        snapshot.last_derivation_ids.clone()
+                    } else if !state.selected_ids.is_empty() {
+                        state.selected_ids.iter().copied().collect()
+                    } else {
+                        state.left_id.into_iter().collect()
+                    };
+                    for (idx, id) in preview_ids.iter().enumerate() {
+                        if let Some(c) = curves.iter().find(|c| c.id == *id) {
+                            let d = vna_ui::plot_data::workspace_curve(c, &Default::default());
+                            let pts: Vec<[f64; 2]> = d.x.iter().zip(d.y.iter())
+                                .filter(|(x, y)| x.is_finite() && y.is_finite())
+                                .map(|(&x, &y)| [x, y])
+                                .collect();
+                            plot_ui.line(Line::new(PlotPoints::new(pts)).name(&c.name).color(theme::trace_color(idx, p.dark)));
+                        }
+                    }
+                });
+        });
+    };
+
+    let render_right_accordion = |ui: &mut egui::Ui, state: &mut WorkspaceViewState, status_toast: &mut Option<String>| {
+        // QToolBox-style accordion (matches py_vi_p1.png right panel: 参数 | 曲线编辑 | 结果校核)
+        for (tab, label) in [
+            (WsRightTab::Operations, "参数与运算"),
+            (WsRightTab::DbEditor, "曲线编辑"),
+            (WsRightTab::Verification, "结果校核"),
+        ] {
+            let active = state.right_tab == tab;
+            let bar = egui::Button::new(
+                egui::RichText::new(label)
+                    .strong()
+                    .color(if active { p.accent } else { p.text }),
+            )
+            .fill(if active { p.card_bg } else { p.cell_bg })
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .min_size(egui::vec2(ui.available_width(), 24.0));
+            if ui.add(bar).clicked() {
+                state.right_tab = tab;
+            }
+            if active {
+                theme::group_box_frame(p).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_source(("ws_acc_scroll", label)).max_height(380.0).show(ui, |ui| {
+                        match tab {
+                            WsRightTab::Operations => render_ws_operations(ui, state, snapshot, runtime, p, status_toast),
+                            WsRightTab::DbEditor => {
+                                ui.label(egui::RichText::new("已在中间画布打开图形 dB 控制点编辑器。").size(11.5).color(p.muted_text));
+                                ui.add_space(4.0);
+                                render_ws_operations(ui, state, snapshot, runtime, p, status_toast);
+                            }
+                            WsRightTab::Verification => render_ws_verification(ui, snapshot, p),
+                        }
+                    });
+                });
+            }
+            ui.add_space(3.0);
+        }
     };
 
     let total_w = ui.available_width().max(240.0);
     if total_w >= 860.0 {
-        let left_w = 270.0;
-        let right_w = 300.0;
-        let center_w = (total_w - left_w - right_w - 24.0).max(200.0);
-        let col_h = ui.available_height().clamp(320.0, 960.0);
+        let left_w = 276.0;
+        let right_area_w = (total_w - left_w - 10.0).max(520.0);
+        let col_h = ui.available_height().clamp(360.0, 960.0);
         ui.horizontal_top(|ui| {
+            // Left column: 1.数据 / 2.当前选择 / 3.工作区曲线 / 4.批量与配方
             ui.allocate_ui_with_layout(egui::vec2(left_w, col_h), egui::Layout::top_down(egui::Align::Min), |ui| {
                 egui::ScrollArea::vertical().id_source("ws_left_scroll").show(ui, |ui| {
                     render_left_panel(ui, state, status_toast);
                 });
             });
-            ui.add_space(6.0);
-            ui.allocate_ui_with_layout(egui::vec2(center_w, col_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-                egui::ScrollArea::vertical().id_source("ws_center_scroll").show(ui, |ui| {
-                    render_workflow_card(ui, state);
-                    ui.add_space(6.0);
-                    if state.right_tab == WsRightTab::DbEditor {
-                        render_ws_db_editor(ui, state, snapshot, runtime, p, status_toast);
-                    } else {
-                        render_ws_verification(ui, snapshot, p);
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            ui.allocate_ui_with_layout(egui::vec2(right_w, col_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-                theme::card_frame(p).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut state.right_tab, WsRightTab::Operations, "参数与运算");
-                        ui.selectable_value(&mut state.right_tab, WsRightTab::DbEditor, "曲线 dB 编辑");
-                        ui.selectable_value(&mut state.right_tab, WsRightTab::Verification, "结果校核");
+            ui.add_space(8.0);
+            // Right area: full-width top 处理流程 card + bottom (2 stacked plots | QToolBox accordion)
+            ui.allocate_ui_with_layout(egui::vec2(right_area_w, col_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                render_workflow_card(ui, state);
+                ui.add_space(6.0);
+                let rem_h = ui.available_height().max(240.0);
+                let toolbox_w = 270.0;
+                let plots_w = (right_area_w - toolbox_w - 10.0).max(220.0);
+                let plot_each_h = ((rem_h - 80.0) * 0.5).clamp(120.0, 320.0);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(plots_w, rem_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        egui::ScrollArea::vertical().id_source("ws_center_plots_scroll").show(ui, |ui| {
+                            render_center_plots(ui, state, plot_each_h, status_toast);
+                        });
                     });
-                    ui.separator();
-                    egui::ScrollArea::vertical().id_source("ws_toolbox_scroll").show(ui, |ui| {
-                        match state.right_tab {
-                            WsRightTab::Operations => render_ws_operations(ui, state, snapshot, runtime, p, status_toast),
-                            WsRightTab::DbEditor => {
-                                ui.label(egui::RichText::new("已在中间画布打开图形 dB 控制点编辑器。").size(11.5).color(p.muted_text));
-                                render_ws_operations(ui, state, snapshot, runtime, p, status_toast);
-                            }
-                            WsRightTab::Verification => render_ws_verification(ui, snapshot, p),
-                        }
+                    ui.add_space(8.0);
+                    ui.allocate_ui_with_layout(egui::vec2(toolbox_w, rem_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        render_right_accordion(ui, state, status_toast);
                     });
                 });
             });
@@ -592,19 +739,9 @@ pub fn render_workspace_page(
             cols[1].vertical(|ui| {
                 render_workflow_card(ui, state);
                 ui.add_space(6.0);
-                theme::card_frame(p).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut state.right_tab, WsRightTab::Operations, "参数与运算");
-                        ui.selectable_value(&mut state.right_tab, WsRightTab::DbEditor, "图形 dB 控制点编辑");
-                        ui.selectable_value(&mut state.right_tab, WsRightTab::Verification, "派生结果校核");
-                    });
-                    ui.separator();
-                    match state.right_tab {
-                        WsRightTab::Operations => render_ws_operations(ui, state, snapshot, runtime, p, status_toast),
-                        WsRightTab::DbEditor => render_ws_db_editor(ui, state, snapshot, runtime, p, status_toast),
-                        WsRightTab::Verification => render_ws_verification(ui, snapshot, p),
-                    }
-                });
+                render_center_plots(ui, state, 160.0, status_toast);
+                ui.add_space(6.0);
+                render_right_accordion(ui, state, status_toast);
             });
         });
     }
