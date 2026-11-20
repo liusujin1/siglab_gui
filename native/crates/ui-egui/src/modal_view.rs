@@ -32,6 +32,13 @@ pub enum ModalVisualTab {
     Reconstruction,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ModalLeftTab {
+    Control,
+    Points,
+    Lines,
+}
+
 #[derive(Clone)]
 pub struct ModalRow {
     pub enabled: bool,
@@ -50,6 +57,9 @@ pub struct ModalViewState {
     pub selected_mode: usize,
     pub checked_modes_for_delete: BTreeSet<usize>,
     pub selected_pole_indices: BTreeSet<usize>,
+    pub left_tab: ModalLeftTab,
+    pub right_top_tab: ModalVisualTab,
+    pub split_right_view: bool,
     pub visual_tab: ModalVisualTab,
     pub recon_channel: usize,
     pub recon_phase: bool,
@@ -94,6 +104,9 @@ impl Default for ModalViewState {
             selected_mode: 0,
             checked_modes_for_delete: BTreeSet::new(),
             selected_pole_indices: BTreeSet::new(),
+            left_tab: ModalLeftTab::Control,
+            right_top_tab: ModalVisualTab::Reconstruction,
+            split_right_view: true,
             visual_tab: ModalVisualTab::Shape3D,
             recon_channel: 0,
             recon_phase: false,
@@ -1168,279 +1181,360 @@ pub fn render_modal_page(
     p: Palette,
     status_toast: &mut Option<String>,
 ) {
-    if snapshot.busy {
-        ui.horizontal_wrapped(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        if snapshot.busy {
             ui.spinner();
             ui.label(&snapshot.status);
             if ui.button("取消").clicked() {
                 runtime.request(Request::Stop);
             }
-        });
-    }
-    if state.fit_stale && snapshot.modal_result.is_some() {
-        ui.colored_label(p.warning, "历史识别结果仅供比较，请重新识别后导出。");
-    }
-    ui.columns(2, |cols| {
-        // LEFT COLUMN
-        cols[0].vertical(|ui| {
+            ui.separator();
+        }
+        if state.fit_stale && snapshot.modal_result.is_some() {
+            ui.colored_label(p.warning, "历史识别结果仅供比较，请重新识别后导出。");
+            ui.separator();
+        }
+        ui.label(egui::RichText::new("模态布局:").size(11.5).color(p.muted_text));
+        ui.selectable_value(&mut state.split_right_view, true, "四区分栏");
+        ui.selectable_value(&mut state.split_right_view, false, "单区标签");
+    });
+
+    let total_w = ui.available_width().max(120.0);
+    let avail_h = ui.available_height().max(80.0);
+    let left_w = (total_w * 0.42).clamp(140.0, 450.0).min(total_w * 0.48);
+
+    ui.horizontal_top(|ui| {
+        // LEFT PANE (MATLAB Zone 1 Top: 控制区/测点表/连线表 + Zone 2 Bottom: 频率区与识别结果)
+        ui.allocate_ui_with_layout(egui::vec2(left_w, avail_h), egui::Layout::top_down(egui::Align::Min), |ui| {
             egui::ScrollArea::both().id_source("modal_left_scroll")
-                .max_width(ui.available_width()).max_height(ui.available_height())
+                .max_width(left_w).max_height(avail_h)
                 .auto_shrink([false, false]).show(ui, |ui| {
+                // Zone 1: 控制区 | 测点表 | 连线表
                 theme::card_frame(p).show(ui, |ui| {
-                    theme::section_title(ui, "模态输入与测点映射", None, p);
-                    ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.add_enabled(!snapshot.busy, egui::Button::new("从工作区载入 FRF").fill(p.accent_soft)).clicked() {
-                            let count = state.load_from_workspace(snapshot);
-                            *status_toast = Some(if count > 0 {
-                                format!("已从曲线工作区载入 {count} 条复数 FRF")
-                            } else {
-                                "当前曲线工作区没有复数 FRF，可先在分析页加入 FRF 或体验演示振型".into()
-                            });
-                        }
-                        if ui.add_enabled(!snapshot.busy, egui::Button::new("加载 3D 演示振型")).clicked() {
-                            state.load_demo_plate();
-                            state.fit_stale = true;
-                            state.candidates_stale = true;
-                            state.local_stale = true;
-                            *status_toast = Some("已加载 5×3 悬臂板复数模态演示".into());
-                        }
-                        if ui.add_enabled(!snapshot.busy, egui::Button::new("导入 PointMap")).clicked() {
-                            if let Some(path) = dialogs::open_file("导入测点映射", &[("CSV/Excel (*.csv;*.xlsx)", "*.csv;*.xlsx")]) {
-                                *status_toast = Some(match state.load_mapping(&path, snapshot) {
-                                    Ok((mapped, geometry)) => format!("已绑定 {mapped} 条 FRF，保留 {geometry} 个骨架测点"),
-                                    Err(error) => format!("导入 PointMap 失败：{error}"),
-                                });
-                            }
-                        }
-                        if (!state.rows.is_empty() || !state.geometry_points.is_empty()) && ui.button("导出 PointMap").clicked() {
-                            if let Some(path) = dialogs::save_file("导出测点映射", "point_map.csv", "csv", &[("CSV (*.csv)", "*.csv"), ("Excel (*.xlsx)", "*.xlsx")]) {
-                                let (ms, inc) = state.measurements();
-                                let res = point_map::from_measurements(&ms, &inc).and_then(|mut rows| {
-                                    rows.extend(state.geometry_points.iter().cloned());
-                                    point_map::save(&path, &rows)
-                                });
-                                *status_toast = Some(match res {
-                                    Ok(()) => format!("已导出 PointMap：{}", path.display()),
-                                    Err(e) => format!("导出失败：{e}"),
-                                });
-                            }
-                        }
-                        if ui.button("导入 .vnamodal").clicked() {
-                            if let Some(path) = dialogs::open_file("打开模态会话", dialogs::MODAL_FILTERS) {
-                                runtime.request(Request::LoadModalSession { path });
-                            }
-                        }
-                        if ui.add_enabled(!snapshot.busy && (!state.rows.is_empty() || !state.geometry_points.is_empty()),
-                            egui::Button::new("保存 .vnamodal")).clicked() {
-                            if let Some(path) = dialogs::save_file("保存模态会话", "modal-session.vnamodal", "vnamodal", dialogs::MODAL_FILTERS) {
-                                if let Some(draft) = state.for_project() {
-                                    runtime.request(Request::SaveModalSession { path, draft, lines: state.lines.clone() });
-                                }
-                            }
-                        }
-                        if ui.add_enabled(!snapshot.busy && !state.fit_stale && snapshot.modal_result.as_ref().is_some_and(|result| !result.modes.is_empty()),
-                            egui::Button::new("导出汇总 CSV")).clicked() {
-                            if let Some(path) = dialogs::save_file("导出模态汇总", "modal_summary.csv", "csv", dialogs::CSV_FILTERS) {
-                                runtime.request(Request::SaveModalResult { path });
-                            }
-                        }
+                        ui.selectable_value(&mut state.left_tab, ModalLeftTab::Control, "控制区");
+                        ui.selectable_value(&mut state.left_tab, ModalLeftTab::Points, format!("测点表 ({})", state.rows.len() + state.geometry_points.len()));
+                        ui.selectable_value(&mut state.left_tab, ModalLeftTab::Lines, format!("连线表 ({})", state.lines.len()));
                     });
+                    ui.separator();
 
-                    ui.add_space(6.0);
-                    theme::soft_panel_frame(p).show(ui, |ui| {
-                        ui.set_enabled(!snapshot.busy);
-                        let band_before = (state.settings.minimum_hz, state.settings.maximum_hz);
-                        let order_before = (state.settings.maximum_order, state.settings.stable_orders);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("频段 Hz:");
-                            ui.add(egui::DragValue::new(&mut state.settings.minimum_hz).speed(0.5).clamp_range(0.0..=50000.0).prefix("起 "));
-                            ui.add(egui::DragValue::new(&mut state.settings.maximum_hz).speed(1.0).clamp_range(0.0..=50000.0).prefix("止 "));
-                            ui.label("最大阶次:");
-                            let mut order = state.settings.maximum_order as i32;
-                            if ui.add(egui::DragValue::new(&mut order).speed(2.0).clamp_range(6..=80)).changed() {
-                                state.settings.maximum_order = ((order / 2) * 2).clamp(6, 80) as usize;
-                            }
-                            ui.label("稳定阶:");
-                            ui.add(egui::DragValue::new(&mut state.settings.stable_orders).clamp_range(3..=40));
-                        });
-                        if band_before != (state.settings.minimum_hz, state.settings.maximum_hz) {
-                            state.mark_input_changed();
-                        } else if order_before != (state.settings.maximum_order, state.settings.stable_orders) {
-                            state.mark_fit_changed();
-                        }
-                        ui.horizontal_wrapped(|ui| render_fit_settings(ui, state));
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            let enabled = !state.rows.is_empty() && !snapshot.busy;
-                            ui.add_enabled_ui(enabled, |ui| {
-                                if theme::primary_button(ui, "执行联合识别", p).clicked() {
-                                    match state.active_modal_request() {
-                                        Some(request) => state.pending_identification = Some(request),
-                                        None => *status_toast = Some("选定的驱动点必须包含在启用的测点中".into()),
-                                    }
-                                }
-                                let method = state.candidate_settings.method;
-                                egui::ComboBox::from_id_source("cand_method")
-                                    .width(86.0)
-                                    .selected_text(match state.candidate_settings.method {
-                                        CandidateMethod::Cmif => "CMIF",
-                                        CandidateMethod::Prominence => "突出度",
-                                        CandidateMethod::Segmented => "分频段极点",
-                                        CandidateMethod::Consensus => "共识搜索",
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut state.candidate_settings.method, CandidateMethod::Cmif, "CMIF");
-                                        ui.selectable_value(&mut state.candidate_settings.method, CandidateMethod::Prominence, "突出度");
-                                        ui.selectable_value(&mut state.candidate_settings.method, CandidateMethod::Segmented, "分频段极点");
-                                        ui.selectable_value(&mut state.candidate_settings.method, CandidateMethod::Consensus, "共识搜索");
-                                    });
-                                if method != state.candidate_settings.method { state.candidates_stale = true; }
-                                if ui.button("候选搜索").clicked() {
-                                    let request = state.candidate_request();
-                                    if !request.curves.is_empty() {
-                                        runtime.request(Request::ModalCandidates { request });
-                                    }
-                                }
-                            });
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("目标频率 Hz:");
-                            let mut frequency = state.target_freq_hz;
-                            if ui.add(egui::DragValue::new(&mut frequency).speed(0.5).clamp_range(0.05..=50000.0)).changed() {
-                                state.set_target_frequency(frequency);
-                            }
-                            ui.add_enabled_ui(!state.rows.is_empty() && !snapshot.busy, |ui| {
-                                if ui.button("局部单模态拟合").clicked() {
-                                    if let Some(req) = state.active_modal_request() {
-                                        runtime.request(Request::ModalLocal {
-                                            request: req,
-                                            frequency: state.target_freq_hz,
-                                        });
+                    match state.left_tab {
+                        ModalLeftTab::Control => {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.add_enabled(!snapshot.busy, egui::Button::new("从工作区载入 FRF").fill(p.accent_soft)).clicked() {
+                                    let count = state.load_from_workspace(snapshot);
+                                    *status_toast = Some(if count > 0 {
+                                        format!("已从曲线工作区载入 {count} 条复数 FRF")
                                     } else {
-                                        *status_toast = Some("选定的驱动点必须包含在启用的测点中".into());
+                                        "当前曲线工作区没有复数 FRF，可先在分析页加入 FRF 或体验演示振型".into()
+                                    });
+                                }
+                                if ui.add_enabled(!snapshot.busy, egui::Button::new("加载 3D 演示振型")).clicked() {
+                                    state.load_demo_plate();
+                                    state.fit_stale = true;
+                                    state.candidates_stale = true;
+                                    state.local_stale = true;
+                                    *status_toast = Some("已加载 5×3 悬臂板复数模态演示".into());
+                                }
+                                if ui.add_enabled(!snapshot.busy, egui::Button::new("导入 PointMap")).clicked() {
+                                    if let Some(path) = dialogs::open_file("导入测点映射", &[("CSV/Excel (*.csv;*.xlsx)", "*.csv;*.xlsx")]) {
+                                        *status_toast = Some(match state.load_mapping(&path, snapshot) {
+                                            Ok((mapped, geometry)) => format!("已绑定 {mapped} 条 FRF，保留 {geometry} 个骨架测点"),
+                                            Err(error) => format!("导入 PointMap 失败：{error}"),
+                                        });
                                     }
                                 }
-                                if ui.button("单频点振型预览").clicked() {
-                                    let (ms, inc) = state.measurements();
-                                    let geometry = state.geometry().filter_map(|(point, coordinates, enabled)|
-                                        enabled.then_some((point, coordinates)));
-                                    let preview = Shape::from_frequency(&ms, &inc, state.target_freq_hz, geometry, &state.lines);
-                                    match preview {
-                                        Ok((s, base_scale)) => {
-                                            state.single_frequency = Some(SingleFrequencyPreview {
-                                                shape: s.clone(), requested_frequency_hz: state.target_freq_hz, base_scale,
-                                                historical_fit: None,
-                                            });
-                                            state.preview_result = None;
-                                            state.camera = Camera::fit_animation(&s, state.display_amplitude());
-                                            state.has_mode_camera = true;
-                                            state.preview_shape = Some(s);
-                                            state.showing_skeleton = false;
-                                            state.visual_tab = ModalVisualTab::Shape3D;
-                                            *status_toast = Some(format!("已生成 {:.2} Hz 单频点振型预览", state.target_freq_hz));
+                                if (!state.rows.is_empty() || !state.geometry_points.is_empty()) && ui.button("导出 PointMap").clicked() {
+                                    if let Some(path) = dialogs::save_file("导出测点映射", "point_map.csv", "csv", &[("CSV (*.csv)", "*.csv"), ("Excel (*.xlsx)", "*.xlsx")]) {
+                                        let (ms, inc) = state.measurements();
+                                        let res = point_map::from_measurements(&ms, &inc).and_then(|mut rows| {
+                                            rows.extend(state.geometry_points.iter().cloned());
+                                            point_map::save(&path, &rows)
+                                        });
+                                        *status_toast = Some(match res {
+                                            Ok(()) => format!("已导出 PointMap：{}", path.display()),
+                                            Err(e) => format!("导出失败：{e}"),
+                                        });
+                                    }
+                                }
+                                if ui.button("导入 .vnamodal").clicked() {
+                                    if let Some(path) = dialogs::open_file("打开模态会话", dialogs::MODAL_FILTERS) {
+                                        runtime.request(Request::LoadModalSession { path });
+                                    }
+                                }
+                                if ui.add_enabled(!snapshot.busy && (!state.rows.is_empty() || !state.geometry_points.is_empty()),
+                                    egui::Button::new("保存 .vnamodal")).clicked() {
+                                    if let Some(path) = dialogs::save_file("保存模态会话", "modal-session.vnamodal", "vnamodal", dialogs::MODAL_FILTERS) {
+                                        if let Some(draft) = state.for_project() {
+                                            runtime.request(Request::SaveModalSession { path, draft, lines: state.lines.clone() });
                                         }
-                                        Err(e) => *status_toast = Some(format!("单频点预览失败：{e}")),
+                                    }
+                                }
+                                if ui.add_enabled(!snapshot.busy && !state.fit_stale && snapshot.modal_result.as_ref().is_some_and(|result| !result.modes.is_empty()),
+                                    egui::Button::new("导出汇总 CSV")).clicked() {
+                                    if let Some(path) = dialogs::save_file("导出模态汇总", "modal_summary.csv", "csv", dialogs::CSV_FILTERS) {
+                                        runtime.request(Request::SaveModalResult { path });
                                     }
                                 }
                             });
-                        });
-                    });
-
-                    ui.add_space(6.0);
-                    let mut geometry_edited = false;
-                    let mut input_edited = false;
-                    let mut candidate_edited = false;
-                    egui::ScrollArea::both().id_source("modal_rows_scroll").max_height(210.0).show(ui, |ui| {
-                        ui.set_enabled(!snapshot.busy);
-                        if state.rows.is_empty() && state.geometry_points.is_empty() {
-                            ui.label(egui::RichText::new("尚未载入测点 FRF。请先载入工作区复数 FRF，或点击「加载 3D 演示振型」。").color(p.muted_text));
-                        } else {
-                            egui::Grid::new("modal_rows_grid").striped(true).spacing([6.0, 4.0]).show(ui, |ui| {
-                                ui.strong("启");
-                                ui.strong("驱");
-                                ui.strong("测点");
-                                ui.strong("轴");
-                                ui.strong("X");
-                                ui.strong("Y");
-                                ui.strong("Z");
-                                ui.strong("响应单位");
-                                ui.strong("力单位");
-                                ui.strong("力方向");
-                                ui.strong("响应系数");
-                                ui.strong("力系数");
-                                ui.end_row();
-                                for (i, row) in state.rows.iter_mut().enumerate() {
-                                    let m = &mut row.measurement;
-                                    let enabled_changed = ui.checkbox(&mut row.enabled, "").changed();
-                                    geometry_edited |= enabled_changed;
-                                    candidate_edited |= enabled_changed;
-                                    ui.add_enabled_ui(row.enabled, |ui| {
-                                        input_edited |= ui.radio_value(&mut state.driving_index, i, "").changed();
-                                    });
-                                    let point = ui.add(egui::TextEdit::singleline(&mut m.point).desired_width(48.0))
-                                        .on_hover_text(&m.label);
-                                    geometry_edited |= point.changed();
-                                    let axis = m.axis;
-                                    egui::ComboBox::from_id_source(("modal_ax", i))
-                                        .width(42.0)
-                                        .selected_text(["X", "Y", "Z"][m.axis.min(2)])
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(&mut m.axis, 0, "X");
-                                            ui.selectable_value(&mut m.axis, 1, "Y");
-                                            ui.selectable_value(&mut m.axis, 2, "Z");
-                                        });
-                                    input_edited |= axis != m.axis;
-                                    for coordinate in &mut m.coordinates {
-                                        geometry_edited |= ui.add(egui::DragValue::new(coordinate).speed(0.1).max_decimals(2)).changed();
+                            ui.add_space(4.0);
+                            theme::soft_panel_frame(p).show(ui, |ui| {
+                                ui.set_enabled(!snapshot.busy);
+                                let order_before = (state.settings.maximum_order, state.settings.stable_orders);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("最大阶次:");
+                                    let mut order = state.settings.maximum_order as i32;
+                                    if ui.add(egui::DragValue::new(&mut order).speed(2.0).clamp_range(6..=80)).changed() {
+                                        state.settings.maximum_order = ((order / 2) * 2).clamp(6, 80) as usize;
                                     }
-                                    input_edited |= ui.add(egui::TextEdit::singleline(&mut m.response_unit).desired_width(64.0)).changed();
-                                    input_edited |= ui.add(egui::TextEdit::singleline(&mut m.force_unit).desired_width(42.0)).changed();
-                                    let force_axis = m.force_axis;
-                                    egui::ComboBox::from_id_source(("modal_force_ax", i))
-                                        .selected_text(m.force_axis.and_then(|axis| ["X", "Y", "Z"].get(axis).copied()).unwrap_or("未确认"))
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(&mut m.force_axis, None, "未确认");
-                                            for (axis, label) in ["X", "Y", "Z"].into_iter().enumerate() {
-                                                ui.selectable_value(&mut m.force_axis, Some(axis), label);
+                                    ui.label("稳定阶:");
+                                    ui.add(egui::DragValue::new(&mut state.settings.stable_orders).clamp_range(3..=40));
+                                });
+                                if order_before != (state.settings.maximum_order, state.settings.stable_orders) {
+                                    state.mark_fit_changed();
+                                }
+                                ui.horizontal_wrapped(|ui| render_fit_settings(ui, state));
+                            });
+                        }
+                        ModalLeftTab::Points => {
+                            let mut geometry_edited = false;
+                            let mut input_edited = false;
+                            let mut candidate_edited = false;
+                            egui::ScrollArea::both().id_source("modal_rows_scroll").max_height(240.0).show(ui, |ui| {
+                                ui.set_enabled(!snapshot.busy);
+                                if state.rows.is_empty() && state.geometry_points.is_empty() {
+                                    ui.label(egui::RichText::new("尚未载入测点 FRF。请先在「控制区」载入工作区复数 FRF，或点击「加载 3D 演示振型」。").color(p.muted_text));
+                                } else {
+                                    egui::Grid::new("modal_rows_grid").striped(true).spacing([6.0, 4.0]).show(ui, |ui| {
+                                        ui.strong("启");
+                                        ui.strong("驱");
+                                        ui.strong("测点");
+                                        ui.strong("轴");
+                                        ui.strong("X");
+                                        ui.strong("Y");
+                                        ui.strong("Z");
+                                        ui.strong("响应单位");
+                                        ui.strong("力单位");
+                                        ui.strong("力方向");
+                                        ui.strong("响应系数");
+                                        ui.strong("力系数");
+                                        ui.end_row();
+                                        for (i, row) in state.rows.iter_mut().enumerate() {
+                                            let m = &mut row.measurement;
+                                            let enabled_changed = ui.checkbox(&mut row.enabled, "").changed();
+                                            geometry_edited |= enabled_changed;
+                                            candidate_edited |= enabled_changed;
+                                            ui.add_enabled_ui(row.enabled, |ui| {
+                                                input_edited |= ui.radio_value(&mut state.driving_index, i, "").changed();
+                                            });
+                                            let point = ui.add(egui::TextEdit::singleline(&mut m.point).desired_width(48.0))
+                                                .on_hover_text(&m.label);
+                                            geometry_edited |= point.changed();
+                                            let axis = m.axis;
+                                            egui::ComboBox::from_id_source(("modal_ax", i))
+                                                .width(42.0)
+                                                .selected_text(["X", "Y", "Z"][m.axis.min(2)])
+                                                .show_ui(ui, |ui| {
+                                                    ui.selectable_value(&mut m.axis, 0, "X");
+                                                    ui.selectable_value(&mut m.axis, 1, "Y");
+                                                    ui.selectable_value(&mut m.axis, 2, "Z");
+                                                });
+                                            input_edited |= axis != m.axis;
+                                            for coordinate in &mut m.coordinates {
+                                                geometry_edited |= ui.add(egui::DragValue::new(coordinate).speed(0.1).max_decimals(2)).changed();
+                                            }
+                                            input_edited |= ui.add(egui::TextEdit::singleline(&mut m.response_unit).desired_width(64.0)).changed();
+                                            input_edited |= ui.add(egui::TextEdit::singleline(&mut m.force_unit).desired_width(42.0)).changed();
+                                            let force_axis = m.force_axis;
+                                            egui::ComboBox::from_id_source(("modal_force_ax", i))
+                                                .selected_text(m.force_axis.and_then(|axis| ["X", "Y", "Z"].get(axis).copied()).unwrap_or("未确认"))
+                                                .show_ui(ui, |ui| {
+                                                    ui.selectable_value(&mut m.force_axis, None, "未确认");
+                                                    for (axis, label) in ["X", "Y", "Z"].into_iter().enumerate() {
+                                                        ui.selectable_value(&mut m.force_axis, Some(axis), label);
+                                                    }
+                                                });
+                                            input_edited |= force_axis != m.force_axis;
+                                            candidate_edited |= ui.add(egui::DragValue::new(&mut m.response_factor).speed(0.01)).changed();
+                                            candidate_edited |= ui.add(egui::DragValue::new(&mut m.force_factor).speed(0.01)).changed();
+                                            ui.end_row();
+                                        }
+                                        for row in &mut state.geometry_points {
+                                            geometry_edited |= ui.checkbox(&mut row.enabled, "").changed();
+                                            ui.label("");
+                                            geometry_edited |= ui.add(egui::TextEdit::singleline(&mut row.point).desired_width(48.0)).changed();
+                                            ui.label("骨架");
+                                            for coordinate in &mut row.coordinates {
+                                                geometry_edited |= ui.add(egui::DragValue::new(coordinate).speed(0.1).max_decimals(2)).changed();
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                                }
+                            });
+                            if geometry_edited || input_edited || candidate_edited {
+                                let previous_candidates = state.candidates_stale;
+                                state.mark_input_changed();
+                                state.candidates_stale = previous_candidates || candidate_edited;
+                                if geometry_edited { state.rebuild_skeleton(false); }
+                            }
+                        }
+                        ModalLeftTab::Lines => {
+                            let mut lines_changed = false;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut state.edge_a).desired_width(48.0).hint_text("P1"));
+                                ui.label("—");
+                                ui.add(egui::TextEdit::singleline(&mut state.edge_b).desired_width(48.0).hint_text("P2"));
+                                if ui.button("添加").clicked() {
+                                    let a = state.edge_a.trim();
+                                    let b = state.edge_b.trim();
+                                    let has_point = |name: &str| state.rows.iter().any(|row| row.measurement.point.eq_ignore_ascii_case(name))
+                                        || state.geometry_points.iter().any(|row| row.point.eq_ignore_ascii_case(name));
+                                    if a.eq_ignore_ascii_case(b) || !has_point(a) || !has_point(b) {
+                                        *status_toast = Some("请选择两个不同的已有测点".into());
+                                    } else if !state.lines.iter().any(|[x, y]|
+                                        (a.eq_ignore_ascii_case(x) && b.eq_ignore_ascii_case(y))
+                                            || (a.eq_ignore_ascii_case(y) && b.eq_ignore_ascii_case(x))) {
+                                        state.lines.push([a.into(), b.into()]);
+                                        lines_changed = true;
+                                    }
+                                    state.rebuild_skeleton(false);
+                                }
+                                if ui.small_button("自动连线").clicked() {
+                                    state.rebuild_skeleton(true);
+                                    lines_changed = true;
+                                }
+                                if !state.lines.is_empty() && ui.small_button("清空").clicked() {
+                                    state.lines.clear();
+                                    state.rebuild_skeleton(false);
+                                    lines_changed = true;
+                                }
+                            });
+                            ui.add_space(4.0);
+                            let mut remove_idx = None;
+                            egui::ScrollArea::vertical().id_source("modal_lines_scroll").max_height(180.0).show(ui, |ui| {
+                                if state.lines.is_empty() {
+                                    ui.label(egui::RichText::new("暂无骨架连线，可点击「自动连线」或手动添加。").color(p.muted_text));
+                                } else {
+                                    for (idx, [a, b]) in state.lines.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            ui.label(format!("{}. {a} — {b}", idx + 1));
+                                            if ui.small_button("删").clicked() {
+                                                remove_idx = Some(idx);
                                             }
                                         });
-                                    input_edited |= force_axis != m.force_axis;
-                                    candidate_edited |= ui.add(egui::DragValue::new(&mut m.response_factor).speed(0.01)).changed();
-                                    candidate_edited |= ui.add(egui::DragValue::new(&mut m.force_factor).speed(0.01)).changed();
-                                    ui.end_row();
-                                }
-                                for row in &mut state.geometry_points {
-                                    geometry_edited |= ui.checkbox(&mut row.enabled, "").changed();
-                                    ui.label("");
-                                    geometry_edited |= ui.add(egui::TextEdit::singleline(&mut row.point).desired_width(48.0)).changed();
-                                    ui.label("骨架");
-                                    for coordinate in &mut row.coordinates {
-                                        geometry_edited |= ui.add(egui::DragValue::new(coordinate).speed(0.1).max_decimals(2)).changed();
                                     }
-                                    ui.end_row();
                                 }
                             });
+                            if let Some(idx) = remove_idx {
+                                state.lines.remove(idx);
+                                state.rebuild_skeleton(false);
+                                lines_changed = true;
+                            }
+                            if lines_changed {
+                                state.refresh_preview_lines(snapshot);
+                            }
                         }
-                    });
-                    if geometry_edited || input_edited || candidate_edited {
-                        let previous_candidates = state.candidates_stale;
-                        state.mark_input_changed();
-                        state.candidates_stale = previous_candidates || candidate_edited;
-                        if geometry_edited { state.rebuild_skeleton(false); }
                     }
                 });
 
-                // Candidate search results (when present)
-                if let Some(cands) = &snapshot.modal_candidates {
-                    ui.add_space(8.0);
-                    theme::card_frame(p).show(ui, |ui| {
-                        theme::section_title(ui, &format!("候选模态（{}）", cands.candidates.len()), None, p);
+                ui.add_space(6.0);
+
+                // Zone 2: 频率区 (Band + Candidate + Local + Joint Identification + Results)
+                theme::card_frame(p).show(ui, |ui| {
+                    theme::section_title(ui, "频率区与模态识别", None, p);
+                    ui.add_space(4.0);
+                    ui.set_enabled(!snapshot.busy);
+                    let band_before = (state.settings.minimum_hz, state.settings.maximum_hz);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("频段 Hz:");
+                        ui.add(egui::DragValue::new(&mut state.settings.minimum_hz).speed(0.5).clamp_range(0.0..=50000.0).prefix("起 "));
+                        ui.add(egui::DragValue::new(&mut state.settings.maximum_hz).speed(1.0).clamp_range(0.0..=50000.0).prefix("止 "));
+                    });
+                    if band_before != (state.settings.minimum_hz, state.settings.maximum_hz) {
+                        state.mark_input_changed();
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let enabled = !state.rows.is_empty() && !snapshot.busy;
+                        ui.add_enabled_ui(enabled, |ui| {
+                            if theme::primary_button(ui, "执行联合识别", p).clicked() {
+                                match state.active_modal_request() {
+                                    Some(request) => state.pending_identification = Some(request),
+                                    None => *status_toast = Some("选定的驱动点必须包含在启用的测点中".into()),
+                                }
+                            }
+                            let method = state.candidate_settings.method;
+                            egui::ComboBox::from_id_source("cand_method")
+                                .width(84.0)
+                                .selected_text(match state.candidate_settings.method {
+                                    CandidateMethod::Cmif => "CMIF",
+                                    CandidateMethod::Prominence => "突出度",
+                                    CandidateMethod::Segmented => "分频段极点",
+                                    CandidateMethod::Consensus => "共识搜索",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut state.candidate_settings.method, CandidateMethod::Cmif, "CMIF");
+                                    ui.selectable_value(&mut state.candidate_settings.method, CandidateMethod::Prominence, "突出度");
+                                    ui.selectable_value(&mut state.candidate_settings.method, CandidateMethod::Segmented, "分频段极点");
+                                    ui.selectable_value(&mut state.candidate_settings.method, CandidateMethod::Consensus, "共识搜索");
+                                });
+                            if method != state.candidate_settings.method { state.candidates_stale = true; }
+                            if ui.button("候选搜索").clicked() {
+                                let request = state.candidate_request();
+                                if !request.curves.is_empty() {
+                                    runtime.request(Request::ModalCandidates { request });
+                                }
+                            }
+                        });
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("目标频率 Hz:");
+                        let mut frequency = state.target_freq_hz;
+                        if ui.add(egui::DragValue::new(&mut frequency).speed(0.5).clamp_range(0.05..=50000.0)).changed() {
+                            state.set_target_frequency(frequency);
+                        }
+                        ui.add_enabled_ui(!state.rows.is_empty() && !snapshot.busy, |ui| {
+                            if ui.button("局部单模态拟合").clicked() {
+                                if let Some(req) = state.active_modal_request() {
+                                    runtime.request(Request::ModalLocal {
+                                        request: req,
+                                        frequency: state.target_freq_hz,
+                                    });
+                                } else {
+                                    *status_toast = Some("选定的驱动点必须包含在启用的测点中".into());
+                                }
+                            }
+                            if ui.button("单频点振型预览").clicked() {
+                                let (ms, inc) = state.measurements();
+                                let geometry = state.geometry().filter_map(|(point, coordinates, enabled)|
+                                    enabled.then_some((point, coordinates)));
+                                let preview = Shape::from_frequency(&ms, &inc, state.target_freq_hz, geometry, &state.lines);
+                                match preview {
+                                    Ok((s, base_scale)) => {
+                                        state.single_frequency = Some(SingleFrequencyPreview {
+                                            shape: s.clone(), requested_frequency_hz: state.target_freq_hz, base_scale,
+                                            historical_fit: None,
+                                        });
+                                        state.preview_result = None;
+                                        state.camera = Camera::fit_animation(&s, state.display_amplitude());
+                                        state.has_mode_camera = true;
+                                        state.preview_shape = Some(s);
+                                        state.showing_skeleton = false;
+                                        state.visual_tab = ModalVisualTab::Shape3D;
+                                        *status_toast = Some(format!("已生成 {:.2} Hz 单频点振型预览", state.target_freq_hz));
+                                    }
+                                    Err(e) => *status_toast = Some(format!("单频点预览失败：{e}")),
+                                }
+                            }
+                        });
+                    });
+
+                    if let Some(cands) = &snapshot.modal_candidates {
+                        ui.separator();
+                        ui.label(egui::RichText::new(format!("候选模态（{}）", cands.candidates.len())).strong());
                         if state.candidates_stale || cands.stale {
                             ui.colored_label(p.warning, "历史候选仅供比较，请重新搜索后拟合。");
                         }
-                        ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             for c in &cands.candidates {
                                 let txt = format!("{:.2} Hz ({:.1})", c.frequency_hz, c.score);
@@ -1450,10 +1544,10 @@ pub fn render_modal_page(
                                 }
                             }
                         });
-                    });
-                }
+                    }
+                });
 
-                ui.add_space(8.0);
+                ui.add_space(6.0);
 
                 // Identified modes table with multi-delete refit
                 theme::card_frame(p).show(ui, |ui| {
@@ -1482,13 +1576,13 @@ pub fn render_modal_page(
                         if res.modes.is_empty() {
                             ui.label(egui::RichText::new("未识别到满足条件的稳定模态").color(p.muted_text));
                         } else {
-                            egui::ScrollArea::vertical().id_source("modal_result_scroll").max_height(210.0).show(ui, |ui| {
-                                egui::Grid::new("modal_modes_grid").striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
+                            egui::ScrollArea::vertical().id_source("modal_result_scroll").max_height(200.0).show(ui, |ui| {
+                                egui::Grid::new("modal_modes_grid").striped(true).spacing([6.0, 4.0]).show(ui, |ui| {
                                     ui.strong("删");
                                     ui.strong("#");
-                                    ui.strong("频率(Hz)");
-                                    ui.strong("阻尼(%)");
-                                    ui.strong("质量(kg)");
+                                    ui.strong("频率");
+                                    ui.strong("阻尼");
+                                    ui.strong("质量");
                                     ui.strong("误差");
                                     ui.strong("状态");
                                     ui.end_row();
@@ -1532,142 +1626,138 @@ pub fn render_modal_page(
             });
         });
 
-        // RIGHT COLUMN: 4-tab Visual Viewport (3D Shape | Stability | AutoMAC | Reconstruction)
-        cols[1].vertical(|ui| {
-            egui::ScrollArea::both().id_source("modal_plot_scroll")
-                .max_width(ui.available_width()).max_height(ui.available_height())
-                .auto_shrink([false, false]).show(ui, |ui| {
-            theme::card_frame(p).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut state.visual_tab, ModalVisualTab::Shape3D, "3D 振型视口");
-                    ui.selectable_value(&mut state.visual_tab, ModalVisualTab::Stability, "稳定图");
-                    ui.selectable_value(&mut state.visual_tab, ModalVisualTab::AutoMac, "AutoMAC 热力图");
-                    ui.selectable_value(&mut state.visual_tab, ModalVisualTab::Reconstruction, "实测 vs 重构 FRF");
-                });
-                ui.separator();
+        ui.separator();
 
-                match state.visual_tab {
-                    ModalVisualTab::Shape3D => {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.add_enabled_ui(state.skeleton.is_some(), |ui| {
-                                ui.selectable_value(&mut state.showing_skeleton, true, "测点骨架");
-                            });
-                            ui.add_enabled_ui(state.preview_shape.is_some(), |ui| {
-                                ui.selectable_value(&mut state.showing_skeleton, false, "振型");
-                            });
+        // RIGHT PANE (MATLAB Zone 3 Top: FRF/Stability/AutoMAC + Zone 4 Bottom: 3D Shape Preview)
+        let right_w = ui.available_width().max(100.0);
+        ui.allocate_ui_with_layout(egui::vec2(right_w, avail_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+            egui::ScrollArea::both().id_source("modal_right_scroll")
+                .max_width(right_w).max_height(avail_h)
+                .auto_shrink([false, false]).show(ui, |ui| {
+            let render_3d_box = |ui: &mut egui::Ui, state: &mut ModalViewState, height: f32| {
+                theme::card_frame(p).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("3D 预览区").strong().color(p.accent));
+                        ui.separator();
+                        ui.add_enabled_ui(state.skeleton.is_some(), |ui| {
+                            ui.selectable_value(&mut state.showing_skeleton, true, "测点骨架图");
                         });
-                        if !state.showing_skeleton && state.preview_shape.is_some() {
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button(if state.playing { "暂停动画" } else { "播放动画" }).clicked() {
-                                    state.playing = !state.playing;
-                                }
-                                ui.add(egui::Slider::new(&mut state.amplitude, 0.1..=20.).text("幅值倍率").fixed_decimals(1));
-                                ui.add(egui::Slider::new(&mut state.speed, 0.2..=2.5).text("速度").fixed_decimals(1));
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                let mut deg = state.phase.to_degrees();
-                                if ui.add(egui::Slider::new(&mut deg, 0.0..=360.0).text("相位°").fixed_decimals(0)).changed() {
-                                    state.phase = deg.to_radians();
-                                    state.playing = false;
-                                }
-                                ui.checkbox(&mut state.show_undeformed, "原骨架");
-                            });
-                        }
+                        ui.add_enabled_ui(state.preview_shape.is_some(), |ui| {
+                            ui.selectable_value(&mut state.showing_skeleton, false, "振型预览");
+                        });
+                        ui.separator();
                         ui.checkbox(&mut state.show_labels, "测点号");
-                        ui.horizontal_wrapped(|ui| {
-                            let has_shape = if state.showing_skeleton { state.skeleton.is_some() } else { state.preview_shape.is_some() };
-                            if ui.add_enabled(!snapshot.busy && has_shape, egui::Button::new("导出 BMP")).clicked() {
-                                if let Some(path) = dialogs::save_file("导出模态图像", "modal-shape.bmp", "bmp", &[("BMP (*.bmp)", "*.bmp")]) {
+                        let has_shape = if state.showing_skeleton { state.skeleton.is_some() } else { state.preview_shape.is_some() };
+                        if ui.add_enabled(!snapshot.busy && has_shape, egui::Button::new("导出 BMP")).clicked() {
+                            if let Some(path) = dialogs::save_file("导出模态图像", "modal-shape.bmp", "bmp", &[("BMP (*.bmp)", "*.bmp")]) {
+                                if let Some(scene) = state.export_scene() {
+                                    runtime.request(Request::ExportModalShape { path, scene, phase: state.phase, gif_frames: None });
+                                }
+                            }
+                        }
+                        if !state.showing_skeleton && state.preview_shape.is_some() {
+                            ui.add(egui::DragValue::new(&mut state.gif_frames).clamp_range(8..=96).suffix(" 帧"));
+                            if ui.add_enabled(!snapshot.busy, egui::Button::new("导出 GIF")).clicked() {
+                                if let Some(path) = dialogs::save_file("导出振型动画", "modal-shape.gif", "gif", &[("GIF (*.gif)", "*.gif")]) {
                                     if let Some(scene) = state.export_scene() {
-                                        runtime.request(Request::ExportModalShape { path, scene, phase: state.phase, gif_frames: None });
+                                        runtime.request(Request::ExportModalShape {
+                                            path, scene, phase: state.phase, gif_frames: Some(state.gif_frames),
+                                        });
                                     }
                                 }
                             }
-                            if !state.showing_skeleton && state.preview_shape.is_some() {
-                                ui.add(egui::DragValue::new(&mut state.gif_frames).clamp_range(8..=96).suffix(" 帧"));
-                                if ui.add_enabled(!snapshot.busy, egui::Button::new("导出 GIF")).clicked() {
-                                    if let Some(path) = dialogs::save_file("导出振型动画", "modal-shape.gif", "gif", &[("GIF (*.gif)", "*.gif")]) {
-                                        if let Some(scene) = state.export_scene() {
-                                            runtime.request(Request::ExportModalShape {
-                                                path, scene, phase: state.phase, gif_frames: Some(state.gif_frames),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        });
+                        }
+                    });
+                    if !state.showing_skeleton && state.preview_shape.is_some() {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("视角:").color(p.muted_text));
-                            let mut lines_changed = false;
-                            for (label, azimuth, elevation) in [
-                                ("等轴测", -38., 26.), ("XY", 0., 89.), ("XZ", 0., 0.), ("YZ", -90., 0.),
-                            ] {
-                                if ui.small_button(label).clicked() {
-                                    let camera = state.camera_mut();
-                                    camera.azimuth = azimuth;
-                                    camera.elevation = elevation;
-                                }
+                            if ui.button(if state.playing { "暂停动画" } else { "播放动画" }).clicked() {
+                                state.playing = !state.playing;
                             }
-                            if ui.small_button("自适应").clicked() {
-                                if state.showing_skeleton {
-                                    state.skeleton_camera = state.skeleton.as_ref().map(Camera::fit);
-                                } else if let Some(s) = &state.preview_shape {
-                                    state.camera = Camera::fit_animation(s, state.display_amplitude());
-                                }
+                            ui.add(egui::Slider::new(&mut state.amplitude, 0.1..=20.).text("幅值").fixed_decimals(1));
+                            ui.add(egui::Slider::new(&mut state.speed, 0.2..=2.5).text("速度").fixed_decimals(1));
+                            let mut deg = state.phase.to_degrees();
+                            if ui.add(egui::Slider::new(&mut deg, 0.0..=360.0).text("相位°").fixed_decimals(0)).changed() {
+                                state.phase = deg.to_radians();
+                                state.playing = false;
                             }
-                            ui.separator();
-                            if ui.small_button("补齐自动连线").clicked() {
-                                state.rebuild_skeleton(true);
-                                lines_changed = true;
-                            }
-                            if !state.lines.is_empty() && ui.small_button("清连线").clicked() {
-                                state.lines.clear();
-                                state.rebuild_skeleton(false);
-                                lines_changed = true;
-                            }
-                            ui.menu_button("+ 手工连线", |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.add(egui::TextEdit::singleline(&mut state.edge_a).desired_width(50.0).hint_text("P1"));
-                                    ui.label("—");
-                                    ui.add(egui::TextEdit::singleline(&mut state.edge_b).desired_width(50.0).hint_text("P2"));
-                                    if ui.button("添加").clicked() {
-                                        let a = state.edge_a.trim();
-                                        let b = state.edge_b.trim();
-                                        let has_point = |name: &str| state.rows.iter().any(|row| row.measurement.point.eq_ignore_ascii_case(name))
-                                            || state.geometry_points.iter().any(|row| row.point.eq_ignore_ascii_case(name));
-                                        if a.eq_ignore_ascii_case(b) || !has_point(a) || !has_point(b) {
-                                            *status_toast = Some("请选择两个不同的已有测点".into());
-                                        } else if !state.lines.iter().any(|[x, y]|
-                                            (a.eq_ignore_ascii_case(x) && b.eq_ignore_ascii_case(y))
-                                                || (a.eq_ignore_ascii_case(y) && b.eq_ignore_ascii_case(x))) {
-                                            state.lines.push([a.into(), b.into()]);
-                                            lines_changed = true;
-                                        }
-                                        state.rebuild_skeleton(false);
-                                        ui.close_menu();
-                                    }
-                                });
-                            });
-                            if lines_changed { state.refresh_preview_lines(snapshot); }
+                            ui.checkbox(&mut state.show_undeformed, "原骨架");
                         });
-                        ui.add_space(6.0);
-                        let avail = ui.available_height().max(100.0);
-                        render_3d_canvas(ui, state, p, avail);
                     }
-                    ModalVisualTab::Stability => {
-                        let avail = ui.available_height().max(100.0);
-                        render_stability_diagram(ui, state, snapshot, p, avail);
-                    }
-                    ModalVisualTab::AutoMac => {
-                        let avail = ui.available_height().max(100.0);
-                        render_automac_heatmap(ui, snapshot, p, avail);
-                    }
-                    ModalVisualTab::Reconstruction => {
-                        let avail = ui.available_height().max(100.0);
-                        render_reconstruction_plot(ui, state, snapshot, runtime, p, avail);
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("视角:").color(p.muted_text));
+                        for (label, azimuth, elevation) in [
+                            ("等轴测", -38., 26.), ("XY", 0., 89.), ("XZ", 0., 0.), ("YZ", -90., 0.),
+                        ] {
+                            if ui.small_button(label).clicked() {
+                                let camera = state.camera_mut();
+                                camera.azimuth = azimuth;
+                                camera.elevation = elevation;
+                            }
+                        }
+                        if ui.small_button("自适应").clicked() {
+                            if state.showing_skeleton {
+                                state.skeleton_camera = state.skeleton.as_ref().map(Camera::fit);
+                            } else if let Some(s) = &state.preview_shape {
+                                state.camera = Camera::fit_animation(s, state.display_amplitude());
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let canvas_h = (height - 84.0).max(100.0);
+                    render_3d_canvas(ui, state, p, canvas_h);
+                });
+            };
+
+            if state.split_right_view {
+                if state.right_top_tab == ModalVisualTab::Shape3D {
+                    state.right_top_tab = ModalVisualTab::Reconstruction;
                 }
-            });
+                let top_h = (avail_h * 0.44).clamp(130.0, 340.0);
+                let bot_h = (avail_h - top_h - 14.0).max(150.0);
+                theme::card_frame(p).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut state.right_top_tab, ModalVisualTab::Reconstruction, "实测 vs 重构 FRF");
+                        ui.selectable_value(&mut state.right_top_tab, ModalVisualTab::Stability, "稳定图");
+                        ui.selectable_value(&mut state.right_top_tab, ModalVisualTab::AutoMac, "AutoMAC 热力图");
+                    });
+                    ui.separator();
+                    let plot_h = (top_h - 46.0).max(90.0);
+                    match state.right_top_tab {
+                        ModalVisualTab::Stability => render_stability_diagram(ui, state, snapshot, p, plot_h),
+                        ModalVisualTab::AutoMac => render_automac_heatmap(ui, snapshot, p, plot_h),
+                        ModalVisualTab::Reconstruction | ModalVisualTab::Shape3D => {
+                            render_reconstruction_plot(ui, state, snapshot, runtime, p, plot_h);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                render_3d_box(ui, state, bot_h);
+            } else {
+                theme::card_frame(p).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut state.visual_tab, ModalVisualTab::Shape3D, "3D 振型视口");
+                        ui.selectable_value(&mut state.visual_tab, ModalVisualTab::Reconstruction, "实测 vs 重构 FRF");
+                        ui.selectable_value(&mut state.visual_tab, ModalVisualTab::Stability, "稳定图");
+                        ui.selectable_value(&mut state.visual_tab, ModalVisualTab::AutoMac, "AutoMAC 热力图");
+                    });
+                    ui.separator();
+                    match state.visual_tab {
+                        ModalVisualTab::Shape3D => {
+                            let h = (avail_h - 48.0).max(150.0);
+                            render_3d_box(ui, state, h);
+                        }
+                        ModalVisualTab::Stability => {
+                            render_stability_diagram(ui, state, snapshot, p, (avail_h - 56.0).max(120.0));
+                        }
+                        ModalVisualTab::AutoMac => {
+                            render_automac_heatmap(ui, snapshot, p, (avail_h - 56.0).max(120.0));
+                        }
+                        ModalVisualTab::Reconstruction => {
+                            render_reconstruction_plot(ui, state, snapshot, runtime, p, (avail_h - 56.0).max(120.0));
+                        }
+                    }
+                });
+            }
             });
         });
     });
