@@ -1812,6 +1812,7 @@ pub fn render_modal_page(
             egui::ScrollArea::both().id_source("modal_right_scroll")
                 .max_width(right_w).max_height(avail_h)
                 .auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(right_w - ui.spacing().scroll.allocated_width());
             let render_3d_box = |ui: &mut egui::Ui, state: &mut ModalViewState, height: f32| {
                 theme::card_frame(p).show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -1852,10 +1853,22 @@ pub fn render_modal_page(
                             if ui.button(if state.playing { "暂停动画" } else { "播放动画" }).clicked() {
                                 state.playing = !state.playing;
                             }
-                            ui.add(egui::Slider::new(&mut state.amplitude, 0.1..=20.).text("幅值").fixed_decimals(1));
-                            ui.add(egui::Slider::new(&mut state.speed, 0.2..=2.5).text("速度").fixed_decimals(1));
+                            for (label, value, range) in [
+                                ("幅值", &mut state.amplitude, 0.1..=20.),
+                                ("速度", &mut state.speed, 0.2..=2.5),
+                            ] {
+                                ui.horizontal(|ui| {
+                                    ui.label(label);
+                                    ui.add(egui::DragValue::new(value).speed(0.05).clamp_range(range).fixed_decimals(1));
+                                });
+                            }
                             let mut deg = state.phase.to_degrees();
-                            if ui.add(egui::Slider::new(&mut deg, 0.0..=360.0).text("相位°").fixed_decimals(0)).changed() {
+                            let changed = ui.horizontal(|ui| {
+                                ui.label("相位");
+                                ui.add(egui::DragValue::new(&mut deg).speed(1.).clamp_range(0.0..=360.0)
+                                    .fixed_decimals(0).suffix("°")).changed()
+                            }).inner;
+                            if changed {
                                 state.phase = deg.to_radians();
                                 state.playing = false;
                             }
