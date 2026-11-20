@@ -198,83 +198,205 @@ pub fn render_workspace_page(
     } else {
         state.recipe = None;
     }
-    // Top action bar
-    theme::card_frame(p).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            theme::section_title(
-                ui,
-                "曲线工作区",
-                Some(&format!("共 {} 条曲线", snapshot.workspace.curves.len())),
-                p,
-            );
-            ui.separator();
-            ui.add_enabled_ui(snapshot.workspace_can_undo, |ui| {
-                if ui.button("撤销").clicked() {
-                    runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::Undo)));
+    let curves = &snapshot.workspace.curves;
+    let curve_label = |id: Option<u64>| -> String {
+        id.and_then(|id| curves.iter().find(|c| c.id == id))
+            .map_or("(未选择)".into(), |c| format!("#{} {}", c.id, c.name))
+    };
+
+    let render_left_panel = |ui: &mut egui::Ui, state: &mut WorkspaceViewState, status_toast: &mut Option<String>| {
+        // 1. 数据
+        theme::card_frame(p).show(ui, |ui| {
+            theme::section_title(ui, "1. 数据", Some(&format!("{} 条曲线", curves.len())), p);
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("打开工作区").clicked() {
+                    if let Some(path) = dialogs::open_file("打开曲线工作区", dialogs::WORKSPACE_FILTERS) {
+                        runtime.request(Request::Workspace(WorkspaceRequest::Open { path }));
+                    }
                 }
-            });
-            ui.add_enabled_ui(snapshot.workspace_can_redo, |ui| {
-                if ui.button("重做").clicked() {
-                    runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::Redo)));
+                if ui.button("保存工作区").clicked() {
+                    if let Some(path) = dialogs::save_file("保存曲线工作区", "workspace.vnaworkspace", "vnaworkspace", dialogs::WORKSPACE_FILTERS) {
+                        runtime.request(Request::Workspace(WorkspaceRequest::Save { path }));
+                    }
                 }
-            });
-            if ui.button("打开工作区").clicked() {
-                if let Some(path) = dialogs::open_file("打开曲线工作区", dialogs::WORKSPACE_FILTERS) {
-                    runtime.request(Request::Workspace(WorkspaceRequest::Open { path }));
-                }
-            }
-            if ui.button("保存工作区").clicked() {
-                if let Some(path) = dialogs::save_file("保存曲线工作区", "workspace.vnaworkspace", "vnaworkspace", dialogs::WORKSPACE_FILTERS) {
-                    runtime.request(Request::Workspace(WorkspaceRequest::Save { path }));
-                }
-            }
-            if ui.button("打开派生配方").clicked() {
-                if let Some(path) = dialogs::open_file("打开派生配方", &[("JSON", "*.json")]) {
-                    runtime.request(Request::Workspace(WorkspaceRequest::OpenRecipe { path }));
-                }
-            }
-            if ui.button("导入曲线 CSV").clicked() {
-                if let Some(path) = dialogs::open_file("导入曲线", dialogs::CSV_FILTERS) {
-                    runtime.request(Request::Workspace(WorkspaceRequest::ImportCurve { path }));
-                }
-            }
-            ui.menu_button("+ VC 加速度 PSD", |ui| {
-                for level in vc::LEVELS {
-                    if ui.button(level.name()).clicked() {
-                        let psd = level.acceleration_psd();
-                        let curve = WorkspaceCurve {
-                            id: 0,
-                            name: format!("{} 加速度 PSD", level.name()),
-                            trace: TraceKind::Psd,
-                            unit: "(m/s^2)^2/Hz".into(),
-                            data: CurveData::real(psd),
-                            provenance: Provenance {
-                                description: format!("{} 标准参考加速度 PSD", level.name()),
-                                ..Default::default()
-                            },
-                            nonpositive_clipped: false,
-                        };
-                        runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::Add { curve })));
-                        ui.close_menu();
+                if ui.button("导入 CSV").clicked() {
+                    if let Some(path) = dialogs::open_file("导入曲线", dialogs::CSV_FILTERS) {
+                        runtime.request(Request::Workspace(WorkspaceRequest::ImportCurve { path }));
                     }
                 }
             });
-            if !state.selected_ids.is_empty() {
-                if theme::primary_button(ui, "投送到上图", p).clicked() {
-                    runtime.request(Request::Workspace(WorkspaceRequest::Plot {
-                        ids: state.selected_ids.iter().copied().collect(),
-                        slot: PlotSlot::Upper,
-                    }));
-                    *status_toast = Some("已将选中曲线投送到「振动与频谱」上图".into());
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(snapshot.workspace_can_undo, |ui| {
+                    if ui.small_button("撤销").clicked() {
+                        runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::Undo)));
+                    }
+                });
+                ui.add_enabled_ui(snapshot.workspace_can_redo, |ui| {
+                    if ui.small_button("重做").clicked() {
+                        runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::Redo)));
+                    }
+                });
+                ui.menu_button("+ VC PSD", |ui| {
+                    for level in vc::LEVELS {
+                        if ui.button(level.name()).clicked() {
+                            let psd = level.acceleration_psd();
+                            let curve = WorkspaceCurve {
+                                id: 0,
+                                name: format!("{} 加速度 PSD", level.name()),
+                                trace: TraceKind::Psd,
+                                unit: "(m/s^2)^2/Hz".into(),
+                                data: CurveData::real(psd),
+                                provenance: Provenance {
+                                    description: format!("{} 标准参考加速度 PSD", level.name()),
+                                    ..Default::default()
+                                },
+                                nonpositive_clipped: false,
+                            };
+                            runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::Add { curve })));
+                            ui.close_menu();
+                        }
+                    }
+                });
+            });
+        });
+
+        ui.add_space(5.0);
+
+        // 2. 当前选择
+        theme::card_frame(p).show(ui, |ui| {
+            theme::section_title(ui, "2. 当前选择", None, p);
+            ui.add_space(4.0);
+            egui::Grid::new("ws_slot_select").spacing([6.0, 4.0]).show(ui, |ui| {
+                ui.label("传递率曲线");
+                egui::ComboBox::from_id_source("ws_slot_right")
+                    .selected_text(curve_label(state.right_id))
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for c in curves {
+                            ui.selectable_value(&mut state.right_id, Some(c.id), format!("#{} {}", c.id, c.name));
+                        }
+                    });
+                ui.end_row();
+                ui.label("待换算数据");
+                egui::ComboBox::from_id_source("ws_slot_left")
+                    .selected_text(curve_label(state.left_id))
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for c in curves {
+                            ui.selectable_value(&mut state.left_id, Some(c.id), format!("#{} {}", c.id, c.name));
+                        }
+                    });
+                ui.end_row();
+            });
+            ui.checkbox(&mut state.derive_batch, "批量处理勾选的曲线目标");
+        });
+
+        ui.add_space(5.0);
+
+        // 3. 工作区曲线
+        theme::card_frame(p).show(ui, |ui| {
+            theme::section_title(ui, "3. 工作区曲线", None, p);
+            ui.add_space(4.0);
+            if let Some(analysis) = &snapshot.analysis {
+                ui.horizontal_wrapped(|ui| {
+                    let ch_name = analysis.channels.get(state.add_channel).map_or("通道", |c| c.name.as_str());
+                    egui::ComboBox::from_id_source("ws_add_ch").selected_text(ch_name).width(78.0).show_ui(ui, |ui| {
+                        for (idx, ch) in analysis.channels.iter().enumerate() {
+                            ui.selectable_value(&mut state.add_channel, idx, &ch.name);
+                        }
+                    });
+                    egui::ComboBox::from_id_source("ws_add_tr").selected_text(format!("{:?}", state.add_trace)).width(74.0).show_ui(ui, |ui| {
+                        for &(kind, label) in crate::plot::ALL_TRACES {
+                            if kind != TraceKind::Xy {
+                                ui.selectable_value(&mut state.add_trace, kind, label);
+                            }
+                        }
+                    });
+                    if ui.small_button("+ 加入").clicked() {
+                        runtime.request(Request::Workspace(WorkspaceRequest::AddAnalysis {
+                            channel: state.add_channel.min(analysis.channels.len().saturating_sub(1)),
+                            trace: state.add_trace,
+                        }));
+                    }
+                });
+                ui.separator();
+            }
+            egui::ScrollArea::vertical().id_source("ws_curve_list").max_height(180.0).show(ui, |ui| {
+                if curves.is_empty() {
+                    ui.label(egui::RichText::new("工作区为空，可从分析加入或打开文件。").size(11.0).color(p.muted_text));
+                } else {
+                    egui::Grid::new("ws_table").striped(true).spacing([6.0, 4.0]).show(ui, |ui| {
+                        ui.strong("选");
+                        ui.strong("名称");
+                        ui.strong("类型");
+                        ui.strong("点数");
+                        ui.end_row();
+                        for c in curves {
+                            let mut checked = state.selected_ids.contains(&c.id);
+                            if ui.checkbox(&mut checked, "").changed() {
+                                if checked {
+                                    state.selected_ids.insert(c.id);
+                                    if state.left_id.is_none() {
+                                        state.left_id = Some(c.id);
+                                    } else if state.right_id.is_none() && state.left_id != Some(c.id) {
+                                        state.right_id = Some(c.id);
+                                    }
+                                } else {
+                                    state.selected_ids.remove(&c.id);
+                                }
+                            }
+                            ui.label(format!("#{} {}", c.id, c.name));
+                            theme::pill_badge(ui, &format!("{:?}", c.trace), p.accent_soft, p.accent);
+                            ui.label(format!("{}", c.data.axis().len()));
+                            ui.end_row();
+                        }
+                    });
                 }
-                if ui.button("投送到下图").clicked() {
-                    runtime.request(Request::Workspace(WorkspaceRequest::Plot {
-                        ids: state.selected_ids.iter().copied().collect(),
-                        slot: PlotSlot::Lower,
-                    }));
-                    *status_toast = Some("已将选中曲线投送到「振动与频谱」下图".into());
+            });
+            ui.horizontal_wrapped(|ui| {
+                if !state.selected_ids.is_empty() {
+                    if ui.small_button("投送上图").clicked() {
+                        runtime.request(Request::Workspace(WorkspaceRequest::Plot {
+                            ids: state.selected_ids.iter().copied().collect(),
+                            slot: PlotSlot::Upper,
+                        }));
+                        *status_toast = Some("已投送到主图窗".into());
+                    }
+                    if ui.small_button("投送下图").clicked() {
+                        runtime.request(Request::Workspace(WorkspaceRequest::Plot {
+                            ids: state.selected_ids.iter().copied().collect(),
+                            slot: PlotSlot::Lower,
+                        }));
+                    }
+                    if theme::danger_button(ui, "删除选中", p).clicked() {
+                        let ids: Vec<_> = state.selected_ids.iter().copied().collect();
+                        state.selected_ids.clear();
+                        runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::Delete { ids })));
+                    }
                 }
-                if ui.button("批量导出 CSV").clicked() {
+                if !snapshot.workspace_upper.is_empty() || !snapshot.workspace_lower.is_empty() {
+                    if ui.small_button("清投送").clicked() {
+                        runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot: PlotSlot::Upper }));
+                        runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot: PlotSlot::Lower }));
+                    }
+                }
+            });
+        });
+
+        ui.add_space(5.0);
+
+        // 4. 批量与配方
+        theme::card_frame(p).show(ui, |ui| {
+            theme::section_title(ui, "4. 批量与配方", None, p);
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("加载配方").clicked() {
+                    if let Some(path) = dialogs::open_file("打开派生配方", &[("JSON", "*.json")]) {
+                        runtime.request(Request::Workspace(WorkspaceRequest::OpenRecipe { path }));
+                    }
+                }
+                if !state.selected_ids.is_empty() && ui.button("导出选中").clicked() {
                     if let Some(dir) = dialogs::pick_folder("选择曲线导出目录") {
                         runtime.request(Request::Workspace(WorkspaceRequest::ExportCurves {
                             ids: state.selected_ids.iter().copied().collect(),
@@ -282,130 +404,137 @@ pub fn render_workspace_page(
                         }));
                     }
                 }
-                if theme::danger_button(ui, "删除选中", p).clicked() {
-                    let ids: Vec<_> = state.selected_ids.iter().copied().collect();
-                    state.selected_ids.clear();
-                    runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::Delete { ids })));
+                if !snapshot.last_derivation_ids.is_empty()
+                    && ui.add_enabled(!snapshot.busy, egui::Button::new("导出最近派生")).clicked()
+                {
+                    if let Some(directory) = dialogs::pick_folder("选择派生结果导出目录") {
+                        runtime.request(Request::Workspace(WorkspaceRequest::ExportCurves {
+                            ids: snapshot.last_derivation_ids.clone(), directory,
+                        }));
+                    }
                 }
-            }
-            if !snapshot.last_derivation_ids.is_empty()
-                && ui.add_enabled(!snapshot.busy, egui::Button::new("导出最近派生结果")).clicked()
-            {
-                if let Some(directory) = dialogs::pick_folder("选择派生结果导出目录") {
-                    runtime.request(Request::Workspace(WorkspaceRequest::ExportCurves {
-                        ids: snapshot.last_derivation_ids.clone(), directory,
-                    }));
-                }
-            }
-            if !snapshot.workspace_upper.is_empty() || !snapshot.workspace_lower.is_empty() {
-                if ui.small_button("清除主图投送").clicked() {
-                    runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot: PlotSlot::Upper }));
-                    runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot: PlotSlot::Lower }));
-                }
-            }
+            });
         });
-    });
+    };
 
-    ui.add_space(8.0);
-
-    ui.columns(2, |cols| {
-        // Left: Curve table
-        cols[0].vertical(|ui| {
-            theme::card_frame(p).show(ui, |ui| {
-                if let Some(analysis) = &snapshot.analysis {
-                    theme::soft_panel_frame(p).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong("从当前分析加入:");
-                            let ch_name = analysis
-                                .channels
-                                .get(state.add_channel)
-                                .map_or("通道", |c| c.name.as_str());
-                            egui::ComboBox::from_id_source("ws_add_ch")
-                                .selected_text(ch_name)
-                                .width(100.0)
-                                .show_ui(ui, |ui| {
-                                    for (idx, ch) in analysis.channels.iter().enumerate() {
-                                        ui.selectable_value(&mut state.add_channel, idx, &ch.name);
-                                    }
-                                });
-                            egui::ComboBox::from_id_source("ws_add_tr")
-                                .selected_text(format!("{:?}", state.add_trace))
-                                .width(110.0)
-                                .show_ui(ui, |ui| {
-                                    for &(kind, label) in crate::plot::ALL_TRACES {
-                                        if kind != TraceKind::Xy {
-                                            ui.selectable_value(&mut state.add_trace, kind, label);
-                                        }
-                                    }
-                                });
-                            if theme::primary_button(ui, "+ 加入工作区", p).clicked() {
-                                runtime.request(Request::Workspace(WorkspaceRequest::AddAnalysis {
-                                    channel: state.add_channel.min(analysis.channels.len().saturating_sub(1)),
-                                    trace: state.add_trace,
-                                }));
-                            }
-                        });
+    let render_workflow_card = |ui: &mut egui::Ui, state: &mut WorkspaceViewState| {
+        theme::card_frame(p).show(ui, |ui| {
+            theme::section_title(ui, "处理流程", None, p);
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("传递率:");
+                ui.strong(curve_label(state.right_id));
+                ui.separator();
+                ui.label("方向:");
+                egui::ComboBox::from_id_source("wf_dir")
+                    .selected_text(match state.derive_dir {
+                        DeriveDir::BaseToTop => "地基 -> 顶部",
+                        DeriveDir::TopToBase => "顶部 -> 地基",
+                    })
+                    .width(108.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut state.derive_dir, DeriveDir::BaseToTop, "地基 -> 顶部");
+                        ui.selectable_value(&mut state.derive_dir, DeriveDir::TopToBase, "顶部 -> 地基");
                     });
-                    ui.add_space(6.0);
-                }
-
-                egui::ScrollArea::vertical().id_source("ws_curve_list").max_height(490.0).show(ui, |ui| {
-                    if snapshot.workspace.curves.is_empty() {
-                        ui.label(egui::RichText::new("工作区为空。可在上方将当前分析通道或 VC 参考加入工作区，或打开 .vnaworkspace / .vna 文件。").color(p.muted_text));
+                ui.separator();
+                ui.label("待换算:");
+                ui.strong(if state.derive_batch {
+                    format!("批量 {} 条目标", state.selected_ids.len())
+                } else {
+                    curve_label(state.left_id)
+                });
+                if let Some(transfer) = state.right_id {
+                    let targets: Vec<u64> = if state.derive_batch {
+                        state.selected_ids.iter().copied().filter(|&id| id != transfer).collect()
                     } else {
-                        egui::Grid::new("ws_table").striped(true).spacing([8.0, 5.0]).show(ui, |ui| {
-                            ui.strong("选");
-                            ui.strong("ID");
-                            ui.strong("名称");
-                            ui.strong("类型");
-                            ui.strong("单位");
-                            ui.strong("点数");
-                            ui.end_row();
-                            for c in &snapshot.workspace.curves {
-                                let mut checked = state.selected_ids.contains(&c.id);
-                                if ui.checkbox(&mut checked, "").changed() {
-                                    if checked {
-                                        state.selected_ids.insert(c.id);
-                                        if state.left_id.is_none() {
-                                            state.left_id = Some(c.id);
-                                        } else if state.right_id.is_none() && state.left_id != Some(c.id) {
-                                            state.right_id = Some(c.id);
-                                        }
-                                    } else {
-                                        state.selected_ids.remove(&c.id);
-                                    }
-                                }
-                                ui.label(format!("#{}", c.id));
-                                ui.label(&c.name);
-                                theme::pill_badge(ui, &format!("{:?}", c.trace), p.accent_soft, p.accent);
-                                ui.label(if c.unit.is_empty() { "-" } else { &c.unit });
-                                ui.label(format!("{}", c.data.axis().len()));
-                                ui.end_row();
+                        state.left_id.into_iter().collect()
+                    };
+                    let result = if state.derive_trace == TraceKind::Time { PsdResult::Psd } else { state.derive_result };
+                    let coherence_id = state.coh_id.filter(|_| state.derive_trace == TraceKind::Psd);
+                    let options = state.derivation_options(transfer);
+                    if ui.add_enabled(!snapshot.busy && !targets.is_empty(),
+                        egui::Button::new("计算 / 更新结果").fill(p.accent_soft)).clicked() {
+                        runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::DeriveBatch(BatchDerivation {
+                            targets, transfer, name_template: state.op_name.clone(),
+                            output_unit: state.op_unit.clone(), trace: state.derive_trace, result,
+                            options, coherence_id,
+                        }))));
+                    }
+                }
+            });
+        });
+    };
+
+    let total_w = ui.available_width().max(240.0);
+    if total_w >= 860.0 {
+        let left_w = 270.0;
+        let right_w = 300.0;
+        let center_w = (total_w - left_w - right_w - 24.0).max(200.0);
+        let col_h = ui.available_height().clamp(320.0, 960.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(egui::vec2(left_w, col_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                egui::ScrollArea::vertical().id_source("ws_left_scroll").show(ui, |ui| {
+                    render_left_panel(ui, state, status_toast);
+                });
+            });
+            ui.add_space(6.0);
+            ui.allocate_ui_with_layout(egui::vec2(center_w, col_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                egui::ScrollArea::vertical().id_source("ws_center_scroll").show(ui, |ui| {
+                    render_workflow_card(ui, state);
+                    ui.add_space(6.0);
+                    if state.right_tab == WsRightTab::DbEditor {
+                        render_ws_db_editor(ui, state, snapshot, runtime, p, status_toast);
+                    } else {
+                        render_ws_verification(ui, snapshot, p);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.allocate_ui_with_layout(egui::vec2(right_w, col_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                theme::card_frame(p).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut state.right_tab, WsRightTab::Operations, "参数与运算");
+                        ui.selectable_value(&mut state.right_tab, WsRightTab::DbEditor, "曲线 dB 编辑");
+                        ui.selectable_value(&mut state.right_tab, WsRightTab::Verification, "结果校核");
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical().id_source("ws_toolbox_scroll").show(ui, |ui| {
+                        match state.right_tab {
+                            WsRightTab::Operations => render_ws_operations(ui, state, snapshot, runtime, p, status_toast),
+                            WsRightTab::DbEditor => {
+                                ui.label(egui::RichText::new("已在中间画布打开图形 dB 控制点编辑器。").size(11.5).color(p.muted_text));
+                                render_ws_operations(ui, state, snapshot, runtime, p, status_toast);
                             }
-                        });
+                            WsRightTab::Verification => render_ws_verification(ui, snapshot, p),
+                        }
+                    });
+                });
+            });
+        });
+    } else {
+        ui.columns(2, |cols| {
+            cols[0].vertical(|ui| {
+                render_left_panel(ui, state, status_toast);
+            });
+            cols[1].vertical(|ui| {
+                render_workflow_card(ui, state);
+                ui.add_space(6.0);
+                theme::card_frame(p).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut state.right_tab, WsRightTab::Operations, "参数与运算");
+                        ui.selectable_value(&mut state.right_tab, WsRightTab::DbEditor, "图形 dB 控制点编辑");
+                        ui.selectable_value(&mut state.right_tab, WsRightTab::Verification, "派生结果校核");
+                    });
+                    ui.separator();
+                    match state.right_tab {
+                        WsRightTab::Operations => render_ws_operations(ui, state, snapshot, runtime, p, status_toast),
+                        WsRightTab::DbEditor => render_ws_db_editor(ui, state, snapshot, runtime, p, status_toast),
+                        WsRightTab::Verification => render_ws_verification(ui, snapshot, p),
                     }
                 });
             });
         });
-
-        // Right: Tabbed Workbench (Operations | Graphical dB Editor | Derivation Verification)
-        cols[1].vertical(|ui| {
-            theme::card_frame(p).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut state.right_tab, WsRightTab::Operations, "派生与合成运算");
-                    ui.selectable_value(&mut state.right_tab, WsRightTab::DbEditor, "图形 dB 控制点编辑");
-                    ui.selectable_value(&mut state.right_tab, WsRightTab::Verification, "派生结果校核");
-                });
-                ui.separator();
-
-                match state.right_tab {
-                    WsRightTab::Operations => render_ws_operations(ui, state, snapshot, runtime, p, status_toast),
-                    WsRightTab::DbEditor => render_ws_db_editor(ui, state, snapshot, runtime, p, status_toast),
-                    WsRightTab::Verification => render_ws_verification(ui, snapshot, p),
-                }
-            });
-        });
-    });
+    }
 }
 
 fn render_ws_operations(

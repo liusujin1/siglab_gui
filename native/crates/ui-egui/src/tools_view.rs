@@ -66,44 +66,104 @@ pub fn render_tools_page(
     }
 
     let total_w = ui.available_width().max(200.0);
-    let left_w = if total_w >= 680.0 { 286.0 } else { total_w };
+    let left_w = if total_w >= 680.0 { 294.0 } else { total_w };
 
     if total_w >= 680.0 {
         let col_h = ui.available_height().clamp(260.0, 900.0);
         ui.horizontal_top(|ui| {
-            // Left column: 1. 数据 / 2. 视图切换 (matching Python VibrationAnalysisPage)
+            // Left column: 1. 数据 / 2. 分析设置 / 3. 操作 (matching Python VibrationAnalysisPage)
             ui.allocate_ui_with_layout(egui::vec2(left_w, col_h), egui::Layout::top_down(egui::Align::Min), |ui| {
                 theme::card_frame(p).show(ui, |ui| {
-                    theme::section_title(ui, "1. 数据源与表格", None, p);
+                    theme::section_title(ui, "1. 数据", None, p);
                     ui.add_space(4.0);
-                    if ui.add_enabled(!snapshot.busy, egui::Button::new("加载表格 / Excel / SDM…").fill(p.accent_soft)).clicked() {
-                        if let Some(path) = dialogs::open_file(
-                            "选择表格/Excel/SDM 文件",
-                            &[("表格与 SDM", "*.csv;*.txt;*.dat;*.xlsx;*.xls;*.xlsb;*.ods;*.sdm;*.rpt;*.para"), ("所有文件 (*.*)", "*.*")],
-                        ) {
-                            state.import_path = Some(path.clone());
-                            state.import_opts = ImportOptions::default();
-                            state.tab = ToolsTab::TableImport;
-                            runtime.request(Request::InspectImport { path, sheet: None });
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!snapshot.busy, egui::Button::new("加载文件").fill(p.accent_soft)).clicked() {
+                            if let Some(path) = dialogs::open_file(
+                                "选择表格/Excel/SDM/测试文件",
+                                &[("表格与 SDM", "*.csv;*.txt;*.dat;*.xlsx;*.xls;*.xlsb;*.ods;*.sdm;*.rpt;*.para"), ("所有文件 (*.*)", "*.*")],
+                            ) {
+                                state.import_path = Some(path.clone());
+                                state.import_opts = ImportOptions::default();
+                                state.tab = ToolsTab::TableImport;
+                                runtime.request(Request::InspectImport { path, sheet: None });
+                            }
                         }
-                    }
-                    if ui.add_enabled(!snapshot.busy, egui::Button::new("选择连续记录目录…")).clicked() {
+                        if ui.add_enabled(!snapshot.busy && snapshot.active_table.is_some(), egui::Button::new("删除")).clicked() {
+                            if let Some(id) = snapshot.active_table {
+                                runtime.request(Request::RemoveTable { id });
+                            }
+                        }
+                        if ui.add_enabled(!snapshot.busy && !snapshot.tables.is_empty(), egui::Button::new("清空全部")).clicked() {
+                            runtime.request(Request::CloseDataSources);
+                        }
+                    });
+                    egui::ScrollArea::vertical().id_source("vib_file_list").max_height(96.0).show(ui, |ui| {
+                        for entry in &snapshot.tables {
+                            let active = snapshot.active_table == Some(entry.id);
+                            if ui.selectable_label(active, entry.title()).clicked() && !active {
+                                runtime.request(Request::SelectTable { id: entry.id });
+                            }
+                        }
+                        for (key, src) in &snapshot.workspace.log_sources {
+                            let active = state.selected_log_key == *key;
+                            if ui.selectable_label(active, &src.file_name).clicked() {
+                                state.selected_log_key = key.clone();
+                                state.log_opts = log_defaults(src);
+                            }
+                        }
+                    });
+                });
+                ui.add_space(5.0);
+                theme::card_frame(p).show(ui, |ui| {
+                    theme::section_title(ui, "2. 分析设置", None, p);
+                    ui.add_space(4.0);
+                    if ui.button("选择连续记录目录…").clicked() {
                         if let Some(dir) = dialogs::pick_folder("选择连续记录目录") {
                             state.rec_path = Some(dir);
                             state.tab = ToolsTab::RecordingRange;
                         }
                     }
-                    ui.separator();
-                    ui.label(egui::RichText::new("2. 分析与导出模式").strong());
-                    ui.selectable_value(&mut state.tab, ToolsTab::TableImport, "表格 / Excel / SDM 向导");
-                    ui.selectable_value(&mut state.tab, ToolsTab::RecordingRange, "连续记录区间与导出");
-                    ui.selectable_value(&mut state.tab, ToolsTab::LogGroups, "传感器 / SN 日志分组");
-                    ui.selectable_value(&mut state.tab, ToolsTab::BatchAndReadme, "批量导入报告 & Readme");
+                    ui.selectable_value(&mut state.tab, ToolsTab::TableImport, "频响 / 表格与 SDM");
+                    ui.selectable_value(&mut state.tab, ToolsTab::LogGroups, "日志 / 传感器分组");
+                    ui.selectable_value(&mut state.tab, ToolsTab::RecordingRange, "连续记录区间");
+                    ui.selectable_value(&mut state.tab, ToolsTab::BatchAndReadme, "批量报告 & Readme");
+                });
+                ui.add_space(5.0);
+                theme::card_frame(p).show(ui, |ui| {
+                    theme::section_title(ui, "3. 操作", None, p);
+                    ui.add_space(4.0);
+                    egui::Grid::new("vib_action_grid").spacing([6.0, 4.0]).show(ui, |ui| {
+                        if ui.add_enabled(!snapshot.busy && !state.log_opts.channels.is_empty() && !state.selected_log_key.is_empty(),
+                            egui::Button::new("绘图").fill(p.accent_soft)).clicked() {
+                            runtime.request(Request::PlotLog {
+                                source: state.selected_log_key.clone(),
+                                options: state.log_opts.clone(),
+                                slot: PlotSlot::Upper,
+                            });
+                            *status_toast = Some("已投送日志曲线到主图窗".into());
+                        }
+                        if ui.add_enabled(snapshot.imported.is_some() && !snapshot.busy, egui::Button::new("导出当前数据")).clicked() {
+                            if let Some(path) = dialogs::save_file("导出 Excel 表格", "exported_table.xlsx", "xlsx", &[("Excel (*.xlsx)", "*.xlsx")]) {
+                                runtime.request(Request::ExportImportedTable { path });
+                            }
+                        }
+                        ui.end_row();
+                        ui.checkbox(&mut state.log_opts.demean, "去均值");
+                        ui.label(format!("样本起 {}", state.log_opts.start));
+                        ui.end_row();
+                    });
                 });
             });
             ui.add_space(8.0);
             let right_w = ui.available_width().max(200.0);
             ui.allocate_ui_with_layout(egui::vec2(right_w, col_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut state.tab, ToolsTab::TableImport, "频响分析 / 表格导入");
+                    ui.selectable_value(&mut state.tab, ToolsTab::LogGroups, "日志 / 传感器");
+                    ui.selectable_value(&mut state.tab, ToolsTab::RecordingRange, "连续记录区间");
+                    ui.selectable_value(&mut state.tab, ToolsTab::BatchAndReadme, "批量报告 & Readme");
+                });
+                ui.separator();
                 match state.tab {
                     ToolsTab::TableImport => render_table_import(ui, state, snapshot, runtime, p, status_toast),
                     ToolsTab::RecordingRange => render_recording_range(ui, state, snapshot, runtime, p, status_toast),
@@ -117,9 +177,9 @@ pub fn render_tools_page(
             ui.horizontal_wrapped(|ui| {
                 theme::section_title(ui, "上位机数据分析工具", None, p);
                 ui.separator();
-                ui.selectable_value(&mut state.tab, ToolsTab::TableImport, "表格/SDM");
+                ui.selectable_value(&mut state.tab, ToolsTab::TableImport, "频响/表格");
+                ui.selectable_value(&mut state.tab, ToolsTab::LogGroups, "日志/传感器");
                 ui.selectable_value(&mut state.tab, ToolsTab::RecordingRange, "连续记录");
-                ui.selectable_value(&mut state.tab, ToolsTab::LogGroups, "日志分组");
                 ui.selectable_value(&mut state.tab, ToolsTab::BatchAndReadme, "报告&Readme");
             });
         });
@@ -151,15 +211,47 @@ pub fn render_trace_tools_page(
     ui.columns(2, |cols| {
         cols[0].vertical(|ui| {
             theme::card_frame(p).show(ui, |ui| {
-                theme::section_title(ui, "1. 数据加载与表格导入", None, p);
+                theme::section_title(ui, "1. 数据", None, p);
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(!snapshot.busy, egui::Button::new("打开测试日志 / IDE / HAC…").fill(p.accent_soft)).clicked() {
+                    if ui.add_enabled(!snapshot.busy, egui::Button::new("加载文件").fill(p.accent_soft)).clicked() {
                         if let Some(path) = dialogs::open_file("打开减振器测试文件", dialogs::DATA_FILTERS) {
                             runtime.request(Request::Load { path });
                         }
                     }
-                    if ui.add_enabled(!snapshot.busy, egui::Button::new("导入表格向导…")).clicked() {
+                    if ui.add_enabled(!snapshot.busy && snapshot.active_table.is_some(), egui::Button::new("删除")).clicked() {
+                        if let Some(id) = snapshot.active_table {
+                            runtime.request(Request::RemoveTable { id });
+                        }
+                    }
+                    if ui.add_enabled(!snapshot.busy && (!snapshot.tables.is_empty() || !snapshot.workspace.log_sources.is_empty()), egui::Button::new("清空全部")).clicked() {
+                        runtime.request(Request::CloseDataSources);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            render_log_groups(ui, state, snapshot, runtime, p, status_toast);
+            ui.add_space(6.0);
+            theme::card_frame(p).show(ui, |ui| {
+                theme::section_title(ui, "3. 操作", None, p);
+                ui.add_space(4.0);
+                egui::Grid::new("trace_action_grid").spacing([6.0, 4.0]).show(ui, |ui| {
+                    if ui.add_enabled(!snapshot.busy && !state.log_opts.channels.is_empty() && !state.selected_log_key.is_empty(),
+                        egui::Button::new("绘图").fill(p.accent_soft)).clicked() {
+                        runtime.request(Request::PlotLog {
+                            source: state.selected_log_key.clone(),
+                            options: state.log_opts.clone(),
+                            slot: PlotSlot::Upper,
+                        });
+                    }
+                    if ui.add_enabled(snapshot.imported.is_some() && !snapshot.busy, egui::Button::new("导出当前数据")).clicked() {
+                        if let Some(path) = dialogs::save_file("导出 Excel 表格", "trace_export.xlsx", "xlsx", &[("Excel (*.xlsx)", "*.xlsx")]) {
+                            runtime.request(Request::ExportImportedTable { path });
+                        }
+                    }
+                    ui.end_row();
+                    ui.checkbox(&mut state.log_opts.demean, "去均值");
+                    if ui.button("导入表格向导…").clicked() {
                         if let Some(path) = dialogs::open_file(
                             "选择表格/Excel/SDM 文件",
                             &[("表格与 SDM", "*.csv;*.txt;*.dat;*.xlsx;*.xls;*.xlsb;*.ods;*.sdm;*.rpt;*.para"), ("所有文件 (*.*)", "*.*")],
@@ -169,14 +261,9 @@ pub fn render_trace_tools_page(
                             runtime.request(Request::InspectImport { path, sheet: None });
                         }
                     }
+                    ui.end_row();
                 });
-                if !snapshot.workspace.log_sources.is_empty() {
-                    ui.separator();
-                    ui.label(egui::RichText::new(format!("已载入 {} 个分组日志源", snapshot.workspace.log_sources.len())).color(p.accent));
-                }
             });
-            ui.add_space(6.0);
-            render_log_groups(ui, state, snapshot, runtime, p, status_toast);
         });
         cols[1].vertical(|ui| {
             render_table_import(ui, state, snapshot, runtime, p, status_toast);

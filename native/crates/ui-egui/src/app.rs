@@ -71,6 +71,12 @@ pub struct VnaEguiApp {
     analysis_data_open: bool,
     analysis_proc_open: bool,
     show_readme_panel: bool,
+    test_selected_channel: usize,
+    show_device_dialog: bool,
+    analysis_rename_edit: String,
+    analysis_factor_edit: String,
+    analysis_psd_source: usize,
+    analysis_hold_plots: bool,
     single_plot: bool,
     link_x_axes: bool,
     show_inspector: bool,
@@ -124,10 +130,14 @@ const BACKENDS: &[(&str, &str)] = &[
 
 impl VnaEguiApp {
     pub fn new(cc: &eframe::CreationContext<'_>, startup: Options, entered: Instant) -> Self {
+        Self::new_with_context(&cc.egui_ctx, startup, entered)
+    }
+
+    fn new_with_context(ctx: &egui::Context, startup: Options, entered: Instant) -> Self {
         let product = startup.product;
-        theme::install_cjk_fonts(&cc.egui_ctx);
+        theme::install_cjk_fonts(ctx);
         let dark = false;
-        theme::apply_theme(&cc.egui_ctx, dark);
+        theme::apply_theme(ctx, dark);
 
         let runtime = Runtime::start(product);
         let mut startup_default_pending = false;
@@ -175,6 +185,12 @@ impl VnaEguiApp {
             analysis_data_open: true,
             analysis_proc_open: true,
             show_readme_panel: false,
+            test_selected_channel: 0,
+            show_device_dialog: false,
+            analysis_rename_edit: String::new(),
+            analysis_factor_edit: "1".into(),
+            analysis_psd_source: 0,
+            analysis_hold_plots: false,
             single_plot: false,
             link_x_axes: false,
             show_inspector: true,
@@ -736,286 +752,359 @@ impl VnaEguiApp {
                     egui::Frame::none()
                         .fill(p.panel_bg)
                         .stroke(Stroke::new(1.0, p.border))
-                        .inner_margin(Margin::symmetric(10.0, 3.0)),
+                        .inner_margin(Margin::symmetric(8.0, 3.0)),
                 )
                 .show(ctx, |ui| {
                     egui::menu::bar(ui, |ui| {
                         ui.menu_button("文件", |ui| {
-                            if ui.add_enabled(!busy, egui::Button::new("打开数据…")).clicked() {
+                            if ui.add_enabled(!busy, egui::Button::new("打开 VNA")).clicked() {
                                 if let Some(path) = dialogs::open_file("打开测量文件", dialogs::DATA_FILTERS) {
                                     self.runtime.request(Request::Load { path });
                                 }
                                 ui.close_menu();
                             }
                             let archive_only = self.snapshot.dataset.is_some() && self.snapshot.frame.is_none();
-                            if ui.add_enabled(!busy && (self.snapshot.measurement.is_some() || archive_only), egui::Button::new("保存数据…")).clicked() {
+                            if ui.add_enabled(!busy && (self.snapshot.measurement.is_some() || archive_only), egui::Button::new("保存 VNA")).clicked() {
                                 let filters = if archive_only { &dialogs::SAVE_MEASUREMENT_FILTERS[..1] } else { dialogs::SAVE_MEASUREMENT_FILTERS };
                                 if let Some(path) = dialogs::save_file("保存测量", "capture.vna", "vna", filters) {
                                     self.save_measurement(path);
                                 }
                                 ui.close_menu();
                             }
-                            ui.separator();
-                            if ui.add_enabled(!busy, egui::Button::new("打开工作区 / 参数页…")).clicked() {
-                                self.page = NavPage::Workspace;
-                                ui.close_menu();
-                            }
-                            if ui.button("恢复采集默认配置").clicked() {
+                            if ui.button("恢复采集默认").clicked() {
                                 if let Ok(directory) = acquisition_defaults::directory() {
                                     self.runtime.request(Request::LoadAcquisitionDefault { directory, backend: None, quiet: false });
                                 }
                                 ui.close_menu();
                             }
-                            if ui.button("打开配置与 DASP 页…").clicked() {
+                            if ui.button("保存为默认").clicked() {
                                 self.acq_state.tab = acquisition_view::AcqTab::DefaultsDasp;
                                 self.page = NavPage::AcqSettings;
                                 ui.close_menu();
                             }
-                        });
-                        ui.menu_button("通道设置", |ui| {
-                            if ui.button("通道灵敏度 / 量程 / IEPE…").clicked() {
+                            if ui.button("设备连接...").clicked() {
+                                self.show_device_dialog = true;
+                                ui.close_menu();
+                            }
+                            if ui.button("导入 DASP 通道参数...").clicked() {
+                                self.acq_state.tab = acquisition_view::AcqTab::DefaultsDasp;
+                                self.page = NavPage::AcqSettings;
+                                ui.close_menu();
+                            }
+                            if ui.button("自动去直流...").clicked() {
                                 self.acq_state.tab = acquisition_view::AcqTab::Channels;
                                 self.page = NavPage::AcqSettings;
                                 ui.close_menu();
                             }
-                            if ui.button("显示全部采集通道").clicked() {
-                                self.hidden_acquisition_channels.clear();
+                            if ui.add_enabled(!busy, egui::Button::new("离线回放数据文件...")).clicked() {
+                                if let Some(path) = dialogs::open_file("选择回放数据", dialogs::DATA_FILTERS) {
+                                    if let Some(idx) = BACKENDS.iter().position(|(id, _)| *id == "replay") {
+                                        self.backend_index = idx;
+                                    }
+                                    self.replay_path = Some(path);
+                                }
+                                ui.close_menu();
+                            }
+                            if ui.add_enabled(!busy, egui::Button::new("离线回放记录目录...")).clicked() {
+                                if let Some(dir) = dialogs::pick_folder("选择连续记录或 DASP 目录") {
+                                    if let Some(idx) = BACKENDS.iter().position(|(id, _)| *id == "replay") {
+                                        self.backend_index = idx;
+                                    }
+                                    self.replay_path = Some(dir);
+                                }
+                                ui.close_menu();
+                            }
+                            if ui.button("采集质量报告...").clicked() {
+                                self.page = NavPage::AcqQuality;
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("退出").clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 ui.close_menu();
                             }
                         });
-                        ui.menu_button("设置", |ui| {
-                            if ui.button("触发与平均设置…").clicked() {
-                                self.acq_state.tab = acquisition_view::AcqTab::TriggerAvg;
-                                self.page = NavPage::AcqSettings;
-                                ui.close_menu();
-                            }
-                            if ui.button("激励与记录设置…").clicked() {
-                                self.acq_state.tab = acquisition_view::AcqTab::ExcitationRecord;
-                                self.page = NavPage::AcqSettings;
-                                ui.close_menu();
-                            }
-                            if ui.button("智能选锤与模态窗…").clicked() {
-                                self.acq_state.tab = acquisition_view::AcqTab::SmartHit;
-                                self.page = NavPage::AcqSettings;
-                                ui.close_menu();
-                            }
-                        });
+                        if ui.selectable_label(self.page == NavPage::AcqSettings && self.acq_state.tab == acquisition_view::AcqTab::Channels, "通道设置").clicked() {
+                            self.acq_state.tab = acquisition_view::AcqTab::Channels;
+                            self.page = NavPage::AcqSettings;
+                        }
+                        if ui.selectable_label(self.page == NavPage::AcqSettings && self.acq_state.tab != acquisition_view::AcqTab::Channels, "设置").clicked() {
+                            self.acq_state.tab = acquisition_view::AcqTab::ExcitationRecord;
+                            self.page = NavPage::AcqSettings;
+                        }
                         ui.menu_button("显示", |ui| {
-                            if ui.selectable_label(!self.single_plot, "双图显示").clicked() {
-                                self.single_plot = false;
-                                ui.close_menu();
-                            }
-                            if ui.selectable_label(self.single_plot, "单图显示").clicked() {
+                            if ui.selectable_label(self.single_plot, "Single").clicked() {
                                 self.single_plot = true;
                                 ui.close_menu();
                             }
-                            ui.checkbox(&mut self.link_x_axes, "联锁横轴");
-                            if ui.checkbox(&mut self.dark, "深色主题").changed() {
-                                theme::apply_theme(ctx, self.dark);
+                            if ui.selectable_label(!self.single_plot, "Dual").clicked() {
+                                self.single_plot = false;
+                                ui.close_menu();
                             }
-                            ui.checkbox(&mut self.show_inspector, "显示左侧控件栏");
+                            ui.checkbox(&mut self.show_inspector, "Control Panel");
+                            ui.checkbox(&mut self.link_x_axes, "联锁横轴");
+                            ui.separator();
+                            let mut tips = self.upper.data_tips_active() || self.lower.data_tips_active();
+                            if ui.checkbox(&mut tips, "数据标注").changed() {
+                                self.upper.toggle_data_tips(tips);
+                                self.lower.toggle_data_tips(tips);
+                            }
+                            ui.checkbox(&mut self.upper.appearance.show_grid, "Grids");
+                            ui.checkbox(&mut self.upper.appearance.show_axis_labels, "Axis Labels");
+                            self.lower.appearance.show_grid = self.upper.appearance.show_grid;
+                            self.lower.appearance.show_axis_labels = self.upper.appearance.show_axis_labels;
                             if ui.button("重置双图视角").clicked() {
                                 self.upper.change_view([None, None]);
                                 self.lower.change_view([None, None]);
                                 ui.close_menu();
                             }
-                        });
-                        ui.menu_button("模态", |ui| {
-                            if ui.button("本地模态识别与 3D 预览…").clicked() {
-                                self.page = NavPage::Modal;
-                                ui.close_menu();
-                            }
-                            if ui.button("在 VIanalysis 中打开分析").clicked() {
-                                self.runtime.request(Request::OpenInAnalysis {
-                                    display: self.current_display(),
-                                    notes: self.notes_draft.clone(),
-                                });
-                                ui.close_menu();
+                            ui.separator();
+                            let mut light = !self.dark;
+                            if ui.checkbox(&mut light, "浅色主题").changed() {
+                                self.dark = !light;
+                                theme::apply_theme(ctx, self.dark);
                             }
                         });
-                        ui.menu_button("分析", |ui| {
-                            if ui.button("打开 VIanalysis").clicked() {
-                                self.runtime.request(Request::OpenInAnalysis {
-                                    display: self.current_display(),
-                                    notes: self.notes_draft.clone(),
-                                });
+                        if ui.selectable_label(self.page == NavPage::Modal || (self.page == NavPage::AcqSettings && self.acq_state.tab == acquisition_view::AcqTab::SmartHit), "模态").clicked() {
+                            self.acq_state.tab = acquisition_view::AcqTab::SmartHit;
+                            self.page = NavPage::AcqSettings;
+                        }
+                        if ui.button("分析").clicked() {
+                            self.runtime.request(Request::OpenInAnalysis {
+                                display: self.current_display(),
+                                notes: self.notes_draft.clone(),
+                            });
+                        }
+
+                        if self.snapshot.running || self.snapshot.busy {
+                            ui.spinner();
+                        }
+                        if self.snapshot.session.acquisition.averaging.count > 0 && self.snapshot.average_count > 0 {
+                            let target = self.snapshot.session.acquisition.averaging.count.max(1);
+                            let frac = (self.snapshot.average_count as f32 / target as f32).clamp(0.0, 1.0);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_width(120.0)
+                                        .text(format!("Ave: {}/{}", self.snapshot.average_count, target)),
+                                );
+                            });
+                        }
+                    });
+                });
+        } else {
+            egui::TopBottomPanel::top("vi_menu_bar")
+                .frame(
+                    egui::Frame::none()
+                        .fill(p.panel_bg)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .inner_margin(Margin::symmetric(8.0, 3.0)),
+                )
+                .show(ctx, |ui| {
+                    egui::menu::bar(ui, |ui| {
+                        ui.menu_button("文件", |ui| {
+                            if ui.add_enabled(!self.snapshot.busy, egui::Button::new("打开工程…")).clicked() {
+                                if let Some(path) = dialogs::open_file("打开分析工程", dialogs::PROJECT_FILTERS) {
+                                    self.runtime.request(Request::Load { path });
+                                }
                                 ui.close_menu();
                             }
-                            if ui.button("采集质量与敲击报告…").clicked() {
-                                self.page = NavPage::AcqQuality;
+                            if ui.button("保存工程…").clicked() {
+                                if let Some(path) = dialogs::save_file("保存分析工程", "analysis.vnaproject", "vnaproject", dialogs::PROJECT_FILTERS) {
+                                    self.runtime.request(Request::SaveProject {
+                                        path,
+                                        display: self.current_display(),
+                                        modal_draft: self.modal_state.for_project().map(Arc::new),
+                                    });
+                                }
+                                ui.close_menu();
+                            }
+                            if ui.add_enabled(self.snapshot.dataset.is_some(), egui::Button::new("导出测量…")).clicked() {
+                                let filters = if self.snapshot.analysis.is_none() {
+                                    &dialogs::SAVE_MEASUREMENT_FILTERS[..1]
+                                } else { dialogs::SAVE_MEASUREMENT_FILTERS };
+                                if let Some(path) = dialogs::save_file("导出测量数据", "measurement.vna", "vna", filters) {
+                                    self.save_measurement(path);
+                                }
+                                ui.close_menu();
+                            }
+                            if self.legacy_display().is_some() && ui.button("应用 VNA 图形设置").clicked() {
+                                match self.restore_legacy_display() {
+                                    Ok(()) => {
+                                        for (slot, log) in [(PlotSlot::Upper, &self.snapshot.log_upper),
+                                            (PlotSlot::Lower, &self.snapshot.log_lower)] {
+                                            if log.is_some() {
+                                                self.runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot }));
+                                            }
+                                        }
+                                        self.page = NavPage::MainPlots;
+                                    }
+                                    Err(error) => self.status_toast = Some(error.to_string()),
+                                }
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            ui.checkbox(&mut self.single_plot, "单图显示");
+                            ui.checkbox(&mut self.link_x_axes, "联锁横轴");
+                        });
+                        ui.menu_button("帮助", |ui| {
+                            if ui.button("关于 VIanalysis").clicked() {
+                                self.status_toast = Some(format!("VIanalysis · Rust egui v{}", env!("CARGO_PKG_VERSION")));
                                 ui.close_menu();
                             }
                         });
+                        if self.snapshot.busy {
+                            ui.spinner();
+                            if theme::danger_button(ui, "取消任务", p).clicked() {
+                                self.runtime.request(Request::Stop);
+                            }
+                        }
                     });
                 });
         }
+    }
 
-        egui::TopBottomPanel::top("top_toolbar")
-            .frame(
-                egui::Frame::none()
-                    .fill(p.card_bg)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .inner_margin(Margin::symmetric(12.0, 6.0)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if self.product == Product::Analysis {
-                        if theme::primary_button(ui, "打开数据", p).clicked() {
-                            let paths = dialogs::open_files("打开振动/频谱数据文件", dialogs::DATA_FILTERS, true);
-                            if paths.len() == 1 {
-                                let (request, destination) = open_path(self.product, paths[0].clone());
-                                self.runtime.request(request);
-                                if destination != NavPage::MainPlots { self.page = destination; }
-                            } else if paths.len() > 1 {
-                                self.runtime.request(Request::LoadMany { paths });
+    fn render_test_toolbar(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let busy = self.snapshot.running || self.snapshot.busy;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            // Group 1: 控件 | 工况
+            if ui.selectable_label(self.show_inspector && self.test_left_mode == TestLeftMode::Controls && self.page == NavPage::MainPlots, "控件").clicked() {
+                self.show_inspector = true;
+                self.test_left_mode = TestLeftMode::Controls;
+                self.page = NavPage::MainPlots;
+            }
+            if ui.selectable_label(self.show_inspector && self.test_left_mode == TestLeftMode::Condition && self.page == NavPage::MainPlots, "工况").clicked() {
+                self.show_inspector = true;
+                self.test_left_mode = TestLeftMode::Condition;
+                self.page = NavPage::MainPlots;
+            }
+            ui.label(egui::RichText::new("|").color(p.border));
+            // Group 2: 打开 | 保存 | 数据标注
+            if ui.add_enabled(!busy, egui::Button::new("打开")).clicked() {
+                if let Some(path) = dialogs::open_file("打开测量文件", dialogs::DATA_FILTERS) {
+                    self.runtime.request(Request::Load { path });
+                    self.page = NavPage::MainPlots;
+                }
+            }
+            let archive_only = self.snapshot.dataset.is_some() && self.snapshot.frame.is_none();
+            if ui.add_enabled(!busy && (self.snapshot.measurement.is_some() || archive_only), egui::Button::new("保存")).clicked() {
+                let filters = if archive_only { &dialogs::SAVE_MEASUREMENT_FILTERS[..1] }
+                    else { dialogs::SAVE_MEASUREMENT_FILTERS };
+                if let Some(path) = dialogs::save_file("保存测量", "capture.vna", "vna", filters) {
+                    self.save_measurement(path);
+                }
+            }
+            let mut tips = self.upper.data_tips_active() || self.lower.data_tips_active();
+            if ui.selectable_label(tips, "数据标注").clicked() {
+                tips = !tips;
+                self.upper.toggle_data_tips(tips);
+                self.lower.toggle_data_tips(tips);
+            }
+            ui.label(egui::RichText::new("|").color(p.border));
+            // Group 3: 瞬时 | 平均 | 连续记录 | 停止 (+ Arm)
+            if ui.add_enabled(!busy, egui::Button::new(egui::RichText::new("瞬时").color(Color32::WHITE)).fill(p.accent)).clicked() {
+                self.page = NavPage::MainPlots;
+                self.start_acquisition(Mode::Instant, None);
+            }
+            if ui.add_enabled(!busy, egui::Button::new("平均")).clicked() {
+                self.page = NavPage::MainPlots;
+                self.start_acquisition(Mode::Average, None);
+            }
+            if ui.add_enabled(!busy, egui::Button::new("连续记录")).clicked() {
+                if let Some(dir) = dialogs::pick_folder("选择连续记录保存目录") {
+                    self.page = NavPage::MainPlots;
+                    self.start_acquisition(Mode::Record, Some(dir));
+                }
+            }
+            if ui.add_enabled(busy, egui::Button::new(egui::RichText::new("停止").color(Color32::WHITE)).fill(p.danger)).clicked() {
+                self.runtime.request(Request::Stop);
+            }
+            let can_arm = self.snapshot.running && self.snapshot.trigger.as_ref()
+                .is_some_and(|trigger| trigger.can_arm);
+            if can_arm && ui.button("Arm").clicked() {
+                self.runtime.request(Request::Arm);
+            }
+            if self.page != NavPage::MainPlots {
+                ui.label(egui::RichText::new("|").color(p.border));
+                if theme::primary_button(ui, "← 返回采集主界面", p).clicked() {
+                    self.page = NavPage::MainPlots;
+                }
+            }
+        });
+    }
+
+    fn render_device_dialog(&mut self, ctx: &egui::Context, p: Palette) {
+        if !self.show_device_dialog {
+            return;
+        }
+        let mut open = true;
+        let idle = !self.snapshot.running && !self.snapshot.busy;
+        egui::Window::new("设备连接与 USB 量程").open(&mut open).default_width(380.0).show(ctx, |ui| {
+            ui.set_enabled(idle);
+            ui.horizontal(|ui| {
+                ui.label("采集后端:");
+                egui::ComboBox::from_id_source("dlg_acq_backend")
+                    .selected_text(BACKENDS[self.backend_index].1)
+                    .width(200.0)
+                    .show_ui(ui, |ui| {
+                        for (idx, &(_, label)) in BACKENDS.iter().enumerate() {
+                            if ui.selectable_value(&mut self.backend_index, idx, label).changed() {
+                                self.device_text.clear();
+                                self.acq_state.usb_ranges = Default::default();
                             }
                         }
-                        if ui.add_enabled(!self.snapshot.busy, egui::Button::new("打开目录")).clicked() {
-                            if let Some(dir) = dialogs::pick_folder("选择数据、连续记录或 DASP 目录") {
-                                self.runtime.request(Request::Load { path: dir });
-                                self.page = NavPage::MainPlots;
-                            }
-                        }
-                        ui.separator();
-                        if ui.button("打开工程").clicked() {
-                            if let Some(path) = dialogs::open_file("打开分析工程", dialogs::PROJECT_FILTERS) {
-                                self.runtime.request(Request::Load { path });
-                            }
-                        }
-                        if ui.button("保存工程").clicked() {
-                            if let Some(path) = dialogs::save_file("保存分析工程", "analysis.vnaproject", "vnaproject", dialogs::PROJECT_FILTERS) {
-                                self.runtime.request(Request::SaveProject {
-                                    path,
-                                    display: self.current_display(),
-                                    modal_draft: self.modal_state.for_project().map(Arc::new),
-                                });
-                            }
-                        }
-                        if ui.add_enabled(self.snapshot.dataset.is_some(), egui::Button::new("导出测量")).clicked() {
-                            let filters = if self.snapshot.analysis.is_none() {
-                                &dialogs::SAVE_MEASUREMENT_FILTERS[..1]
-                            } else { dialogs::SAVE_MEASUREMENT_FILTERS };
-                            if let Some(path) = dialogs::save_file("导出测量数据", "measurement.vna", "vna", filters) {
-                                self.save_measurement(path);
-                            }
-                        }
-                        if self.legacy_display().is_some()
-                            && ui.button("应用 VNA 图形设置").clicked()
-                        {
-                            match self.restore_legacy_display() {
-                                Ok(()) => {
-                                    for (slot, log) in [(PlotSlot::Upper, &self.snapshot.log_upper),
-                                        (PlotSlot::Lower, &self.snapshot.log_lower)] {
-                                        if log.is_some() {
-                                            self.runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot }));
-                                        }
-                                    }
-                                    self.page = NavPage::MainPlots;
-                                }
-                                Err(error) => self.status_toast = Some(error.to_string()),
-                            }
-                        }
-                        if self.snapshot.readme.is_some() {
-                            ui.separator();
-                            ui.toggle_value(&mut self.show_readme_panel, "查看 readme");
-                        }
-                    } else {
-                        let busy = self.snapshot.running || self.snapshot.busy;
-                        if ui.selectable_label(self.show_inspector && self.test_left_mode == TestLeftMode::Controls && self.page == NavPage::MainPlots, "控件").clicked() {
-                            self.show_inspector = true;
-                            self.test_left_mode = TestLeftMode::Controls;
-                            self.page = NavPage::MainPlots;
-                        }
-                        if ui.selectable_label(self.show_inspector && self.test_left_mode == TestLeftMode::Condition && self.page == NavPage::MainPlots, "工况").clicked() {
-                            self.show_inspector = true;
-                            self.test_left_mode = TestLeftMode::Condition;
-                            self.page = NavPage::MainPlots;
-                        }
-                        if ui.small_button(if self.show_inspector { "◂" } else { "▸" }).on_hover_text("折叠/展开左侧面板").clicked() {
-                            self.show_inspector = !self.show_inspector;
-                        }
-                        ui.separator();
-                        ui.add_enabled_ui(!busy, |ui| {
-                            if ui.button("打开").clicked() {
-                                if let Some(path) = dialogs::open_file("打开测量文件", dialogs::DATA_FILTERS) {
-                                    self.runtime.request(Request::Load { path });
-                                    self.page = NavPage::MainPlots;
-                                }
-                            }
-                            let archive_only = self.snapshot.dataset.is_some() && self.snapshot.frame.is_none();
-                            if ui.add_enabled(self.snapshot.measurement.is_some() || archive_only, egui::Button::new("保存")).clicked() {
-                                let filters = if archive_only { &dialogs::SAVE_MEASUREMENT_FILTERS[..1] }
-                                    else { dialogs::SAVE_MEASUREMENT_FILTERS };
-                                if let Some(path) = dialogs::save_file("保存测量", "capture.vna", "vna", filters) {
-                                    self.save_measurement(path);
-                                }
-                            }
-                            if ui.button("打开分析").clicked() {
-                                self.runtime.request(Request::OpenInAnalysis {
-                                    display: self.current_display(), notes: self.notes_draft.clone(),
-                                });
-                            }
-                        });
-                        ui.separator();
-                        ui.add_enabled_ui(!busy, |ui| {
-                            if theme::primary_button(ui, "瞬时", p).clicked() {
-                                self.page = NavPage::MainPlots;
-                                self.start_acquisition(Mode::Instant, None);
-                            }
-                            if ui.button("平均").clicked() {
-                                self.page = NavPage::MainPlots;
-                                self.start_acquisition(Mode::Average, None);
-                            }
-                            if ui.button("连续记录").clicked() {
-                                if let Some(dir) = dialogs::pick_folder("选择连续记录保存目录") {
-                                    self.page = NavPage::MainPlots;
-                                    self.start_acquisition(Mode::Record, Some(dir));
-                                }
-                            }
-                        });
-                        ui.add_enabled_ui(busy, |ui| {
-                            if theme::danger_button(ui, "停止", p).clicked() {
-                                self.runtime.request(Request::Stop);
-                            }
-                        });
-                        let can_arm = self.snapshot.running && self.snapshot.trigger.as_ref()
-                            .is_some_and(|trigger| trigger.can_arm);
-                        if ui.add_enabled(can_arm, egui::Button::new("Arm")).clicked() {
-                            self.runtime.request(Request::Arm);
-                        }
-                        if self.page != NavPage::MainPlots {
-                            ui.separator();
-                            if theme::primary_button(ui, "← 返回主图窗", p).clicked() {
-                                self.page = NavPage::MainPlots;
-                            }
+                    });
+            });
+            let backend = BACKENDS[self.backend_index].0;
+            if backend == "replay" {
+                ui.horizontal(|ui| {
+                    if ui.button("选文件…").clicked() {
+                        if let Some(path) = dialogs::open_file("选择回放数据", dialogs::DATA_FILTERS) {
+                            self.replay_path = Some(path);
                         }
                     }
-
-                    ui.separator();
-                    ui.selectable_value(&mut self.single_plot, false, "双图");
-                    ui.selectable_value(&mut self.single_plot, true, "单图");
-                    if !self.single_plot {
-                        ui.checkbox(&mut self.link_x_axes, "联锁横轴")
-                            .on_hover_text("横轴类型、单位和对数设置一致时，同步缩放和游标。");
-                    }
-
-                    if self.snapshot.running || self.snapshot.busy {
-                        if self.product == Product::Analysis && theme::danger_button(ui, "取消任务", p).clicked() {
-                            self.runtime.request(Request::Stop);
+                    if ui.button("选目录…").clicked() {
+                        if let Some(dir) = dialogs::pick_folder("选择连续记录或 DASP 目录") {
+                            self.replay_path = Some(dir);
                         }
-                        ui.spinner();
-                    }
-                    if self.product == Product::Test && self.snapshot.session.acquisition.averaging.count > 0 && self.snapshot.average_count > 0 {
-                        let target = self.snapshot.session.acquisition.averaging.count.max(1);
-                        let frac = (self.snapshot.average_count as f32 / target as f32).clamp(0.0, 1.0);
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .desired_width(96.0)
-                                .text(format!("{}/{}", self.snapshot.average_count, target)),
-                        );
                     }
                 });
-            });
+                if let Some(rp) = &self.replay_path {
+                    ui.label(egui::RichText::new(rp.display().to_string()).size(11.0).color(p.muted_text));
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.device_text).desired_width(180.0).hint_text("设备名/IP"));
+                    if ui.add_enabled(backend != "netdaq" || !self.device_text.trim().is_empty(),
+                        egui::Button::new("查询设备")).clicked() {
+                        if backend == "netdaq" {
+                            self.runtime.request(Request::ProbeNetDaq { device: self.device_text.trim().into() });
+                        } else {
+                            self.runtime.request(Request::Probe);
+                        }
+                    }
+                });
+                if backend == "netdaq" {
+                    if ui.button("选择 NetDAQ TCP 配置…").clicked() {
+                        if let Some(path) = dialogs::open_file("打开 NetDAQ TCP 已核实配置", &[("NetDAQ 配置 (*.json)", "*.json")]) {
+                            self.netdaq_profile = Some(path);
+                        }
+                    }
+                } else {
+                    for d in self.snapshot.devices.iter().filter(|device| device.backend == backend) {
+                        if ui.selectable_label(self.device_text == d.name, format!("{} ({})", d.name, d.product_type)).clicked() {
+                            self.device_text = d.name.clone();
+                        }
+                    }
+                }
+            }
+            if backend == "usb" {
+                ui.separator();
+                self.render_usb_display_ranges(ui);
+            }
+        });
+        self.show_device_dialog = open;
     }
 
     fn start_acquisition(&mut self, mode: Mode, record_parent: Option<PathBuf>) {
@@ -1055,6 +1144,38 @@ impl VnaEguiApp {
     }
 
     fn render_inspector(&mut self, ctx: &egui::Context, p: Palette) {
+        if self.product == Product::Analysis && self.show_readme_panel && self.page == NavPage::MainPlots {
+            if let Some(readme) = &self.snapshot.readme {
+                let mut text = readme.text.clone();
+                egui::SidePanel::left("readme_side_panel")
+                    .resizable(true)
+                    .default_width(248.0)
+                    .width_range(200.0..=320.0)
+                    .frame(
+                        egui::Frame::none()
+                            .fill(p.panel_bg)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .inner_margin(Margin::symmetric(8.0, 8.0)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("readme / 工况").strong().color(p.accent));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").clicked() {
+                                    self.show_readme_panel = false;
+                                }
+                            });
+                        });
+                        if let Some(cond) = &readme.condition {
+                            ui.label(egui::RichText::new(format!("工况：{cond}")).size(11.5).color(p.text));
+                        }
+                        ui.separator();
+                        egui::ScrollArea::vertical().id_source("readme_drawer_scroll").show(ui, |ui| {
+                            ui.add(egui::TextEdit::multiline(&mut text).desired_width(f32::INFINITY).interactive(false));
+                        });
+                    });
+            }
+        }
         if !self.show_inspector || self.page != NavPage::MainPlots {
             return;
         }
@@ -1064,13 +1185,13 @@ impl VnaEguiApp {
                 let w = (screen_w * 0.42).clamp(160.0, 290.0);
                 (w, 140.0, (screen_w * 0.55).max(180.0))
             } else if screen_w < 1060.0 {
-                (308.0, 250.0, 360.0)
+                (316.0, 250.0, 360.0)
             } else {
-                (372.0, 300.0, 440.0)
+                (412.0, 360.0, 460.0)
             }
         } else {
-            let max_a = (screen_w * 0.42).clamp(200.0, 350.0);
-            (272.0_f32.min(max_a), 180.0_f32.min(max_a), max_a)
+            let max_a = (screen_w * 0.42).clamp(200.0, 310.0);
+            (276.0_f32.min(max_a), 220.0_f32.min(max_a), max_a)
         };
         egui::SidePanel::left("inspector_panel")
             .resizable(true)
@@ -1094,131 +1215,84 @@ impl VnaEguiApp {
     }
 
     fn render_analysis_inspector(&mut self, ui: &mut egui::Ui, p: Palette) {
-        if let Some(readme) = &self.snapshot.readme {
-            ui.horizontal_wrapped(|ui| {
-                if let Some(condition) = &readme.condition {
-                    ui.label(egui::RichText::new(format!("工况：{condition}")).strong().color(p.accent));
-                }
-                if ui.small_button(if self.show_readme_panel { "收起 readme" } else { "查看 readme" }).clicked() {
-                    self.show_readme_panel = !self.show_readme_panel;
-                }
-            });
-            if self.show_readme_panel {
-                theme::soft_panel_frame(p).show(ui, |ui| {
-                    let mut text = readme.text.clone();
-                    egui::ScrollArea::vertical().id_source("inline_readme").max_height(150.0).show(ui, |ui| {
-                        ui.add(egui::TextEdit::multiline(&mut text).desired_width(f32::INFINITY).interactive(false));
-                    });
-                });
-                ui.add_space(4.0);
-            }
-        }
+        let count = self.snapshot.datasets.len() + self.snapshot.tables.len();
 
-        // Section 1: [-] 数据 (Python AnalysisWorkbench left top)
+        // Group 1: [-] 数据 (Python AnalysisWorkbench _build_load_group)
         theme::card_frame(p).show(ui, |ui| {
-            let count = self.snapshot.datasets.len() + self.snapshot.tables.len();
-            ui.horizontal(|ui| {
-                let arrow = if self.analysis_data_open { "▾" } else { "▸" };
-                if ui.selectable_label(false, egui::RichText::new(format!("{arrow} 数据 ({count})")).strong().color(p.text)).clicked() {
-                    self.analysis_data_open = !self.analysis_data_open;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if count > 0 && ui.add_enabled(!self.snapshot.busy, egui::Button::new("刷新").small()).clicked() {
-                        self.runtime.request(Request::RefreshDataSources);
-                    }
-                    if self.snapshot.load_report.is_some() && ui.small_button("报告").clicked() {
-                        self.tools_state.tab = tools_view::ToolsTab::BatchAndReadme;
-                        self.page = NavPage::DataTools;
-                    }
-                    if count > 1 && ui.add_enabled(!self.snapshot.busy, egui::Button::new("全关").small())
-                        .on_hover_text("关闭数据集和原始表格，保留曲线工作区").clicked() {
-                        self.runtime.request(Request::CloseDataSources);
-                        self.upper = PlotPanelState::new("upper_plot", "上图", TraceKind::Time);
-                        self.lower = PlotPanelState::new("lower_plot", "下图", TraceKind::Psd);
-                    }
-                });
-            });
-
+            let data_title = if self.analysis_data_open { "[-] 数据" } else { "[+] 数据" };
+            if ui.add(egui::Button::new(egui::RichText::new(data_title).strong().color(p.text)).frame(false)).clicked() {
+                self.analysis_data_open = !self.analysis_data_open;
+            }
             if self.analysis_data_open {
                 ui.add_space(4.0);
+                ui.add_enabled_ui(!self.snapshot.busy, |ui| {
+                    ui.horizontal(|ui| {
+                        if theme::primary_button(ui, "加载文件", p).clicked() {
+                            let paths = dialogs::open_files("打开振动/频谱数据文件", dialogs::DATA_FILTERS, true);
+                            if paths.len() == 1 {
+                                let (request, destination) = open_path(self.product, paths[0].clone());
+                                self.runtime.request(request);
+                                if destination != NavPage::MainPlots { self.page = destination; }
+                            } else if paths.len() > 1 {
+                                self.runtime.request(Request::LoadMany { paths });
+                            }
+                        }
+                        if ui.button("加载文件夹").clicked() {
+                            if let Some(dir) = dialogs::pick_folder("选择数据、连续记录或 DASP 目录") {
+                                self.runtime.request(Request::Load { path: dir });
+                                self.page = NavPage::MainPlots;
+                            }
+                        }
+                        if ui.add_enabled(count > 0, egui::Button::new("删除所选")).clicked() {
+                            if let Some(id) = self.snapshot.active_dataset {
+                                self.runtime.request(Request::RemoveDataset { id });
+                            } else if let Some(id) = self.snapshot.active_table {
+                                self.runtime.request(Request::RemoveTable { id });
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("FFT块长");
+                        ui.add(egui::DragValue::new(&mut self.analysis_opts.block_size).speed(64.0).clamp_range(64..=131072));
+                        if ui.add_enabled(count > 0, egui::Button::new("清空全部"))
+                            .on_hover_text("关闭数据集和原始表格，保留曲线工作区").clicked() {
+                            self.runtime.request(Request::CloseDataSources);
+                            self.upper = PlotPanelState::new("upper_plot", "上图", TraceKind::Time);
+                            self.lower = PlotPanelState::new("lower_plot", "下图", TraceKind::Psd);
+                        }
+                    });
+                });
+            }
+        });
+
+        ui.add_space(5.0);
+
+        // Group 2: 数据列表 (Python AnalysisWorkbench _build_series_group)
+        theme::card_frame(p).show(ui, |ui| {
+            ui.label(egui::RichText::new("数据列表").strong().color(p.text));
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().id_source("analysis_series_scroll").max_height(175.0).show(ui, |ui| {
                 if count == 0 {
-                    ui.label(egui::RichText::new("可点击左上角「打开数据」或直接把数据文件拖入窗口。").size(11.5).color(p.muted_text));
+                    ui.label(egui::RichText::new("可点击「加载文件」或拖入数据文件。").size(11.5).color(p.muted_text));
                 } else {
                     ui.add_enabled_ui(!self.snapshot.busy, |ui| {
                         for ds in &self.snapshot.datasets {
                             let active = self.snapshot.active_dataset == Some(ds.id);
-                            ui.horizontal(|ui| {
-                                if ui.selectable_label(active, &ds.dataset.title).clicked() && !active {
-                                    self.runtime.request(Request::SelectDataset { id: ds.id });
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("×").on_hover_text("关闭数据集").clicked() {
-                                        self.runtime.request(Request::RemoveDataset { id: ds.id });
-                                    }
-                                });
-                            });
+                            if ui.selectable_label(active, &ds.dataset.title).clicked() && !active {
+                                self.runtime.request(Request::SelectDataset { id: ds.id });
+                            }
                         }
                         for entry in &self.snapshot.tables {
                             let active = self.snapshot.active_table == Some(entry.id);
-                            ui.horizontal(|ui| {
-                                if ui.selectable_label(active, entry.title())
-                                    .on_hover_text(entry.source.display().to_string()).clicked() && !active {
-                                    self.runtime.request(Request::SelectTable { id: entry.id });
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("×").on_hover_text("关闭原始表格，曲线留在工作区").clicked() {
-                                        self.runtime.request(Request::RemoveTable { id: entry.id });
-                                    }
-                                });
-                            });
-                        }
-                    });
-                }
-
-                ui.separator();
-                for (slot, log, name) in [
-                    (PlotSlot::Upper, &self.snapshot.log_upper, "上图"),
-                    (PlotSlot::Lower, &self.snapshot.log_lower, "下图"),
-                ] {
-                    if log.is_some() && ui.small_button(format!("清除{name}日志")).clicked() {
-                        self.runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot }));
-                    }
-                }
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("通道列表").strong().size(12.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("全不选").clicked() {
-                            self.visible_channels.fill(false);
-                        }
-                        if ui.small_button("全选").clicked() {
-                            self.visible_channels.fill(true);
-                        }
-                    });
-                });
-                if let Some(analysis) = &self.snapshot.analysis {
-                    if self.snapshot.imported.as_ref().is_some_and(|imported| imported.dataset.is_some()
-                        && imported.table.metadata.get("import_kind").is_some_and(|kind| kind == "hac_trace")) {
-                        let mut preset = None;
-                        ui.add_enabled_ui(!self.snapshot.busy, |ui| {
-                            ui.menu_button("HAC 通道预设", |ui| {
-                                for name in vna_formats::HAC_GROUPS {
-                                    let indices = vna_formats::hac_group_indices(&self.snapshot.channels, name);
-                                    if ui.add_enabled(!indices.is_empty(), egui::Button::new(name)).clicked() {
-                                        preset = Some(indices);
-                                        ui.close_menu();
-                                    }
-                                }
-                            });
-                        });
-                        if let Some(indices) = preset {
-                            self.visible_channels.fill(false);
-                            for index in indices { self.visible_channels[index] = true; }
-                            for (slot, panel) in [(PlotSlot::Upper, &mut self.upper), (PlotSlot::Lower, &mut self.lower)] {
-                                panel.channel_selection = None;
-                                self.runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot }));
+                            if ui.selectable_label(active, entry.title())
+                                .on_hover_text(entry.source.display().to_string()).clicked() && !active {
+                                self.runtime.request(Request::SelectTable { id: entry.id });
                             }
                         }
-                    }
+                    });
+                }
+                if let Some(analysis) = &self.snapshot.analysis {
+                    ui.separator();
                     ui.label(
                         egui::RichText::new(format!(
                             "Fs {:.1}Hz · {}点 · RBW {:.3}Hz",
@@ -1236,58 +1310,171 @@ impl VnaEguiApp {
                             ui.painter().circle_filled(dot_rect.center(), 4.0, color);
                             ui.checkbox(&mut self.visible_channels[i], format!("{} [{}]", ch.name, ch.unit));
                         });
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "   RMS {:.4} · Peak {:.4}",
-                                ch.statistics.rms, ch.statistics.peak
-                            ))
-                            .size(10.0)
-                            .color(p.muted_text),
-                        );
                     }
                 } else if let Some(dataset) = &self.snapshot.dataset {
-                    ui.label(egui::RichText::new("VNA 存档谱 · 无原始时程").size(11.0).color(p.muted_text));
+                    ui.separator();
                     for (index, name) in dataset.channel_names.iter().enumerate() {
                         let unit = dataset.units.get(index).map_or("V", String::as_str);
                         ui.checkbox(&mut self.visible_channels[index], format!("{name} [{unit}]"));
                     }
-                } else {
-                    ui.label(egui::RichText::new("尚未加载通道数据").size(11.5).color(p.muted_text));
-                }
-            }
-        });
-
-        ui.add_space(6.0);
-
-        // Section 2: [+] 主处理 (inline right inside AnalysisWorkbench left panel!)
-        theme::card_frame(p).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let arrow = if self.analysis_proc_open { "▾" } else { "▸" };
-                if ui.selectable_label(false, egui::RichText::new(format!("{arrow} 主处理与滤波")).strong().color(p.accent)).clicked() {
-                    self.analysis_proc_open = !self.analysis_proc_open;
                 }
             });
-            if self.analysis_proc_open {
-                ui.add_space(4.0);
-                self.render_processing_controls(ui, p, true);
+
+            if self.snapshot.analysis.is_some()
+                && self.snapshot.imported.as_ref().is_some_and(|imported| imported.dataset.is_some()
+                    && imported.table.metadata.get("import_kind").is_some_and(|kind| kind == "hac_trace"))
+            {
+                let mut preset = None;
+                ui.add_enabled_ui(!self.snapshot.busy, |ui| {
+                    ui.menu_button("HAC 通道预设", |ui| {
+                        for name in vna_formats::HAC_GROUPS {
+                            let indices = vna_formats::hac_group_indices(&self.snapshot.channels, name);
+                            if ui.add_enabled(!indices.is_empty(), egui::Button::new(name)).clicked() {
+                                preset = Some(indices);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                });
+                if let Some(indices) = preset {
+                    self.visible_channels.fill(false);
+                    for index in indices { self.visible_channels[index] = true; }
+                    for (slot, panel) in [(PlotSlot::Upper, &mut self.upper), (PlotSlot::Lower, &mut self.lower)] {
+                        panel.channel_selection = None;
+                        self.runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot }));
+                    }
+                }
             }
+
+            ui.horizontal(|ui| {
+                ui.label("重命名");
+                ui.add(egui::TextEdit::singleline(&mut self.analysis_rename_edit).desired_width(84.0).hint_text("通道别名"));
+                ui.label("系数");
+                ui.add(egui::TextEdit::singleline(&mut self.analysis_factor_edit).desired_width(42.0));
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("全选").clicked() {
+                    self.visible_channels.fill(true);
+                }
+                if ui.button("全不选").clicked() {
+                    self.visible_channels.fill(false);
+                }
+                if ui.add_enabled(count > 0 && !self.snapshot.busy, egui::Button::new("刷新")).clicked() {
+                    self.runtime.request(Request::RefreshDataSources);
+                }
+                if ui.add_enabled(self.snapshot.readme.is_some(), egui::SelectableLabel::new(self.show_readme_panel, "查看 readme")).clicked() {
+                    self.show_readme_panel = !self.show_readme_panel;
+                }
+            });
         });
 
-        ui.add_space(6.0);
+        ui.add_space(5.0);
 
+        // Group 3: [+] 主处理 (Python AnalysisWorkbench _build_controls_group)
         theme::card_frame(p).show(ui, |ui| {
-            theme::section_title(ui, "工况说明", None, p);
-            ui.add_space(4.0);
-            ui.add(
-                egui::TextEdit::multiline(&mut self.notes_draft)
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("输入或编辑工况备注…"),
-            );
-            if ui.add_enabled(!self.snapshot.busy && self.notes_draft != self.snapshot.notes,
-                egui::Button::new("应用工况说明").small()).clicked() {
-                self.runtime.request(Request::SetNotes { notes: self.notes_draft.clone() });
+            let proc_title = if self.analysis_proc_open { "[-] 主处理" } else { "[+] 主处理" };
+            if ui.add(egui::Button::new(egui::RichText::new(proc_title).strong().color(p.text)).frame(false)).clicked() {
+                self.analysis_proc_open = !self.analysis_proc_open;
             }
+            if !self.analysis_proc_open {
+                return;
+            }
+            ui.add_space(4.0);
+            egui::Grid::new("analysis_main_proc_grid").spacing([6.0, 4.0]).show(ui, |ui| {
+                ui.label("PSD 来源");
+                let psd_label = if self.analysis_psd_source == 0 { "VNA raw aspec" } else { "Periodogram from time" };
+                egui::ComboBox::from_id_source("vi_psd_src")
+                    .selected_text(psd_label)
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_value(&mut self.analysis_psd_source, 0, "VNA raw aspec").changed() {
+                            let use_vna = plot::has_vna_spectra(&self.snapshot);
+                            self.upper.show_vna_spectra = use_vna;
+                            self.lower.show_vna_spectra = use_vna;
+                        }
+                        if ui.selectable_value(&mut self.analysis_psd_source, 1, "Periodogram from time").changed() {
+                            self.upper.show_vna_spectra = false;
+                            self.lower.show_vna_spectra = false;
+                            self.analysis_opts.method = SpectralMethod::Periodogram;
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("物理量");
+                egui::ComboBox::from_id_source("vi_proc_qty")
+                    .selected_text(match self.analysis_opts.quantity {
+                        Quantity::Original => "Original",
+                        Quantity::Acceleration => "Acceleration",
+                        Quantity::Velocity => "Velocity",
+                        Quantity::Displacement => "Displacement",
+                        Quantity::Force => "Force",
+                    })
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.analysis_opts.quantity, Quantity::Original, "Original");
+                        ui.selectable_value(&mut self.analysis_opts.quantity, Quantity::Acceleration, "Acceleration");
+                        ui.selectable_value(&mut self.analysis_opts.quantity, Quantity::Velocity, "Velocity");
+                        ui.selectable_value(&mut self.analysis_opts.quantity, Quantity::Displacement, "Displacement");
+                        ui.selectable_value(&mut self.analysis_opts.quantity, Quantity::Force, "Force");
+                    });
+                ui.end_row();
+
+                ui.checkbox(&mut self.analysis_opts.filter.lowpass_enabled, "Low");
+                ui.add_enabled(
+                    self.analysis_opts.filter.lowpass_enabled,
+                    egui::DragValue::new(&mut self.analysis_opts.filter.lowpass_hz).suffix(" Hz").clamp_range(0.1..=50000.0),
+                );
+                ui.end_row();
+
+                ui.checkbox(&mut self.analysis_opts.filter.highpass_enabled, "High");
+                ui.add_enabled(
+                    self.analysis_opts.filter.highpass_enabled,
+                    egui::DragValue::new(&mut self.analysis_opts.filter.highpass_hz).suffix(" Hz").clamp_range(0.01..=50000.0),
+                );
+                ui.end_row();
+
+                ui.checkbox(&mut self.analysis_opts.filter.detrend_enabled, "Detrend");
+                ui.horizontal(|ui| {
+                    ui.label("Order");
+                    ui.add(egui::DragValue::new(&mut self.analysis_opts.filter.order).clamp_range(1..=12));
+                });
+                ui.end_row();
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let has_data = self.snapshot.analysis.is_some();
+                ui.add_enabled_ui(has_data && !self.snapshot.busy, |ui| {
+                    if theme::primary_button(ui, "绘图", p).clicked() {
+                        self.runtime.request(Request::Analyze { options: self.analysis_opts.clone() });
+                        self.status_toast = Some("已提交后台重新计算并绘图…".into());
+                    }
+                });
+                let hold_txt = if self.analysis_hold_plots { "保持:开" } else { "保持:关" };
+                if ui.selectable_label(self.analysis_hold_plots, hold_txt).clicked() {
+                    self.analysis_hold_plots = !self.analysis_hold_plots;
+                }
+                if ui.button("清空图像").clicked() {
+                    for slot in [PlotSlot::Upper, PlotSlot::Lower] {
+                        self.runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot }));
+                    }
+                }
+                if ui.add_enabled(self.snapshot.dataset.is_some(), egui::Button::new("导出数据")).clicked() {
+                    let filters = if self.snapshot.analysis.is_none() {
+                        &dialogs::SAVE_MEASUREMENT_FILTERS[..1]
+                    } else { dialogs::SAVE_MEASUREMENT_FILTERS };
+                    if let Some(path) = dialogs::save_file("导出测量数据", "measurement.vna", "vna", filters) {
+                        self.save_measurement(path);
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new("更多参数与 IDE 标定")
+                .default_open(false)
+                .show(ui, |ui| {
+                    self.render_processing_controls(ui, p, true);
+                });
         });
     }
 
@@ -1299,7 +1486,7 @@ impl VnaEguiApp {
                 ui.add_space(6.0);
                 ui.add(
                     egui::TextEdit::multiline(&mut self.notes_draft)
-                        .desired_rows(10)
+                        .desired_rows(12)
                         .desired_width(f32::INFINITY)
                         .hint_text("输入当前试验工况描述、传感器位置、测试条件等备注…"),
                 );
@@ -1325,188 +1512,154 @@ impl VnaEguiApp {
             return;
         }
 
-        // Controls mode: Compact device/backend bar + Python MainWindow 2x2 instrument grid!
-        theme::card_frame(p).show(ui, |ui| {
-            ui.set_enabled(idle);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("设备:").strong().size(11.5));
-                egui::ComboBox::from_id_source("acq_backend")
-                    .selected_text(BACKENDS[self.backend_index].1)
-                    .width((ui.available_width() - 40.0).max(110.0))
-                    .show_ui(ui, |ui| {
-                        for (idx, &(_, label)) in BACKENDS.iter().enumerate() {
-                            if ui.selectable_value(&mut self.backend_index, idx, label).changed() {
-                                self.device_text.clear();
-                                self.acq_state.usb_ranges = Default::default();
-                            }
-                        }
-                    });
-            });
-            let backend = BACKENDS[self.backend_index].0;
-            if backend == "replay" {
-                ui.horizontal(|ui| {
-                    if ui.small_button("选文件…").clicked() {
-                        if let Some(path) = dialogs::open_file("选择回放数据", dialogs::DATA_FILTERS) {
-                            self.replay_path = Some(path);
-                        }
-                    }
-                    if ui.small_button("选目录…").clicked() {
-                        if let Some(dir) = dialogs::pick_folder("选择连续记录或 DASP 目录") {
-                            self.replay_path = Some(dir);
-                        }
-                    }
-                    if let Some(rp) = &self.replay_path {
-                        let name = rp.file_name().unwrap_or(rp.as_os_str()).to_string_lossy();
-                        ui.label(egui::RichText::new(name).size(10.5).color(p.muted_text))
-                            .on_hover_text(rp.display().to_string());
-                    }
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.device_text).desired_width((ui.available_width() - 56.0).max(80.0)).hint_text("设备名/IP"));
-                    if ui.add_enabled(backend != "netdaq" || !self.device_text.trim().is_empty(),
-                        egui::Button::new("查询").small()).clicked() {
-                        if backend == "netdaq" {
-                            self.runtime.request(Request::ProbeNetDaq { device: self.device_text.trim().into() });
-                        } else {
-                            self.runtime.request(Request::Probe);
-                        }
-                    }
-                });
-                if backend == "netdaq" {
-                    if ui.small_button("选择 NetDAQ 配置…").clicked() {
-                        if let Some(path) = dialogs::open_file("打开 NetDAQ TCP 已核实配置", &[("NetDAQ 配置 (*.json)", "*.json")]) {
-                            self.netdaq_profile = Some(path);
-                        }
-                    }
-                } else {
-                    for d in self.snapshot.devices.iter().filter(|device| device.backend == backend) {
-                        if ui.selectable_label(self.device_text == d.name, format!("{} ({})", d.name, d.product_type)).clicked() {
-                            self.device_text = d.name.clone();
-                        }
-                    }
-                }
-            }
-        });
-
-        if BACKENDS[self.backend_index].0 == "usb" {
-            ui.add_space(4.0);
-            theme::card_frame(p).show(ui, |ui| {
-                self.render_usb_display_ranges(ui);
-            });
-        }
-
-        ui.add_space(6.0);
-
-        // Signature 2x2 Instrument Grid:
-        // Row 1: [ 通道设置 ] [ 频率范围 ]
+        // Pure Python MainWindow 2x2 grid (_build_legacy_left_panel):
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        ui.spacing_mut().button_padding = Vec2::new(5.0, 3.0);
+        ui.spacing_mut().interact_size.x = 28.0;
+        let dense_frame = |p: Palette| theme::card_frame(p).inner_margin(Margin::symmetric(7.0, 6.0));
+        // Row 1: (0,0) 通道设置 | (0,1) 频率范围
         ui.columns(2, |cols| {
-            // Top-Left: 通道设置
+            // (0,0) 通道设置 (_build_legacy_channel_panel)
             cols[0].vertical(|ui| {
-                theme::card_frame(p).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("通道设置").strong().color(p.accent).size(12.5));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("详").on_hover_text("打开完整通道设置").clicked() {
-                                self.acq_state.tab = acquisition_view::AcqTab::Channels;
-                                self.page = NavPage::AcqSettings;
-                            }
-                        });
+                dense_frame(p).show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("通道设置").strong().color(p.accent));
                     });
                     ui.set_enabled(idle);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("采样率:").size(11.0));
-                        ui.add(egui::DragValue::new(&mut self.session_draft.acquisition.sample_rate).speed(64.0).clamp_range(128.0..=102400.0).suffix("Hz"));
-                    });
-                    ui.separator();
-                    for (i, ch) in self.session_draft.ai_channels.iter_mut().enumerate() {
-                        let color = theme::trace_color(i, self.dark);
+                    let ch_len = self.session_draft.ai_channels.len();
+                    if ch_len > 0 {
+                        let idx = self.test_selected_channel.min(ch_len - 1);
+                        self.test_selected_channel = idx;
+                        let ch_names: Vec<_> = self.session_draft.ai_channels.iter().map(|c| c.name.clone()).collect();
+                        let (ch_name, mut ch_enabled) = {
+                            let ch = &self.session_draft.ai_channels[idx];
+                            (ch.name.clone(), ch.enabled)
+                        };
                         ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                            ui.painter().circle_filled(r.center(), 3.8, color);
-                            let mut visible = !self.hidden_acquisition_channels.contains(&ch.name);
-                            if ui.checkbox(&mut visible, ch.display_name()).changed() {
-                                if visible {
-                                    self.hidden_acquisition_channels.remove(&ch.name);
-                                } else {
-                                    self.hidden_acquisition_channels.insert(ch.name.clone());
-                                }
-                                for panel in [&mut self.upper, &mut self.lower] {
-                                    if let Some(selected) = &mut panel.channel_selection {
-                                        selected.retain(|name| name != &ch.name);
-                                        if visible { selected.push(ch.name.clone()); }
+                            egui::ComboBox::from_id_source("legacy_ch_sel")
+                                .width((ui.available_width() - 56.0).max(52.0))
+                                .selected_text(&ch_name)
+                                .show_ui(ui, |ui| {
+                                    for (i, n) in ch_names.iter().enumerate() {
+                                        ui.selectable_value(&mut self.test_selected_channel, i, n);
                                     }
-                                }
-                            }
-                            if ui.add_enabled(idle, egui::Checkbox::new(&mut ch.dc_removal_enabled, "DC")).on_hover_text("去直流").changed() {
-                                ch.dc_removal_configured = true;
+                                });
+                            if ui.checkbox(&mut ch_enabled, "启用").changed() {
+                                self.session_draft.ai_channels[idx].enabled = ch_enabled;
                             }
                         });
-                    }
-                    ui.separator();
-                    ui.checkbox(&mut self.session_draft.acquisition.excitation.enabled, "激励源");
-                    if self.session_draft.acquisition.excitation.enabled {
+                        let is_usb = BACKENDS[self.backend_index].0 == "usb";
                         ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut self.session_draft.acquisition.excitation.tone_hz).speed(1.0).clamp_range(1.0..=20000.0).suffix("Hz"));
-                            ui.add(egui::DragValue::new(&mut self.session_draft.acquisition.excitation.amplitude).speed(0.1).clamp_range(0.01..=10.0).suffix("V"));
+                            if is_usb {
+                                ui.menu_button("USB量程", |ui| {
+                                    self.acq_state.usb_ranges.render(ui, &mut self.session_draft, !idle);
+                                });
+                            } else {
+                                let ch = &mut self.session_draft.ai_channels[idx];
+                                ui.add(egui::DragValue::new(&mut ch.full_scale).speed(0.5).clamp_range(0.01..=100.0).suffix("V"));
+                            }
+                            let ch = &mut self.session_draft.ai_channels[idx];
+                            egui::ComboBox::from_id_source("legacy_ch_coup")
+                                .width((ui.available_width() - 4.0).max(52.0))
+                                .selected_text(match ch.coupling.as_str() {
+                                    "ac" => "AC",
+                                    "bias" => "IEPE",
+                                    _ => "DC",
+                                })
+                                .show_ui(ui, |ui| {
+                                    if !is_usb {
+                                        ui.selectable_value(&mut ch.coupling, "ac".into(), "AC");
+                                    }
+                                    if ui.selectable_value(&mut ch.coupling, "dc".into(), "DC").changed() && is_usb {
+                                        ch.iepe_enabled = false;
+                                    }
+                                    if ui.selectable_value(&mut ch.coupling, "bias".into(), "IEPE").changed() && is_usb {
+                                        ch.iepe_enabled = true;
+                                        ch.iepe_current_ma = 0.0;
+                                    }
+                                });
+                        });
+                        let ch = &mut self.session_draft.ai_channels[idx];
+                        ui.vertical_centered(|ui| {
+                            ui.label(egui::RichText::new("通道标签").size(11.0).color(p.muted_text));
+                        });
+                        ui.add(egui::TextEdit::singleline(&mut ch.label).desired_width(f32::INFINITY).hint_text(&ch.name));
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut ch.sensitivity).speed(0.1).clamp_range(1e-6..=1e6));
+                            ui.add(egui::TextEdit::singleline(&mut ch.engineering_unit).desired_width((ui.available_width() - 30.0).max(34.0)));
+                            ui.label("/V");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut ch.db_reference).speed(0.01).clamp_range(1e-12..=1e12));
+                            ui.label("0dB");
                         });
                     }
                 });
             });
 
-            // Top-Right: 频率范围
+            // (0,1) 频率范围 (_build_legacy_frequency_panel)
             cols[1].vertical(|ui| {
-                theme::card_frame(p).show(ui, |ui| {
-                    ui.label(egui::RichText::new("频率范围").strong().color(p.accent).size(12.5));
+                dense_frame(p).show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("频率范围").strong().color(p.accent));
+                    });
                     ui.set_enabled(idle);
                     let acq = &mut self.session_draft.acquisition;
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("带宽:").size(11.0));
-                        ui.add(egui::DragValue::new(&mut acq.bandwidth_hz).speed(50.0).clamp_range(10.0..=51200.0).suffix("Hz"));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("帧长:").size(11.0));
-                        ui.add(egui::DragValue::new(&mut acq.frame_size).speed(128.0).clamp_range(128..=65536));
-                    });
-                    let df = acq.sample_rate / acq.frame_size.max(1) as f64;
-                    let block_s = acq.frame_size as f64 / acq.sample_rate.max(1.0);
-                    ui.label(egui::RichText::new(format!("Δf {df:.2}Hz · T {block_s:.2}s")).size(10.5).color(p.muted_text));
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("重叠:").size(11.0));
-                        ui.add(egui::DragValue::new(&mut acq.overlap_percent).clamp_range(0..=100).suffix("%"));
-                        if ui.selectable_label(acq.overlap_percent == 100, "最大").changed() && acq.overlap_percent != 100 {
-                            acq.overlap_percent = 100;
-                        }
-                    });
-                    let win_name = vna_core::dsp::acquisition_window_index(&acq.processing_window)
-                        .map_or(acq.processing_window.as_str(), |idx| vna_core::dsp::ACQUISITION_WINDOWS[idx].name);
-                    egui::ComboBox::from_id_source("grid_acq_win")
+                    let bw_text = if acq.bandwidth_hz >= 1000.0 {
+                        format!("BW={:.2}KHz", acq.bandwidth_hz / 1000.0)
+                    } else {
+                        format!("BW={:.0}Hz", acq.bandwidth_hz)
+                    };
+                    egui::ComboBox::from_id_source("legacy_bw_combo")
                         .width(ui.available_width().max(80.0))
-                        .selected_text(win_name)
+                        .selected_text(bw_text)
                         .show_ui(ui, |ui| {
-                            for w in vna_core::dsp::ACQUISITION_WINDOWS {
-                                ui.selectable_value(&mut acq.processing_window, w.name.into(), w.name);
+                            for (label, bw_hz) in [
+                                ("BW=500Hz", 500.0),
+                                ("BW=1.0KHz", 1000.0),
+                                ("BW=1.6KHz", 1600.0),
+                                ("BW=2.56KHz", 2560.0),
+                                ("BW=5.12KHz", 5120.0),
+                                ("BW=10.24KHz", 10240.0),
+                                ("BW=20.48KHz", 20480.0),
+                                ("BW=51.2KHz", 51200.0),
+                            ] {
+                                if ui.selectable_label((acq.bandwidth_hz - bw_hz).abs() < 1.0, label).clicked() {
+                                    acq.bandwidth_hz = bw_hz;
+                                    acq.sample_rate = bw_hz * 2.56;
+                                }
                             }
                         });
+                    ui.add_enabled(false, egui::Button::new("抗混叠滤波"));
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("记录长度").size(11.0).color(p.muted_text));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("2048").size(10.5).color(p.muted_text));
+                        ui.add(egui::DragValue::new(&mut acq.frame_size).speed(128.0).clamp_range(128..=65536));
+                        ui.label(egui::RichText::new("8192").size(10.5).color(p.muted_text));
+                    });
+                    let mut slider_val = (acq.frame_size as i32).clamp(128, 16384);
+                    if ui.add(egui::Slider::new(&mut slider_val, 512..=8192).show_value(false)).changed() {
+                        acq.frame_size = ((slider_val / 256).max(1) * 256) as usize;
+                    }
+                    let df = acq.sample_rate / acq.frame_size.max(1) as f64;
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new(format!("dF={df:.3} Hz")).size(11.0).color(p.text));
+                    });
                 });
             });
         });
 
         ui.add_space(6.0);
 
-        // Row 2: [ 处理 ] [ 触发 ]
+        // Row 2: (1,0) 处理 | (1,1) 触发
         ui.columns(2, |cols| {
-            // Bottom-Left: 处理
+            // (1,0) 处理 (_build_legacy_processing_panel)
             cols[0].vertical(|ui| {
-                theme::card_frame(p).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("处理").strong().color(p.accent).size(12.5));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("模态").on_hover_text("智能选锤与模态窗").clicked() {
-                                self.acq_state.tab = acquisition_view::AcqTab::SmartHit;
-                                self.page = NavPage::AcqSettings;
-                            }
-                        });
+                dense_frame(p).show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("处理").strong().color(p.accent));
                     });
                     ui.set_enabled(idle);
                     let acq = &mut self.session_draft.acquisition;
@@ -1522,31 +1675,83 @@ impl VnaEguiApp {
                             ui.selectable_value(&mut acq.averaging.mode, "exponential".into(), "指数平均");
                             ui.selectable_value(&mut acq.averaging.mode, "peak".into(), "峰值保持");
                         });
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("次数:").size(11.0));
-                        ui.add(egui::DragValue::new(&mut acq.averaging.count).clamp_range(1..=10000));
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("平均次数").size(11.0).color(p.muted_text));
                     });
-                    if acq.averaging.mode == "exponential" {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("α:").size(11.0));
-                            ui.add(egui::DragValue::new(&mut acq.averaging.exponential_alpha).speed(0.02).clamp_range(0.01..=1.0));
-                        });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("1").size(10.5).color(p.muted_text));
+                        ui.add(egui::DragValue::new(&mut acq.averaging.count).clamp_range(1..=10000));
+                        ui.label(egui::RichText::new("1000").size(10.5).color(p.muted_text));
+                    });
+                    let mut cnt = (acq.averaging.count as i32).clamp(1, 1000);
+                    if ui.add(egui::Slider::new(&mut cnt, 1..=1000).show_value(false)).changed() {
+                        acq.averaging.count = cnt as usize;
                     }
-                    ui.checkbox(&mut acq.zero_padding, "相关补零 (Zp)");
+
+                    let reject_label = match (acq.modal.reject_overload, acq.modal.reject_double_hit) {
+                        (false, false) => "不剔除",
+                        (true, false) => "过载剔除",
+                        (false, true) => "双击剔除",
+                        (true, true) => "全部剔除",
+                    };
+                    egui::ComboBox::from_id_source("grid_reject_mode")
+                        .width(ui.available_width().max(80.0))
+                        .selected_text(reject_label)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(!acq.modal.reject_overload && !acq.modal.reject_double_hit, "不剔除").clicked() {
+                                acq.modal.reject_overload = false;
+                                acq.modal.reject_double_hit = false;
+                            }
+                            if ui.selectable_label(acq.modal.reject_overload && !acq.modal.reject_double_hit, "过载剔除").clicked() {
+                                acq.modal.reject_overload = true;
+                                acq.modal.reject_double_hit = false;
+                            }
+                            if ui.selectable_label(!acq.modal.reject_overload && acq.modal.reject_double_hit, "双击剔除").clicked() {
+                                acq.modal.reject_overload = false;
+                                acq.modal.reject_double_hit = true;
+                            }
+                            if ui.selectable_label(acq.modal.reject_overload && acq.modal.reject_double_hit, "全部剔除").clicked() {
+                                acq.modal.reject_overload = true;
+                                acq.modal.reject_double_hit = true;
+                            }
+                        });
+
+                    let overlap_label = match acq.overlap_percent {
+                        0 => "无重叠",
+                        50 => "50%重叠",
+                        100 => "最大重叠",
+                        p_val => {
+                            let _ = p_val;
+                            "自定义重叠"
+                        }
+                    };
+                    egui::ComboBox::from_id_source("grid_overlap_combo")
+                        .width(ui.available_width().max(80.0))
+                        .selected_text(overlap_label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut acq.overlap_percent, 0, "无重叠");
+                            ui.selectable_value(&mut acq.overlap_percent, 50, "50%重叠");
+                            ui.selectable_value(&mut acq.overlap_percent, 100, "最大重叠");
+                        });
+
+                    let win_name = vna_core::dsp::acquisition_window_index(&acq.processing_window)
+                        .map_or(acq.processing_window.as_str(), |idx| vna_core::dsp::ACQUISITION_WINDOWS[idx].name);
+                    egui::ComboBox::from_id_source("grid_acq_win")
+                        .width(ui.available_width().max(80.0))
+                        .selected_text(win_name)
+                        .show_ui(ui, |ui| {
+                            for w in vna_core::dsp::ACQUISITION_WINDOWS {
+                                ui.selectable_value(&mut acq.processing_window, w.name.into(), w.name);
+                            }
+                        });
                 });
             });
 
-            // Bottom-Right: 触发
+            // (1,1) 触发 (_build_legacy_trigger_panel)
             cols[1].vertical(|ui| {
-                theme::card_frame(p).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("触发").strong().color(p.accent).size(12.5));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("详").on_hover_text("完整触发设置").clicked() {
-                                self.acq_state.tab = acquisition_view::AcqTab::TriggerAvg;
-                                self.page = NavPage::AcqSettings;
-                            }
-                        });
+                dense_frame(p).show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("触发").strong().color(p.accent));
                     });
                     ui.set_enabled(idle);
                     let trig = &mut self.session_draft.acquisition.trigger;
@@ -1562,24 +1767,42 @@ impl VnaEguiApp {
                             }
                         });
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("源:").size(11.0));
                         egui::ComboBox::from_id_source("grid_trig_src")
-                            .width((ui.available_width() - 24.0).max(52.0))
+                            .width((ui.available_width() * 0.48).max(46.0))
                             .selected_text(&trig.source)
                             .show_ui(ui, |ui| {
                                 for name in &ai_channels {
                                     ui.selectable_value(&mut trig.source, name.clone(), name);
                                 }
                             });
+                        let pct_label = trig.level_percent.map_or("Abs(V)".into(), |v| format!("{v:.0}%"));
+                        egui::ComboBox::from_id_source("grid_trig_pct")
+                            .width((ui.available_width() - 2.0).max(46.0))
+                            .selected_text(pct_label)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut trig.level_percent, None, "Abs(V)");
+                                for p_val in [5.0, 10.0, 25.0, 50.0, 75.0] {
+                                    ui.selectable_value(&mut trig.level_percent, Some(p_val), format!("{p_val:.0}%"));
+                                }
+                            });
                     });
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("阈:").size(11.0));
-                        ui.add(egui::DragValue::new(&mut trig.level).speed(0.05).clamp_range(0.0001..=100.0).suffix("V"));
+                        ui.label(egui::RichText::new("Abs Level (V)").size(10.5).color(p.muted_text));
+                        ui.add(egui::DragValue::new(&mut trig.level).speed(0.05).clamp_range(0.0001..=100.0));
+                    });
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("延迟").size(11.0).color(p.muted_text));
                     });
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("预:").size(11.0));
-                        ui.add(egui::DragValue::new(&mut trig.pretrigger_samples).speed(1.0).clamp_range(-99..=100).suffix("%"));
+                        ui.label(egui::RichText::new("-100").size(10.0).color(p.muted_text));
+                        ui.add(egui::DragValue::new(&mut trig.pretrigger_samples).speed(1.0).clamp_range(-99..=100));
+                        ui.label(egui::RichText::new("100").size(10.0).color(p.muted_text));
                     });
+                    let mut delay = trig.pretrigger_samples.clamp(-99, 100);
+                    if ui.add(egui::Slider::new(&mut delay, -99..=100).show_value(false)).changed() {
+                        trig.pretrigger_samples = delay;
+                    }
+                    ui.checkbox(&mut trig.enabled, "触发启用");
                 });
             });
         });
@@ -1934,6 +2157,82 @@ mod tests {
         sync_log_plot(&mut panel, Some(&log), Some(&new_log));
         assert_eq!(panel.ranges(), [None, None]);
     }
+
+    #[test]
+    fn test_product_layout_fits_960x600() {
+        let ctx = egui::Context::default();
+        let startup = Options {
+            product: Product::Test,
+            startup_path: None,
+            workspace_path: None,
+            startup_measurement_stdin: false,
+            startup_acquisition: None,
+            smoke_ms: None,
+            report: None,
+            window_size: Some((960, 600)),
+        };
+        let mut app = VnaEguiApp::new_with_context(&ctx, startup, Instant::now());
+        app.startup_default_pending = false;
+        let channels: Vec<String> = app.snapshot.session.ai_channels.iter().map(|c| c.name.clone()).collect();
+        if !channels.is_empty() {
+            app.snapshot.channels = channels.clone();
+            let samples: Vec<Vec<f64>> = (0..channels.len())
+                .map(|c| (0..128).map(|i| ((i as f64) * 0.1 + c as f64).sin()).collect())
+                .collect();
+            let mut s = app.snapshot.session.clone();
+            s.acquisition.frame_size = 128;
+            let frame = vna_core::Frame {
+                sample_rate: s.acquisition.sample_rate,
+                channel_names: channels,
+                volts: samples,
+                frame_index: 0,
+                start_unix_ns: 0,
+                metadata: Default::default(),
+            };
+            if let Ok(mut proc) = vna_core::dsp::Processor::new(s, false) {
+                if let Ok(meas) = proc.process(&frame) {
+                    app.snapshot.measurement = Some(std::sync::Arc::new(meas));
+                    app.snapshot.time = std::sync::Arc::new(frame.volts);
+                }
+            }
+        }
+        let p = Palette::of(false);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0))),
+            ..Default::default()
+        };
+        let mut content_rect = egui::Rect::NOTHING;
+        for _ in 0..4 {
+            let _ = ctx.run(input.clone(), |ctx| {
+                app.render_top_bar(ctx, p);
+                app.render_bottom_bar(ctx, p);
+                app.render_inspector(ctx, p);
+                let panel = egui::CentralPanel::default()
+                    .frame(egui::Frame::none().fill(p.window_bg).inner_margin(Margin::same(8.0)))
+                    .show(ctx, |ui| {
+                        app.render_test_toolbar(ui, p);
+                        ui.add_space(4.0);
+                        let avail = ui.available_height();
+                        let each = (avail - 8.0) * 0.5;
+                        let vis = vec![true; app.snapshot.channels.len()];
+                        plot::render_plot_panel_with_axis_strip(
+                            ui, &mut app.upper, &app.snapshot, PlotSlot::Upper, &vis, p, each, None, &mut app.status_toast,
+                        );
+                        ui.add_space(8.0);
+                        plot::render_plot_panel_with_axis_strip(
+                            ui, &mut app.lower, &app.snapshot, PlotSlot::Lower, &vis, p, each, None, &mut app.status_toast,
+                        );
+                        ui.min_rect()
+                    });
+                content_rect = panel.inner;
+            });
+        }
+        assert!(
+            ctx.screen_rect().expand(1.0).contains_rect(content_rect),
+            "PythonVNATest 960x600 overflow: content_rect={:?}, screen={:?}",
+            content_rect, ctx.screen_rect()
+        );
+    }
 }
 
 impl eframe::App for VnaEguiApp {
@@ -1965,6 +2264,10 @@ impl eframe::App for VnaEguiApp {
         let panel = egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(p.window_bg).inner_margin(Margin::same(8.0)))
             .show(ctx, |ui| {
+                if self.product == Product::Test {
+                    self.render_test_toolbar(ui, p);
+                    ui.add_space(4.0);
+                }
                 match self.page {
                 NavPage::MainPlots => {
                     if self.product == Product::Analysis {
@@ -2006,7 +2309,7 @@ impl eframe::App for VnaEguiApp {
                             let render_fn = if self.product == Product::Test {
                                 plot::render_plot_panel_with_axis_strip
                             } else {
-                                plot::render_plot_panel
+                                plot::render_plot_panel_analysis_style
                             };
                             if self.single_plot {
                                 render_fn(
@@ -2166,6 +2469,7 @@ impl eframe::App for VnaEguiApp {
         self.lower.render_detached(ctx, PlotSlot::Lower, p, &mut self.status_toast);
         self.handle_dropped_files(ctx);
         self.render_readme_editor(ctx);
+        self.render_device_dialog(ctx, p);
         let first_frame = self.frames_painted == 0;
         self.frames_painted += 1;
         self.first_frame_ms.get_or_insert_with(|| self.entered.elapsed().as_secs_f64() * 1000.0);

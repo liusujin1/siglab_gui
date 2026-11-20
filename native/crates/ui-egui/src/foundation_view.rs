@@ -149,83 +149,76 @@ fn draw(ui: &mut egui::Ui, id: &str, data: &[WorkspaceCurve], references: &[(Str
 pub fn render(ui: &mut egui::Ui, state: &mut State, snapshot: &Snapshot, runtime: &Runtime, p: Palette, toast: &mut Option<String>) {
     let vibration = foundation::sources(snapshot, true);
     let stiffness = foundation::sources(snapshot, false);
-    theme::card_frame(p).show(ui, |ui| {
-        ui.add_enabled_ui(!snapshot.busy, |ui| {
-            // Row 1: Data & reference channel selectors (matching Python _build_foundation_tab top strip)
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("导入数据").clicked() {
-                    let mut paths = dialogs::open_files("打开地面振动数据", dialogs::DATA_FILTERS, true);
-                    if paths.len() == 1 {
-                        runtime.request(Request::Load { path: paths.remove(0) });
-                    } else if !paths.is_empty() {
-                        runtime.request(Request::LoadMany { paths });
-                    }
-                }
-                ui.separator();
-                ui.label("振动数据");
-                if choose_source(ui, "foundation-vibration", &vibration, &mut state.vibration) {
-                    state.vibration_channels.clear();
-                    if let Some(source) = vibration.iter().find(|source| Some(&source.key) == state.vibration.as_ref()) {
-                        state.vibration_channels.extend(source.channels.keys().copied());
-                    }
-                }
+    ui.add_enabled_ui(!snapshot.busy, |ui| {
+        egui::Grid::new("foundation_file_grid").spacing([6.0, 4.0]).show(ui, |ui| {
+            ui.label("振动文件");
+            if choose_source(ui, "foundation-vibration", &vibration, &mut state.vibration) {
+                state.vibration_channels.clear();
                 if let Some(source) = vibration.iter().find(|source| Some(&source.key) == state.vibration.as_ref()) {
-                    ui.menu_button(format!("振动通道 ({})", state.vibration_channels.len()), |ui| {
-                        choose_channels(ui, source, &mut state.vibration_channels, None);
-                    });
+                    state.vibration_channels.extend(source.channels.keys().copied());
                 }
-                ui.separator();
-                ui.label("动刚度数据");
-                if choose_source(ui, "foundation-stiffness", &stiffness, &mut state.stiffness) {
-                    state.reference = None;
-                    state.responses.clear();
-                    if let Some(source) = stiffness.iter().find(|source| Some(&source.key) == state.stiffness.as_ref()) {
-                        state.reference = source.references.keys().next().copied();
-                        state.responses.extend(source.channels.keys().copied().filter(|index| Some(*index) != state.reference));
-                    }
+            }
+            ui.label("振动通道");
+            if let Some(source) = vibration.iter().find(|source| Some(&source.key) == state.vibration.as_ref()) {
+                ui.menu_button(format!("通道 ({})", state.vibration_channels.len()), |ui| {
+                    choose_channels(ui, source, &mut state.vibration_channels, None);
+                });
+            } else {
+                ui.label("—");
+            }
+            if ui.button("导入数据").clicked() {
+                let mut paths = dialogs::open_files("打开地面振动数据", dialogs::DATA_FILTERS, true);
+                if paths.len() == 1 {
+                    runtime.request(Request::Load { path: paths.remove(0) });
+                } else if !paths.is_empty() {
+                    runtime.request(Request::LoadMany { paths });
                 }
+            }
+            ui.end_row();
+
+            ui.label("动刚度文件");
+            if choose_source(ui, "foundation-stiffness", &stiffness, &mut state.stiffness) {
+                state.reference = None;
+                state.responses.clear();
                 if let Some(source) = stiffness.iter().find(|source| Some(&source.key) == state.stiffness.as_ref()) {
-                    let label = state.reference.and_then(|key| source.references.get(&key)).map_or("参考通道", String::as_str);
-                    egui::ComboBox::from_id_source("foundation-reference").selected_text(label).width(88.0).show_ui(ui, |ui| {
+                    state.reference = source.references.keys().next().copied();
+                    state.responses.extend(source.channels.keys().copied().filter(|index| Some(*index) != state.reference));
+                }
+            }
+            ui.label("响应通道");
+            ui.horizontal(|ui| {
+                if let Some(source) = stiffness.iter().find(|source| Some(&source.key) == state.stiffness.as_ref()) {
+                    let label = state.reference.and_then(|key| source.references.get(&key)).map_or("参考", String::as_str);
+                    egui::ComboBox::from_id_source("foundation-reference").selected_text(label).width(82.0).show_ui(ui, |ui| {
                         for (&key, name) in &source.references {
                             ui.selectable_value(&mut state.reference, Some(key), name);
                         }
                     });
-                    ui.menu_button(format!("响应通道 ({})", state.responses.len()), |ui| {
+                    ui.menu_button(format!("响应 ({})", state.responses.len()), |ui| {
                         choose_channels(ui, source, &mut state.responses, state.reference);
                     });
-                }
-                let selection = state.selection();
-                let can_compute = selection.vibration_source.is_some() || selection.stiffness_source.is_some();
-                if ui.add_enabled(can_compute, egui::Button::new("计算").fill(p.accent_soft)).clicked() {
-                    runtime.request(Request::Foundation(selection));
+                } else {
+                    ui.label("—");
                 }
             });
+            let selection = state.selection();
+            let can_compute = selection.vibration_source.is_some() || selection.stiffness_source.is_some();
+            if ui.add_enabled(can_compute, egui::Button::new("计算").fill(p.accent_soft)).clicked() {
+                runtime.request(Request::Foundation(selection));
+            }
+            ui.end_row();
+        });
 
-            // Row 2: VC A-F inline checkboxes + layout mode
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("VC 参考:").size(11.5).color(p.muted_text));
-                for (enabled, level) in state.levels.iter_mut().zip(vc::LEVELS) {
-                    ui.checkbox(enabled, level.name());
-                }
-                ui.separator();
-                ui.checkbox(&mut state.reference_line, "动刚度参考线");
-                ui.separator();
-                ui.selectable_value(&mut state.stacked_plots, true, "三图堆叠");
-                ui.selectable_value(&mut state.stacked_plots, false, "单图切换");
-                if !state.stacked_plots {
-                    ui.selectable_value(&mut state.trace, TraceKind::ThirdOctave, "1/3倍频");
-                    ui.selectable_value(&mut state.trace, TraceKind::DynamicStiffness, "动刚度");
-                    ui.selectable_value(&mut state.trace, TraceKind::Coherence, "相干性");
-                }
-            });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("VC参考线");
+            for (enabled, level) in state.levels.iter_mut().zip(vc::LEVELS) {
+                ui.checkbox(enabled, level.name());
+            }
+            ui.checkbox(&mut state.reference_line, "动刚度参考线");
         });
     });
 
     let Some(report) = &snapshot.foundation_report else {
-        theme::card_frame(p).show(ui, |ui| {
-            ui.label(egui::RichText::new("请选择振动数据或动刚度数据后点击「计算」，将并排展示 Ground Vibration / Dynamic Stiffness / Coherence。").color(p.muted_text));
-        });
         return;
     };
     let current = state.selection();
@@ -237,86 +230,70 @@ pub fn render(ui: &mut egui::Ui, state: &mut State, snapshot: &Snapshot, runtime
     }
 
     let levels: Vec<_> = state.levels.iter().zip(vc::LEVELS).filter_map(|(&enabled, level)| enabled.then_some(level)).collect();
-    let render_plot_card = |ui: &mut egui::Ui, state: &mut State, trace: TraceKind, title: &str, height: f32, toast: &mut Option<String>| {
+    let plot_h = ((ui.available_height() - 96.0) / 3.0).clamp(150.0, 260.0);
+    for (trace, title, plot_id) in [
+        (TraceKind::ThirdOctave, "Ground Vibration", "foundation-vibration-plot"),
+        (TraceKind::DynamicStiffness, "Dynamic Stiffness", "foundation-stiffness-plot"),
+        (TraceKind::Coherence, "Coherence", "foundation-coherence-plot"),
+    ] {
         let curves = report.curves(trace);
         let references = if trace != TraceKind::DynamicStiffness || state.reference_line {
             foundation::reference_curves(trace, curves, &levels)
         } else {
             vec![]
         };
-        theme::card_frame(p).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new(title).strong().color(p.accent));
-                ui.separator();
-                if ui.add_enabled(!snapshot.busy && !curves.is_empty(), egui::Button::new("加入工作区")).clicked() {
-                    runtime.request(Request::Workspace(WorkspaceRequest::AddCurves(curves.to_vec())));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(title).strong().color(p.text));
+            if ui.button("图窗").clicked() {
+                state.trace = trace;
+                state.detached = true;
+            }
+            if ui.add_enabled(!curves.is_empty(), egui::Button::new("导出数据")).clicked() {
+                if let Some(path) = dialogs::save_file("导出地面振动", "foundation.csv", "csv", &[("CSV", "*.csv")]) {
+                    let columns: Vec<_> = curves.iter().enumerate().map(|(index, curve)| {
+                        (curve.name.clone(), index, vna_ui::plot_data::workspace_curve(curve, &Default::default()))
+                    }).collect();
+                    *toast = Some(match vna_ui::plot_interactions::export(&path, &columns, &Default::default(), Default::default()) {
+                        Ok(()) => format!("已导出 {}", path.display()), Err(error) => error.to_string(),
+                    });
                 }
-                if ui.add_enabled(!curves.is_empty(), egui::Button::new("导出 CSV")).clicked() {
-                    if let Some(path) = dialogs::save_file("导出地面振动", "foundation.csv", "csv", &[("CSV", "*.csv")]) {
-                        let columns: Vec<_> = curves.iter().enumerate().map(|(index, curve)| {
-                            (curve.name.clone(), index, vna_ui::plot_data::workspace_curve(curve, &Default::default()))
-                        }).collect();
-                        *toast = Some(match vna_ui::plot_interactions::export(&path, &columns, &Default::default(), Default::default()) {
-                            Ok(()) => format!("已导出 {}", path.display()), Err(error) => error.to_string(),
-                        });
-                    }
-                }
-                if !state.stacked_plots && ui.button("独立图窗").clicked() {
-                    state.detached = true;
-                }
-            });
-            if curves.is_empty() {
-                ui.label(egui::RichText::new("当前结果没有此类曲线").color(p.muted_text));
-            } else {
-                let plot_id = match trace {
-                    TraceKind::ThirdOctave => "foundation-vibration-plot",
-                    TraceKind::DynamicStiffness => "foundation-stiffness-plot",
-                    _ => "foundation-coherence-plot",
-                };
-                draw(ui, plot_id, curves, &references, trace, p, height);
+            }
+            if ui.add_enabled(!snapshot.busy && !curves.is_empty(), egui::Button::new("加入工作区")).clicked() {
+                runtime.request(Request::Workspace(WorkspaceRequest::AddCurves(curves.to_vec())));
             }
         });
-    };
+        if curves.is_empty() {
+            ui.label(egui::RichText::new("当前结果没有此类曲线").color(p.muted_text));
+        } else {
+            draw(ui, plot_id, curves, &references, trace, p, plot_h);
+        }
+    }
 
-    if state.stacked_plots {
-        let plot_h = ((ui.available_height() - 160.0) / 3.0).clamp(155.0, 260.0);
-        render_plot_card(ui, state, TraceKind::ThirdOctave, "Ground Vibration · 1/3 倍频程速度", plot_h, toast);
-        ui.add_space(4.0);
-        render_plot_card(ui, state, TraceKind::DynamicStiffness, "Dynamic Stiffness · 动刚度", plot_h, toast);
-        ui.add_space(4.0);
-        render_plot_card(ui, state, TraceKind::Coherence, "Coherence · 相干性", plot_h, toast);
-    } else {
+    if state.detached {
+        let mut open = true;
         let trace = state.trace;
-        let title = match trace {
-            TraceKind::ThirdOctave => "Ground Vibration · 1/3 倍频程速度",
-            TraceKind::DynamicStiffness => "Dynamic Stiffness · 动刚度",
-            _ => "Coherence · 相干性",
-        };
         let curves = report.curves(trace);
         let references = if trace != TraceKind::DynamicStiffness || state.reference_line {
             foundation::reference_curves(trace, curves, &levels)
         } else {
             vec![]
         };
-        render_plot_card(ui, state, trace, title, ui.available_height().max(260.0) - 54.0, toast);
-        if state.detached {
-            let mut open = true;
-            ui.ctx().show_viewport_immediate(egui::ViewportId::from_hash_of("foundation-plot"),
-                egui::ViewportBuilder::default().with_title("地面振动").with_inner_size([760., 500.]),
-                |ctx, class| {
-                    if class == egui::ViewportClass::Embedded {
-                        egui::Window::new("地面振动").open(&mut open).show(ctx, |ui| {
-                            draw(ui, "foundation-embedded", curves, &references, trace, p, 400.);
-                        });
-                    } else {
-                        open = !ctx.input(|input| input.viewport().close_requested());
-                        egui::CentralPanel::default().show(ctx, |ui| {
-                            let height = ui.available_height();
-                            draw(ui, "foundation-detached", curves, &references, trace, p, height);
-                        });
-                    }
-                });
-            state.detached = open;
-        }
+        ui.ctx().show_viewport_immediate(egui::ViewportId::from_hash_of("foundation-plot"),
+            egui::ViewportBuilder::default().with_title("地面振动").with_inner_size([760., 500.]),
+            |ctx, class| {
+                if class == egui::ViewportClass::Embedded {
+                    egui::Window::new("地面振动").open(&mut open).show(ctx, |ui| {
+                        draw(ui, "foundation-embedded", curves, &references, trace, p, 400.);
+                    });
+                } else {
+                    open = !ctx.input(|input| input.viewport().close_requested());
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let height = ui.available_height();
+                        draw(ui, "foundation-detached", curves, &references, trace, p, height);
+                    });
+                }
+            });
+        state.detached = open;
     }
+    let _ = &mut state.stacked_plots;
 }
