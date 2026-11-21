@@ -164,18 +164,19 @@ pub fn apply(values: &[f64], rate: f64, config: &FilterConfig) -> Result<Filtere
     if values.iter().any(|v| !v.is_finite()) || !rate.is_finite() || rate <= 0.0 {
         return Err(Error::Invalid("Invalid signal or sampling rate for filtering".into()));
     }
-    if !config.lowpass_enabled && !config.highpass_enabled && !config.detrend_enabled {
+    let cutoff = |enabled, value: f64| (enabled && value > 0. && value < rate / 2.).then_some(value);
+    let low = cutoff(config.lowpass_enabled, config.lowpass_hz);
+    let high = cutoff(config.highpass_enabled, config.highpass_hz);
+    if low.zip(high).is_some_and(|(low, high)| high >= low)
+        || (low.is_none() && high.is_none() && !config.detrend_enabled)
+        || values.len() < (3 * (config.order + 1)).max(12)
+    {
         return Ok(Filtered { values: values.to_vec(), trim_samples: 0 });
     }
-    if values.len() < (3 * (config.order + 1)).max(12) {
-        return Err(Error::Invalid("Signal is too short for the requested filter".into()));
-    }
     let work = if config.detrend_enabled { detrend_linear(values) } else { remove_mean(values) };
-    if !config.lowpass_enabled && !config.highpass_enabled {
+    if low.is_none() && high.is_none() {
         return Ok(Filtered { values: work, trim_samples: 0 });
     }
-    let low = config.lowpass_enabled.then_some(config.lowpass_hz);
-    let high = config.highpass_enabled.then_some(config.highpass_hz);
     let coefficients = butterworth(rate, config.order, low, high)?;
     let pad = ((values.len() - 1) / 2).min((3 * coefficients.a.len().max(coefficients.b.len())).max(24));
     let extended = odd_extension(&work, pad);
@@ -248,5 +249,27 @@ mod tests {
         assert!(psd[120] > 100000.0 * psd[1500]);
         assert!(result.trim_samples > 0);
         assert_eq!(values.len(), result.values.len());
+    }
+
+    #[test]
+    fn offline_analysis_ignores_unusable_cutoffs_and_short_windows() {
+        let values: Vec<_> = (0..64).map(|i| 0.5 + (i as f64 / 4.).sin()).collect();
+        let config = FilterConfig { highpass_enabled: true, lowpass_enabled: true,
+            lowpass_hz: 0., highpass_hz: 128., ..Default::default() };
+        let unchanged = apply(&values, 256., &config).unwrap();
+        assert_eq!(unchanged.values, values);
+        assert_eq!(unchanged.trim_samples, 0);
+
+        let valid_highpass = FilterConfig { lowpass_hz: 256., highpass_hz: 4., ..config };
+        let ignored_lowpass = apply(&values, 256., &valid_highpass).unwrap();
+        let highpass_only = apply(&values, 256., &FilterConfig {
+            lowpass_enabled: false, ..valid_highpass
+        }).unwrap();
+        assert_eq!(ignored_lowpass.values, highpass_only.values);
+        assert_eq!(ignored_lowpass.trim_samples, highpass_only.trim_samples);
+
+        let crossed = FilterConfig { lowpass_hz: 4., highpass_hz: 8., ..config };
+        assert_eq!(apply(&values, 256., &crossed).unwrap().values, values);
+        assert_eq!(apply(&values[..8], 256., &valid_highpass).unwrap().values, values[..8]);
     }
 }

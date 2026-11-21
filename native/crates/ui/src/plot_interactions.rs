@@ -1,6 +1,6 @@
 use vna_core::{ground::RealCurve, Error, Result};
 use vna_core::traces::XAxisUnit;
-use vna_formats::project::{valid_curve_label, AxisRanges, CurvePresentation, PlotAppearance, ViewHistory, VIEW_HISTORY_LIMIT};
+use vna_formats::project::{valid_curve_label, AxisRanges, CurvePresentation, PlotAppearance, PlotLabels, ViewHistory, VIEW_HISTORY_LIMIT};
 
 pub(crate) type Presentation = std::collections::BTreeMap<String, CurvePresentation>;
 
@@ -28,6 +28,7 @@ pub struct View {
     pub markers: [Option<Annotation>; 2],
     pub tracking: bool,
     pub appearance: PlotAppearance,
+    pub labels: PlotLabels,
     pub log_axes: [bool; 2],
     pub x_unit: XAxisUnit,
     pub xy_channel: Option<String>,
@@ -47,7 +48,7 @@ pub struct View {
 }
 impl Default for View {
     fn default()->Self{Self{x:None,y:None,cursor:None,cursor_y:None,annotations:vec![],markers:[None,None],tracking:true,
-        appearance:PlotAppearance::default(),log_axes:[false; 2],x_unit:Default::default(),curve_styles:Default::default(),presentation:Default::default(),
+        appearance:PlotAppearance::default(),labels:PlotLabels::default(),log_axes:[false; 2],x_unit:Default::default(),curve_styles:Default::default(),presentation:Default::default(),
         xy_channel:None,xy_x_mode:vna_core::traces::ValueMode::Real,fft_channel_plane:false,
         value_mode:None,channel_selection:None,integration_index:None,
         show_vna_spectra:false,vna_reference:None,legacy_window_correction:None,legacy_display_units:false,

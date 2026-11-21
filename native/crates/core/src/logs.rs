@@ -28,7 +28,7 @@ impl Source {
         Ok(())
     }
 }
-#[derive(Debug,Clone,Serialize,Deserialize)]
+#[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
 #[serde(default)]
 pub struct Options {
     pub channels:Vec<usize>,
@@ -72,6 +72,15 @@ impl Options {
 }
 
 pub fn select(source:&Source,curves:&[WorkspaceCurve],options:&Options,cancel:&AtomicBool)->Result<Vec<WorkspaceCurve>> {
+    select_from(source, curves.iter(), options, cancel)
+}
+
+pub fn select_from<'a>(
+    source: &Source,
+    curves: impl Iterator<Item = &'a WorkspaceCurve> + Clone,
+    options: &Options,
+    cancel: &AtomicBool,
+) -> Result<Vec<WorkspaceCurve>> {
     source.validate()?;
     let group=source.groups.get(options.group).ok_or_else(||Error::Invalid("请选择有效日志分组".into()))?;
     let (start, end) = options.ordered_range(source.rows);
@@ -84,19 +93,25 @@ pub fn select(source:&Source,curves:&[WorkspaceCurve],options:&Options,cancel:&A
     for channel in &options.channels {
         if cancel.load(Ordering::Relaxed){return Err(Error::Invalid("已取消日志绘图".into()));}
         if !seen.insert(*channel){return Err(Error::Invalid("日志通道重复选择".into()));}
-        let original=curves.iter().find(|curve|curve.provenance.metadata.get("log_channel").and_then(serde_json::Value::as_u64)==Some(*channel as u64))
+        let original=curves.clone().find(|curve|curve.provenance.metadata.get("log_channel").and_then(serde_json::Value::as_u64)==Some(*channel as u64))
             .ok_or_else(||Error::Invalid("工作区日志原始通道已被删除，请重新导入日志".into()))?;
         let CurveData::Real{x,y}=&original.data else{return Err(Error::Invalid("日志曲线不是实数数据".into()))};
         if x.len()!=source.rows||y.len()!=source.rows{return Err(Error::Invalid("日志曲线长度和原始样本范围不同".into()));}
-        let mut curve=original.clone();
         let position=group.indices.iter().position(|v|v==channel).unwrap();
-        curve.name=group.labels[position].clone();
         let mut values=y[start-1..end].to_vec();
         if options.demean {
             let (sum,count)=values.iter().flatten().fold((0.,0usize),|(sum,n),v|(sum+v,n+1));
             if count>0{let mean=sum/count as f64;for value in values.iter_mut().flatten(){*value-=mean;}}
         }
-        curve.data=CurveData::Real{x:x[start-1..end].to_vec(),y:values};
+        let mut curve = WorkspaceCurve {
+            id: original.id,
+            name: group.labels[position].clone(),
+            trace: original.trace,
+            unit: original.unit.clone(),
+            provenance: original.provenance.clone(),
+            nonpositive_clipped: original.nonpositive_clipped,
+            data: CurveData::Real { x: x[start-1..end].to_vec(), y: values },
+        };
         curve.provenance.metadata.insert("log_selection".into(),serde_json::json!(options));
         curve.data.validate()?;result.push(curve);
     }

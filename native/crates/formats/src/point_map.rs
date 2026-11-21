@@ -17,10 +17,34 @@ pub struct Row {
     pub enabled: bool,
 }
 
+pub struct MeasurementRow {
+    pub mapping: Row,
+    pub indices: [Option<usize>; 3],
+}
+
 impl Row {
     pub fn is_geometry_only(&self) -> bool {
         self.file_name.trim().is_empty() || self.channels == [0; 3]
     }
+
+    pub fn order_key(&self) -> [String; 2] {
+        order_key(&self.point, &self.file_name)
+    }
+}
+
+pub fn order_key(point: &str, file: &str) -> [String; 2] {
+    [point.trim().to_uppercase(), path_key(file)]
+}
+
+pub fn order_positions(order: &[[String; 2]]) -> BTreeMap<&[String; 2], usize> {
+    order.iter().enumerate().rev().map(|(index, key)| (key, index)).collect()
+}
+
+pub(crate) fn validate_order(order: &[[String; 2]]) -> Result<()> {
+    if order.len() > MAX_ROWS || order.iter().any(|key| key[0].trim().is_empty()) {
+        return Err(invalid("模态测点顺序无效"));
+    }
+    Ok(())
 }
 
 pub(crate) fn set_transfer_channels(
@@ -36,8 +60,8 @@ pub(crate) fn set_transfer_channels(
 }
 
 pub(crate) fn validate_geometry(rows: &[Row]) -> Result<()> {
-    if rows.len() > MAX_ROWS || rows.iter().any(|row| !row.is_geometry_only()
-        || row.point.trim().is_empty() || row.point.contains(['\t', '\r', '\n'])
+    if rows.len() > MAX_ROWS || rows.iter().any(|row|
+        row.point.trim().is_empty() || row.point.contains(['\t', '\r', '\n'])
         || row.coordinates.iter().chain(&row.factors).any(|value| !value.is_finite())
         || row.channels.iter().any(|channel| *channel > u32::MAX as usize)) {
         return Err(invalid("未绑定测点的名称、坐标或通道设置无效"));
@@ -69,20 +93,26 @@ pub fn load(path: &Path) -> Result<Vec<Row>> {
         Table { name: "PointMap".into(), headers, rows, metadata: BTreeMap::new() }
     };
     if table.rows.len() > MAX_ROWS { return Err(invalid("测点映射超过 10000 行")); }
-    let index = |names: &[&str]| {
-        table.headers.iter().position(|header| names.iter().any(|name| header.trim().eq_ignore_ascii_case(name)))
+    let index = |name: &str| {
+        table.headers.iter().rposition(|header| header.trim().eq_ignore_ascii_case(name))
     };
-    let point_column = index(&["point_id", "point"]).ok_or_else(|| invalid("映射表缺少 point_id 列"))?;
-    let file_column = index(&["file_name", "file"]);
-    let channel_columns = [index(&["x_ch"]), index(&["y_ch"]), index(&["z_ch"])];
-    let factor_columns = [index(&["x_scale"]), index(&["y_scale"]), index(&["z_scale"])];
-    let position_columns = [index(&["x"]), index(&["y"]), index(&["z"])];
-    let enabled_column = index(&["use"]);
+    let point_columns = ["point_id", "point"].map(index);
+    if point_columns.iter().all(Option::is_none) {
+        return Err(invalid("映射表缺少 point_id 列"));
+    }
+    let file_columns = ["file_name", "file"].map(index);
+    let channel_columns = ["x_ch", "y_ch", "z_ch"].map(index);
+    let factor_columns = ["x_scale", "y_scale", "z_scale"].map(index);
+    let position_columns = ["x", "y", "z"].map(index);
+    let enabled_column = index("use");
     let mut rows = Vec::new();
     for (row_index, cells) in table.rows.iter().enumerate() {
         let cell = |column: Option<usize>| column.and_then(|column| cells.get(column))
             .map_or_else(String::new, Cell::text).trim().to_owned();
-        let point = cell(Some(point_column));
+        let first_value = |columns: [Option<usize>; 2]| {
+            columns.into_iter().map(cell).find(|value| !value.is_empty()).unwrap_or_default()
+        };
+        let point = first_value(point_columns);
         if point.is_empty() { continue; }
         let number = |column, default, name| {
             let value = cell(column);
@@ -91,7 +121,7 @@ pub fn load(path: &Path) -> Result<Vec<Row>> {
                 .ok_or_else(|| invalid(format!("映射表第 {} 行 {name} 无效", row_index + 2)))
         };
         let enabled = !["0", "false", "no", "n", "off"].contains(&cell(enabled_column).to_ascii_lowercase().as_str());
-        let mut row = Row { point, file_name: cell(file_column), channels: [0; 3], factors: [1.; 3],
+        let mut row = Row { point, file_name: first_value(file_columns), channels: [0; 3], factors: [1.; 3],
             coordinates: [0.; 3], enabled };
         for axis in 0..3 {
             let channel = number(channel_columns[axis], (axis + 2) as f64, HEADERS[2 + axis])?;
@@ -138,7 +168,7 @@ pub fn save(path: &Path, rows: &[Row]) -> Result<()> {
     })
 }
 
-fn channel_number(key: &str) -> Option<usize> {
+pub fn channel_number(key: &str) -> Option<usize> {
     key.strip_prefix("ai")?.parse::<usize>().ok()?.checked_add(1)
 }
 
@@ -219,20 +249,64 @@ pub fn bind(rows: &[Row], measurements: &[Measurement]) -> Result<(Vec<Measureme
 
 pub fn from_measurements(measurements: &[Measurement], included: &[bool]) -> Result<Vec<Row>> {
     if measurements.len() != included.len() { return Err(invalid("测点和勾选状态数量不一致")); }
-    measurements.iter().zip(included).map(|(measurement, enabled)| {
-        let channel = channel_number(&measurement.response_key)
-            .filter(|channel| *channel <= u32::MAX as usize)
-            .ok_or_else(|| invalid(format!("{} 缺少原始通道号", measurement.label)))?;
+    for measurement in measurements {
+        if channel_number(&measurement.response_key)
+            .filter(|channel| *channel <= u32::MAX as usize).is_none()
+        {
+            return Err(invalid(format!("{} 缺少原始通道号", measurement.label)));
+        }
         if measurement.file_name.trim().is_empty() || measurement.axis >= 3 {
             return Err(invalid(format!("{} 缺少源文件或方向无效", measurement.label)));
         }
-        let mut channels = [0; 3];
-        channels[measurement.axis] = channel;
-        let mut factors = [1.; 3];
-        factors[measurement.axis] = measurement.response_factor;
-        Ok(Row { point: measurement.point.clone(), file_name: measurement.file_name.clone(), channels,
-            factors, coordinates: measurement.coordinates, enabled: *enabled })
-    }).collect()
+    }
+    Ok(measurement_rows(measurements.iter().zip(included.iter().copied()))
+        .into_iter().map(|row| row.mapping).collect())
+}
+
+pub fn measurement_rows<'a>(
+    measurements: impl IntoIterator<Item = (&'a Measurement, bool)>,
+) -> Vec<MeasurementRow> {
+    let measurements: Vec<_> = measurements.into_iter().collect();
+    let mut rows: Vec<MeasurementRow> = Vec::new();
+    for (index, &(measurement, enabled)) in measurements.iter().enumerate() {
+        let axis = measurement.axis;
+        if axis >= 3 { continue; }
+        let channel = channel_number(&measurement.response_key).unwrap_or(0);
+        let compatible = |row: &MeasurementRow| {
+            let Some(previous) = row.indices.iter().flatten().next() else { return false };
+            let source = measurements[*previous].0;
+            row.indices[axis].is_none()
+                && row.mapping.point == measurement.point
+                && row.mapping.file_name == measurement.file_name
+                && row.mapping.coordinates == measurement.coordinates
+                && row.mapping.enabled == enabled
+                && source.force_key == measurement.force_key
+                && source.force_axis == measurement.force_axis
+        };
+        let row_index = if !measurement.file_name.is_empty() {
+            rows.iter().position(compatible)
+        } else {
+            None
+        };
+        let row = match row_index {
+            Some(index) => &mut rows[index],
+            None => {
+                rows.push(MeasurementRow {
+                    mapping: Row {
+                        point: measurement.point.clone(), file_name: measurement.file_name.clone(),
+                        channels: [0; 3], factors: [1.; 3], coordinates: measurement.coordinates, enabled,
+                    },
+                    indices: [None; 3],
+                });
+                let index = rows.len() - 1;
+                &mut rows[index]
+            }
+        };
+        row.mapping.channels[axis] = channel;
+        row.mapping.factors[axis] = measurement.response_factor;
+        row.indices[axis] = Some(index);
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -286,5 +360,54 @@ mod tests {
         let (mapped, _, _) = bind(&rows,
             &[forced, measurement("single.vna"), measurement("multi.vna"), other_response]).unwrap();
         assert_eq!(mapped.iter().map(|m| m.force_axis).collect::<Vec<_>>(), [Some(2), Some(1), None, None]);
+    }
+
+    #[test]
+    fn mapping_round_trip_keeps_three_axes_on_one_point_row() {
+        let mut x = measurement("采集.vna");
+        x.point = "P01".into();
+        x.response_key = "ai1".into();
+        let mut y = x.clone();
+        y.axis = 1;
+        y.response_key = "ai2".into();
+        y.response_factor = -2.5;
+        let mut z = x.clone();
+        z.axis = 2;
+        z.response_key = "ai3".into();
+        let measurements = [x, y, z];
+        let mappings = from_measurements(&measurements, &[false; 3]).unwrap();
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings[0].channels, [2, 3, 4]);
+        assert_eq!(mappings[0].factors, [1., -2.5, 1.]);
+        assert!(!mappings[0].enabled);
+
+        let folder = tempfile::tempdir().unwrap();
+        for extension in ["csv", "xlsx"] {
+            let path = folder.path().join(format!("测点图.{extension}"));
+            save(&path, &mappings).unwrap();
+            let loaded = load(&path).unwrap();
+            assert_eq!(loaded, mappings);
+            let (bound, included, sources) = bind(&loaded, &measurements).unwrap();
+            assert_eq!(included, [false; 3]);
+            assert_eq!(sources, [0, 1, 2]);
+            assert_eq!(from_measurements(&bound, &included).unwrap(), mappings);
+        }
+
+        assert_eq!(from_measurements(&measurements, &[false, true, false]).unwrap().len(), 2);
+        let mut conflicting = measurements.to_vec();
+        conflicting.push(measurements[0].clone());
+        assert_eq!(from_measurements(&conflicting, &[true; 4]).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn mapping_prefers_canonical_columns_and_uses_aliases_for_blank_cells() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("aliases.csv");
+        std::fs::write(&path, "point,file,point_id,file_name,use\nold,old.vna,P01,new.vna,off\n\
+            P02,fallback.vna,,,yes\n").unwrap();
+        let rows = load(&path).unwrap();
+        assert_eq!((&*rows[0].point, &*rows[0].file_name, rows[0].enabled), ("P01", "new.vna", false));
+        assert_eq!((&*rows[1].point, &*rows[1].file_name, rows[1].enabled), ("P02", "fallback.vna", true));
+        assert!(rows.iter().all(|row| row.channels == [2, 3, 4]));
     }
 }

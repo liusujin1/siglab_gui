@@ -7,6 +7,144 @@ use vna_formats::external_import::{apply_ide_factors, is_ide_trace, IDE_SUFFIXES
 use vna_ui::runtime::{Request, Runtime, Snapshot};
 
 #[derive(Default)]
+pub struct TimeWindowEdit {
+    fields: [String; 2],
+    displayed: [Option<f64>; 2],
+}
+
+fn sample_at_time(count: usize, origin: f64, rate: f64, time: f64, inclusive_end: bool) -> usize {
+    let (mut left, mut right) = (0, count);
+    while left < right {
+        let mid = left + (right - left) / 2;
+        let sample_time = origin + mid as f64 / rate;
+        let before = if inclusive_end { sample_time <= time } else { sample_time < time };
+        if before { left = mid + 1; } else { right = mid; }
+    }
+    left
+}
+
+pub(crate) fn options_for_selected_source(
+    draft: &AnalysisOptions, reference: &Dataset, target: &vna_ui::runtime::DatasetEntry,
+    is_active: bool,
+) -> AnalysisOptions {
+    let mut options = draft.clone();
+    if !is_active {
+        options.calibrations.clone_from(&target.options.calibrations);
+        options.reference_channel = target.options.reference_channel;
+    }
+    let dataset = &target.dataset;
+    if let Some([start, end]) = options.time_window_seconds {
+        if !dataset.metadata.contains_key("recording_source") {
+            let count = dataset.values[0].len();
+            let sample = |time, after| sample_at_time(count, dataset.time_origin_seconds(), dataset.sample_rate, time, after);
+            options.sample_start = start.map_or(0, |time| sample(time, false));
+            options.sample_end = end.map(|time| sample(time, true));
+        }
+        return options;
+    }
+    let map = |index: usize, inclusive_end| {
+        let time = reference.time_origin_seconds() + index as f64 / reference.sample_rate;
+        sample_at_time(dataset.values[0].len(), dataset.time_origin_seconds(), dataset.sample_rate, time, inclusive_end)
+    };
+    if !std::ptr::eq(reference, dataset.as_ref()) {
+        if options.sample_start > 0 { options.sample_start = map(options.sample_start, false); }
+        options.sample_end = options.sample_end.map(|end| map(end.saturating_sub(1), true));
+    }
+    options
+}
+
+impl TimeWindowEdit {
+    pub fn render(
+        &mut self, ui: &mut egui::Ui, dataset: Option<&Dataset>, options: &mut AnalysisOptions,
+        busy: bool, message: &mut Option<String>,
+    ) {
+        let axis = dataset.and_then(|dataset| {
+            let count = dataset.values.first()?.len();
+            let rate = dataset.sample_rate;
+            let origin = dataset.time_origin_seconds();
+            (count >= 2 && rate.is_finite() && rate > 0. && origin.is_finite()).then_some((count, origin, rate))
+        });
+        let bounds = |count: usize, origin: f64, rate: f64, options: &AnalysisOptions| {
+            let last = options.sample_end.filter(|end| *end > 0).map(|end| end.min(count) - 1);
+            [
+                (options.sample_start > 0).then(|| origin + options.sample_start as f64 / rate),
+                last.map(|index| origin + index as f64 / rate),
+            ]
+        };
+        let current = axis.map_or([None; 2], |(count, origin, rate)| {
+            options.time_window_seconds.unwrap_or_else(|| bounds(count, origin, rate, options))
+        });
+        if self.displayed != current || axis.is_none() {
+            self.fields = current.map(|value| value.map_or_else(String::new, |value| value.to_string()));
+            self.displayed = current;
+        }
+        let commit = ui.add_enabled_ui(axis.is_some() && !busy, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let [start, end] = &mut self.fields;
+                ui.label("起始时间");
+                let start = ui.add(egui::TextEdit::singleline(start).id(egui::Id::new("analysis_time_start")).desired_width(56.).hint_text("s"))
+                    .on_hover_text("起始时间（秒）");
+                ui.label("结束时间");
+                let end = ui.add(egui::TextEdit::singleline(end).id(egui::Id::new("analysis_time_end")).desired_width(56.).hint_text("auto"))
+                    .on_hover_text("结束时间（秒）");
+                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                start.lost_focus() || end.lost_focus() || (enter && (start.has_focus() || end.has_focus()))
+            }).inner
+        }).inner;
+        if !commit || busy { return; }
+        let Some((count, origin, rate)) = axis else { return; };
+        let seconds @ [start, end] = self.fields.each_ref().map(|text| {
+            text.trim().parse::<f64>().ok().filter(|value| value.is_finite())
+        });
+        if let Some(dataset) = dataset.filter(|data| data.metadata.contains_key("recording_source")) {
+            match vna_formats::recording::sample_range_from_seconds(dataset, seconds) {
+                Ok(range) if range.end - range.start >= 2 => {
+                    options.time_window_seconds = Some(seconds);
+                    self.displayed = seconds;
+                }
+                Ok(_) => *message = Some("所选时间区间至少需要两个样本".into()),
+                Err(error) => *message = Some(error.to_string()),
+            }
+            return;
+        }
+        let start = start.map_or(0, |time| sample_at_time(count, origin, rate, time, false));
+        let end = end.map(|time| sample_at_time(count, origin, rate, time, true));
+        if end.unwrap_or(count).saturating_sub(start) < 2 {
+            *message = Some("所选时间区间至少需要两个样本".into());
+            return;
+        }
+        options.sample_start = start;
+        options.sample_end = end;
+        options.time_window_seconds = Some(seconds);
+        self.displayed = seconds;
+    }
+}
+
+pub(crate) fn render_time_filter(ui: &mut egui::Ui, options: &mut AnalysisOptions, busy: bool) {
+    ui.add_enabled_ui(!busy, |ui| {
+        let filter = &mut options.filter;
+        for (label, enabled, frequency) in [
+            ("高通", &mut filter.highpass_enabled, &mut filter.highpass_hz),
+            ("低通", &mut filter.lowpass_enabled, &mut filter.lowpass_hz),
+        ] {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(enabled, label);
+                ui.add(egui::DragValue::new(frequency).suffix(" Hz")
+                    .clamp_range(crate::analysis_main_controls::FILTER_FREQUENCY_RANGE)
+                    .update_while_editing(false));
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("滤波阶数");
+            ui.add(egui::DragValue::new(&mut filter.order)
+                .clamp_range(1..=12).update_while_editing(false));
+        });
+        ui.checkbox(&mut filter.detrend_enabled, "线性去趋势");
+        ui.checkbox(&mut options.trim_filter_edges, "裁剪滤波边缘");
+    });
+}
+
+#[derive(Default)]
 pub struct IdeCalibrationDraft {
     factors: [String; 4],
     datasets: BTreeSet<u64>,
@@ -41,56 +179,104 @@ pub struct ChannelEdit {
 }
 
 impl ChannelEdit {
-    pub fn render(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, visible: &[bool],
+    pub fn render(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, row: Option<&crate::analysis_series::Row>,
         draft: &AnalysisOptions, runtime: &Runtime, message: &mut Option<String>) {
-        let mut selected = snapshot.channels.iter().enumerate()
-            .filter(|(index, _)| visible.get(*index).copied().unwrap_or(true));
-        let (Some((index, channel)), None) = (selected.next(), selected.next()) else {
+        let target = row.and_then(|row| {
+            let key = &row.key;
+            let entry = snapshot.datasets.iter().find(|entry| entry.id == key.dataset)?;
+            let (index, channel) = entry.dataset.channel_names.iter().enumerate().find(|(_, channel)| *channel == &key.channel)?;
+            let config = entry.session.ai_channels.iter().find(|config| &config.name == channel)?;
+            let factor = entry.options.editable_calibrations(&entry.dataset).ok()
+                .and_then(|values| values.get(index).map(|value| value.factor)).unwrap_or(1.);
+            let base_label = if config.label.is_empty() || config.label == *channel {
+                entry.readme.as_ref().and_then(|readme| readme.condition.as_deref())
+                    .filter(|label| !label.is_empty()).unwrap_or(&row.base_label)
+            } else {
+                &row.base_label
+            };
+            Some((entry, index, channel, config, factor, base_label))
+        });
+        if let Some((entry, _, channel, _, factor, base_label)) = target {
+            let previous = self.applied.as_ref().filter(|(id, name, _, _)| {
+                *id == entry.id && name == channel
+            });
+            let alias_changed = previous.map(|(_, _, label, _)| label.as_str()) != Some(base_label);
+            let factor_changed = previous.map(|(_, _, _, factor)| *factor) != Some(factor);
+            if alias_changed {
+                self.alias = base_label.to_owned();
+            }
+            if factor_changed {
+                self.factor = factor.to_string();
+            }
+            if alias_changed || factor_changed {
+                self.applied = Some((entry.id, channel.clone(), base_label.to_owned(), factor));
+            }
+        } else {
             self.applied = None;
-            return;
-        };
-        let Some(entry) = snapshot.datasets.iter().find(|entry| Some(entry.id) == snapshot.active_dataset) else { return };
-        let Some(config) = entry.session.ai_channels.iter().find(|config| &config.name == channel) else { return };
-        let factor = entry.options.calibrations.get(index).map_or(1., |calibration| calibration.factor);
-        let previous = (entry.id, channel.clone(), config.label.clone(), factor);
-        if self.applied.as_ref() != Some(&previous) {
-            self.alias.clone_from(&previous.2);
-            self.factor = factor.to_string();
-            self.applied = Some(previous);
+            self.alias.clear();
+            self.factor = "1".into();
         }
-        ui.add_enabled_ui(!snapshot.busy, |ui| {
+        ui.add_enabled_ui(target.is_some() && !snapshot.busy, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label("重命名");
-                let rename = ui.add(egui::TextEdit::singleline(&mut self.alias).desired_width(84.)
-                    .hint_text(channel).char_limit(256));
+                let rename = ui.add(egui::TextEdit::singleline(&mut self.alias).id(egui::Id::new("analysis_channel_alias")).desired_width(84.)
+                    .hint_text("selected channel name").char_limit(256));
                 ui.label("系数");
-                let scale = ui.add(egui::TextEdit::singleline(&mut self.factor).desired_width(70.));
-                let enter = (rename.lost_focus() || scale.lost_focus()) && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                let changed = self.alias.trim() != config.label || self.factor.trim() != factor.to_string();
-                if ui.add_enabled(changed, egui::Button::new("应用")).clicked() || (enter && changed) {
-                    let prepared = (|| -> Result<_> {
-                        let replacement = self.factor.trim().parse::<f64>().ok().filter(|value| value.is_finite())
-                            .ok_or_else(|| Error::Invalid("通道系数必须为有限数值".into()))?;
-                        let options = if replacement != factor {
-                            let mut options = if entry.analysis.is_some() { draft.clone() } else { entry.options.clone() };
-                            options.calibrations = options.editable_calibrations(&entry.dataset)?;
-                            options.calibrations.get_mut(index)
-                                .ok_or_else(|| Error::Invalid("通道标定与当前数据不匹配".into()))?.factor = replacement;
-                            Some(options)
-                        } else { None };
-                        Ok(Request::EditAnalysisChannel {
-                            id: entry.id, channel: channel.clone(), alias: self.alias.trim().to_owned(), options,
-                        })
-                    })();
-                    match prepared {
-                        Ok(request) => runtime.request(request),
-                        Err(error) => *message = Some(error.to_string()),
+                let scale = ui.add(egui::TextEdit::singleline(&mut self.factor).id(egui::Id::new("analysis_channel_factor")).desired_width(64.));
+                let Some((entry, index, channel, config, factor, base_label)) = target else { return; };
+                if snapshot.busy { return; }
+
+                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let mut alias = config.label.clone();
+                if rename.lost_focus() || (enter && rename.has_focus()) {
+                    let name = crate::analysis_series::strip_factor(&self.alias);
+                    if name.is_empty() {
+                        self.alias = base_label.to_owned();
+                    } else if name != base_label {
+                        alias = name.to_owned();
                     }
+                }
+                let mut options = None;
+                if scale.lost_focus() || (enter && scale.has_focus()) {
+                    match self.factor.trim().parse::<f64>() {
+                        Ok(value) if value.is_finite() => {
+                            self.factor = value.to_string();
+                            if value != factor {
+                                let mut edited = if entry.analysis.is_some() && Some(entry.id) == snapshot.active_dataset {
+                                    let mut edited = draft.clone();
+                                    edited.calibrations.clone_from(&entry.options.calibrations);
+                                    edited
+                                } else {
+                                    entry.options.clone()
+                                };
+                                match edited.editable_calibrations(&entry.dataset) {
+                                    Ok(mut calibrations) if index < calibrations.len() => {
+                                        calibrations[index].factor = value;
+                                        edited.calibrations = calibrations;
+                                        options = Some(edited);
+                                    }
+                                    Ok(_) => *message = Some("通道标定与当前数据不匹配".into()),
+                                    Err(error) => *message = Some(error.to_string()),
+                                }
+                                if options.is_none() { self.factor = factor.to_string(); }
+                            }
+                        }
+                        _ => {
+                            self.factor = factor.to_string();
+                            *message = Some("通道系数必须为有限数值".into());
+                        }
+                    }
+                }
+                if alias != config.label || options.is_some() {
+                    runtime.request(Request::EditAnalysisChannel {
+                        id: entry.id, channel: channel.clone(), alias, options,
+                    });
                 }
             });
         });
     }
 }
+
 
 pub fn render_data_options(
     ui: &mut egui::Ui,
@@ -113,6 +299,7 @@ pub fn render_data_options(
                 .changed()
             {
                 draft.sample_start = first - 1;
+                draft.time_window_seconds = None;
             }
             let mut last = draft.sample_end.unwrap_or(count);
             if ui
@@ -125,10 +312,12 @@ pub fn render_data_options(
                 .changed()
             {
                 draft.sample_end = Some(last);
+                draft.time_window_seconds = None;
             }
             if ui.small_button("全段").clicked() {
                 draft.sample_start = 0;
                 draft.sample_end = None;
+                draft.time_window_seconds = None;
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -288,6 +477,131 @@ pub fn render_ide_calibration(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_window_matches_python_inclusive_filter_on_the_displayed_axis() {
+        // Reference: apply_time_window(origin + arange(6) / 10, arange(6), start, end).
+        for (origin, start, end, expected) in [
+            (0., None, None, [0, 6]),
+            (0., Some(0.11), Some(0.4), [2, 5]),
+            (0., Some(0.20), Some(0.4), [2, 5]),
+            (2.5, Some(2.61), Some(2.9), [2, 5]),
+            (-0.2, None, Some(0.), [0, 3]),
+            (0., Some(0.51), Some(0.6), [6, 6]),
+        ] {
+            let first = start.map_or(0, |time| sample_at_time(6, origin, 10., time, false));
+            let end = end.map_or(6, |time| sample_at_time(6, origin, 10., time, true));
+            assert_eq!([first, end], expected, "{origin} {start:?}");
+        }
+    }
+
+    #[test]
+    fn time_window_editor_submits_seconds_and_can_restore_an_open_end() {
+        let dataset = Dataset {
+            title: "Time window".into(), sample_rate: 10., channel_names: vec!["ai0".into()],
+            values: vec![vec![0., 1., 2., 3., 4., 5.]], units: vec!["V".into()],
+            metadata: [("time_origin_seconds".into(), 2.5.into())].into(),
+        };
+        let ctx = egui::Context::default();
+        let paint = |editor: &mut TimeWindowEdit, dataset: &Dataset, options: &mut AnalysisOptions, focus, events| {
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(source) = focus {
+                        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(source)));
+                    }
+                    editor.render(ui, Some(dataset), options, false, &mut None);
+                });
+            });
+        };
+        let mut editor = TimeWindowEdit::default();
+        let mut options = AnalysisOptions::default();
+        let enter = || vec![egui::Event::Key {
+            key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        paint(&mut editor, &dataset, &mut options, Some("analysis_time_start"), vec![]);
+        editor.fields = ["2.61".into(), "2.9".into()];
+        paint(&mut editor, &dataset, &mut options, None, enter());
+        assert_eq!((options.sample_start, options.sample_end), (2, Some(5)));
+        paint(&mut editor, &dataset, &mut options, Some("analysis_time_end"), vec![]);
+        editor.fields[1].clear();
+        paint(&mut editor, &dataset, &mut options, None, enter());
+        assert_eq!((options.sample_start, options.sample_end), (2, None));
+        assert_eq!(editor.fields[0], "2.61");
+
+        let mut recording = dataset;
+        recording.metadata.extend([
+            ("recording_source".into(), "manifest.json".into()),
+            ("recording_sample_start".into(), 25.into()),
+            ("total_samples".into(), 100.into()),
+        ]);
+        let mut options = AnalysisOptions::default();
+        paint(&mut editor, &recording, &mut options, Some("analysis_time_start"), vec![]);
+        editor.fields = ["4.12".into(), "4.83".into()];
+        paint(&mut editor, &recording, &mut options, None, enter());
+        assert_eq!(options.time_window_seconds, Some([Some(4.12), Some(4.83)]));
+        assert_eq!((options.sample_start, options.sample_end), (0, None));
+    }
+
+    #[test]
+    fn channel_edit_applies_on_focus_loss_and_restores_invalid_factor() {
+        let data = Dataset {
+            title: "Channel edit".into(), sample_rate: 10., channel_names: vec!["ai0".into()],
+            values: vec![(0..64).map(|index| (0.2 * index as f64).sin()).collect()],
+            units: vec!["V".into()], metadata: Default::default(),
+        };
+        let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("vna-channel-edit-{}-{id}.json", std::process::id()));
+        std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let runtime = Runtime::start_three_plot_analysis();
+        runtime.request(Request::Load { path: path.clone() });
+        let wait_for = |done: &dyn Fn(&Snapshot) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            loop {
+                let snapshot = runtime.snapshot();
+                if !snapshot.busy && done(&snapshot) { break snapshot; }
+                assert!(std::time::Instant::now() < deadline, "{}: {:?}", snapshot.status, snapshot.error);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let snapshot = wait_for(&|snapshot| snapshot.analysis.is_some());
+        std::fs::remove_file(path).unwrap();
+        let ctx = egui::Context::default();
+        let paint = |editor: &mut ChannelEdit, status: &mut Option<String>, snapshot: &Snapshot,
+                     focus: Option<&str>, blur: Option<&str>| {
+            ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(source) = focus {
+                        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(source)));
+                    }
+                    if let Some(source) = blur {
+                        ctx.memory_mut(|memory| memory.surrender_focus(egui::Id::new(source)));
+                    }
+                    let rows = crate::analysis_series::rows(&snapshot.datasets);
+                    editor.render(ui, snapshot, rows.first(), &snapshot.datasets[0].options, &runtime, status);
+                });
+            })
+        };
+        let mut editor = ChannelEdit::default();
+        let mut status = None;
+        let rename = "analysis_channel_alias";
+        let factor = "analysis_channel_factor";
+        paint(&mut editor, &mut status, &snapshot, Some(rename), None);
+        editor.alias = "测点一".into();
+        paint(&mut editor, &mut status, &snapshot, None, Some(rename));
+        let snapshot = wait_for(&|snapshot| snapshot.session.ai_channels[0].label == "测点一");
+        paint(&mut editor, &mut status, &snapshot, Some(factor), None);
+        editor.factor = "2.5".into();
+        paint(&mut editor, &mut status, &snapshot, None, Some(factor));
+        let snapshot = wait_for(&|snapshot| snapshot.datasets[0].options.calibrations.first()
+            .is_some_and(|calibration| calibration.factor == 2.5));
+        assert_eq!(snapshot.session.ai_channels[0].label, "测点一");
+        paint(&mut editor, &mut status, &snapshot, Some(factor), None);
+        editor.factor = "NaN".into();
+        paint(&mut editor, &mut status, &snapshot, None, Some(factor));
+        assert_eq!(editor.factor, "2.5");
+        assert_eq!(status.as_deref(), Some("通道系数必须为有限数值"));
+    }
 
     #[test]
     fn ide_factor_drafts_accept_sparse_signed_values_and_reject_invalid_values() {

@@ -20,10 +20,12 @@ pub struct Options{
     pub kind:Kind,pub sample_rate:f64,pub sheet:Option<String>,pub axis_column:Option<usize>,pub infer_axis:bool,
     pub value_columns:Vec<usize>,pub unit:String,pub frf_encoding:FrfEncoding,pub phase_degrees:bool,
     pub sdm_sampling:Option<crate::sdm::Sampling>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub host_analysis: bool,
 }
 impl Default for Options{
     fn default()->Self{Self{kind:Kind::Auto,sample_rate:1000.,sheet:None,axis_column:None,infer_axis:true,value_columns:vec![],
-        unit:String::new(),frf_encoding:Default::default(),phase_degrees:true,sdm_sampling:None}}
+        unit:String::new(),frf_encoding:Default::default(),phase_degrees:true,sdm_sampling:None,host_analysis:false}}
 }
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Imported{
@@ -445,9 +447,52 @@ fn read_source(path:&Path,options:&Options,cancel:&AtomicBool)->Result<Imported>
                 let options = Options { kind: Kind::Time, ..options.clone() };
                 return from_table(path, ide_trace_table(path, &text, cancel)?, &options, cancel);
             }
-            tables::parse_text(path.file_name().unwrap_or_default().to_string_lossy().as_ref(),&text)?
+            let table = tables::parse_text(path.file_name().unwrap_or_default().to_string_lossy().as_ref(),&text)?;
+            if options.host_analysis && table.metadata.get("plot_kind").is_none()
+                && table.metadata.get("python_vna_plot_export").is_none()
+            {
+                return host_text_table(path, table, &text, options, cancel);
+            }
+            table
         };
     from_table(path,table,options,cancel)
+}
+
+fn host_text_table(path: &Path, table: Table, text: &str, options: &Options, cancel: &AtomicBool) -> Result<Imported> {
+    let first_line = text.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with('#')).unwrap_or_default();
+    let numeric_first_row = first_line.split(|character: char| character.is_whitespace() || [',', ';'].contains(&character))
+        .filter(|field| !field.is_empty()).all(|field| field.parse::<f64>().is_ok());
+    let explicit_axis = crate::sensor_logs::header_axis(&table.headers);
+    let log_only = numeric_first_row || explicit_axis > 0;
+    let mut original = table;
+    let mut interpreted = Table {
+        name: original.name.clone(),
+        headers: vec!["sample_index".into()],
+        rows: Vec::new(),
+        metadata: original.metadata.clone(),
+    };
+    if numeric_first_row {
+        original.headers = (1..=original.headers.len()).map(|index| format!("Col {index}")).collect();
+    }
+    interpreted.headers.extend(original.headers[explicit_axis..].iter().cloned());
+    let mut time_text = Vec::new();
+    for (index, row) in original.rows.iter().enumerate() {
+        if index % 1024 == 0 { cancelled(cancel)?; }
+        let columns = &row[explicit_axis..];
+        if log_only && !columns.iter().all(|cell| cell.number().is_some()) { continue; }
+        time_text.push(row[..explicit_axis].iter().map(Cell::text).collect::<Vec<_>>().join(" "));
+        interpreted.rows.push(std::iter::once(Cell::Number((interpreted.rows.len() + 1) as f64))
+            .chain(columns.iter().cloned()).collect());
+    }
+    interpreted.metadata.insert("log_axis".into(), "sample_index".into());
+    interpreted.metadata.insert("raw_time_text".into(), serde_json::to_string(&time_text)?);
+    let interpretation = Options { kind: Kind::Log, axis_column: Some(0), ..options.clone() };
+    let mut imported = from_table(path, interpreted, &interpretation, cancel)?;
+    if !log_only {
+        original.metadata.insert("host_paired_table".into(), "1".into());
+        imported.table = original;
+    }
+    Ok(imported)
 }
 pub fn inspect(path:&Path,sheet:Option<&str>,cancel:&AtomicBool)->Result<(Table,Vec<String>)>{
     cancelled(cancel)?;

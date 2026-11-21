@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum SpectralMethod { Periodogram, Welch, MatlabTfestimate }
+pub enum SpectralMethod { Periodogram, Welch, MatlabTfestimate, Workbench }
 impl Default for SpectralMethod { fn default() -> Self { Self::Welch } }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -52,6 +52,8 @@ impl EngineeringSignal {
 pub struct AnalysisOptions {
     pub sample_start: usize,
     pub sample_end: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_window_seconds: Option<[Option<f64>; 2]>,
     pub reference_channel: usize,
     pub method: SpectralMethod,
     pub window: SpectralWindow,
@@ -67,7 +69,8 @@ pub struct AnalysisOptions {
 }
 impl Default for AnalysisOptions {
     fn default() -> Self {
-        Self { sample_start: 0, sample_end: None, reference_channel: 0, method: SpectralMethod::Welch,
+        Self { sample_start: 0, sample_end: None, time_window_seconds: None,
+            reference_channel: 0, method: SpectralMethod::Welch,
             window: SpectralWindow::HannPeriodic, block_size: 2048, overlap_percent: 50.0,
             detrend: true, filter: FilterConfig::default(), trim_filter_edges: true,
             quantity: Quantity::Original, integration_highpass_hz: None,
@@ -75,15 +78,43 @@ impl Default for AnalysisOptions {
     }
 }
 impl AnalysisOptions {
+    pub fn workbench_defaults() -> Self {
+        Self {
+            method: SpectralMethod::Workbench,
+            block_size: 4096,
+            overlap_percent: 0.,
+            quantity: Quantity::Acceleration,
+            ..Self::default()
+        }
+    }
+
+    pub fn conversion_highpass_hz(&self) -> Option<f64> {
+        let frequency = self.filter.highpass_hz;
+        if self.method == SpectralMethod::Workbench
+            && self.filter.highpass_enabled && frequency.is_finite() && frequency > 0.
+        {
+            Some(self.integration_highpass_hz.map_or(frequency, |advanced| advanced.max(frequency)))
+        } else {
+            self.integration_highpass_hz
+        }
+    }
+
     pub fn for_dataset(dataset:&Dataset)->Result<Self> {
-        let mut options=Self::default();
+        Self::default().with_recorded_calibrations(dataset)
+    }
+
+    pub fn for_workbench_dataset(dataset: &Dataset) -> Result<Self> {
+        Self::workbench_defaults().with_recorded_calibrations(dataset)
+    }
+
+    fn with_recorded_calibrations(mut self, dataset: &Dataset) -> Result<Self> {
         if let Some(calibrations)=dataset.metadata.get("channel_calibrations") {
-            options.calibrations=serde_json::from_value(calibrations.clone())?;
-            if options.calibrations.len()!=dataset.channel_names.len() {
+            self.calibrations=serde_json::from_value(calibrations.clone())?;
+            if self.calibrations.len()!=dataset.channel_names.len() {
                 return Err(Error::Invalid("Recorded calibration count does not match channels".into()));
             }
         }
-        Ok(options)
+        Ok(self)
     }
 
     pub fn editable_calibrations(&self, dataset: &Dataset) -> Result<Vec<Calibration>> {
@@ -131,6 +162,8 @@ pub struct AnalysisChannel {
     pub cross_psd: Vec<Complex64>,
     pub frf: Vec<Complex64>,
     pub coherence: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workbench_coherence: Option<Vec<f64>>,
     pub auto_correlation: Vec<f64>,
     pub cross_correlation: Vec<f64>,
     pub impulse_response: Vec<f64>,
@@ -156,6 +189,46 @@ pub struct AnalysisResult {
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Relaxed) { Err(Error::Invalid("Analysis cancelled".into())) } else { Ok(()) }
 }
+
+fn filtered_channel(
+    dataset: &Dataset, options: &AnalysisOptions, channel: usize, start: usize, end: usize,
+) -> Result<(crate::units::Physical, Vec<f64>, usize)> {
+    let name = dataset.channel_names.get(channel)
+        .ok_or_else(|| Error::Invalid("Invalid analysis channel".into()))?;
+    let samples = dataset.values.get(channel).and_then(|values| values.get(start..end))
+        .filter(|samples| samples.len() >= 2)
+        .ok_or_else(|| Error::Invalid("Analysis range must contain at least two samples".into()))?;
+    let calibration = options.calibrations.get(channel).cloned().unwrap_or_else(|| Calibration {
+        unit: dataset.units.get(channel).cloned().unwrap_or_else(|| "V".into()),
+        ..Default::default()
+    });
+    let mut engineering = EngineeringSignal::from_raw(name, samples, &calibration)?;
+    let physical = crate::units::physical(&engineering.unit);
+    for value in &mut engineering.values { *value *= physical.scale; }
+    if engineering.values.iter().any(|v| !v.is_finite()) {
+        return Err(Error::Invalid("物理单位换算溢出".into()));
+    }
+    let filtered = filter::apply(&engineering.values, dataset.sample_rate, &options.filter)?;
+    let trim = if options.trim_filter_edges { filtered.trim_samples } else { 0 };
+    let count = filtered.values.len();
+    let values = if trim == 0 { filtered.values } else { filtered.values[trim..count - trim].to_vec() };
+    Ok((physical, values, trim))
+}
+
+/// Recover a measured time trace in its calibrated unit, independent of display quantity.
+pub fn calibrated_time(dataset: &Dataset, options: &AnalysisOptions, channel: usize) -> Result<(String, RealCurve)> {
+    let count = dataset.values.get(channel).map_or(0, Vec::len);
+    let start = options.sample_start;
+    let end = options.sample_end.unwrap_or(count).min(count);
+    let (unit, mut y, trim) = filtered_channel(dataset, options, channel, start, end)?;
+    let origin = dataset.time_origin_seconds();
+    let x = (0..y.len()).map(|i| origin + (start + trim + i) as f64 / dataset.sample_rate).collect();
+    for value in &mut y { *value /= unit.scale; }
+    let time = RealCurve { x, y };
+    time.validate()?;
+    Ok((unit.original, time))
+}
+
 pub fn analyze(dataset: &Dataset, options: &AnalysisOptions) -> Result<AnalysisResult> {
     analyze_cancellable(dataset, options, &AtomicBool::new(false), &mut |_, _| {})
 }
@@ -177,44 +250,63 @@ pub fn analyze_cancellable(
     check_cancel(cancel)?;
     let mut signals = vec![];
     let mut trim = 0;
-    for (i, raw) in dataset.values.iter().enumerate() {
+    for i in 0..dataset.values.len() {
         check_cancel(cancel)?;
-        let calibration = options.calibrations.get(i).cloned().unwrap_or_else(|| Calibration {
-            unit: dataset.units.get(i).cloned().unwrap_or_else(|| "V".into()), ..Default::default()
-        });
-        let mut engineering = EngineeringSignal::from_raw(&dataset.channel_names[i], &raw[start..end], &calibration)?;
-        let physical=crate::units::physical(&engineering.unit);
-        for value in &mut engineering.values{*value*=physical.scale;}
-        if engineering.values.iter().any(|v|!v.is_finite()){return Err(Error::Invalid("物理单位换算溢出".into()));}
-        let filtered = filter::apply(&engineering.values, dataset.sample_rate, &options.filter)?;
-        trim = filtered.trim_samples;
-        let (left, right) = if options.trim_filter_edges { (trim, filtered.values.len() - trim) }
-            else { (0, filtered.values.len()) };
-        signals.push((physical, filtered.values[left..right].to_vec()));
+        let (physical, values, channel_trim) = filtered_channel(dataset, options, i, start, end)?;
+        trim = channel_trim;
+        signals.push((physical, values));
     }
-    let trim = if options.trim_filter_edges { trim } else { 0 };
     let count = signals[0].1.len();
     let block = if options.method == SpectralMethod::Periodogram { count } else { options.block_size.min(count) };
-    let window = if options.method == SpectralMethod::MatlabTfestimate { Window::HannSymmetric } else { options.window.dsp() };
-    let detrend = options.method != SpectralMethod::MatlabTfestimate && options.detrend;
-    let overlap = if options.method == SpectralMethod::Periodogram { 0.0 } else { options.overlap_percent };
+    let (window, overlap, detrend) = match options.method {
+        SpectralMethod::Workbench => (Window::HannPeriodic, 0., true),
+        SpectralMethod::MatlabTfestimate => (Window::HannSymmetric, options.overlap_percent, false),
+        SpectralMethod::Periodogram => (options.window.dsp(), 0., options.detrend),
+        SpectralMethod::Welch => (options.window.dsp(), options.overlap_percent, options.detrend),
+    };
     let reference = &signals[options.reference_channel].1;
+    let conversion_highpass = options.conversion_highpass_hz();
     let mut channels = vec![];
     for (i, (unit, values)) in signals.iter().enumerate() {
         check_cancel(cancel)?;
         let estimate = dsp::welch(reference, values, dataset.sample_rate, block, overlap, window, detrend)?;
+        // The main workbench's coherence always uses its first channel, independently of FRF.
+        let workbench_coherence = if options.method == SpectralMethod::Workbench
+            && options.reference_channel != 0 && i != 0
+        {
+            Some(dsp::welch(&signals[0].1, values, dataset.sample_rate, block, overlap, window, detrend)?.coherence)
+        } else {
+            None
+        };
         let conversion=crate::units::Conversion::new(unit,options.quantity);
-        let converted = conversion.apply_time(values,dataset.sample_rate,options.integration_highpass_hz)?;
+        let converted = conversion.apply_time(values, dataset.sample_rate, conversion_highpass)?;
         let fft = dsp::legacy_fft(&converted, window)?;
-        let mut psd = estimate.response_psd.clone();
-        for (f,p) in estimate.frequencies.iter().zip(&mut psd){*p*=conversion.power_gain(*f,options.integration_highpass_hz);}
+        // The workbench only uses a rectangular periodogram for the autospectrum
+        // when the filtered selection fits in one block. FRF always uses Hann.
+        let raw_psd = if options.method == SpectralMethod::Workbench && block == count {
+            dsp::periodogram(values, dataset.sample_rate, Window::Boxcar, true)?.1
+        } else {
+            estimate.response_psd
+        };
+        let mut psd = raw_psd.clone();
+        for (&frequency, power) in estimate.frequencies.iter().zip(&mut psd) {
+            *power *= conversion.power_gain(frequency, conversion_highpass);
+        }
         let impulse_size = 2 * (estimate.frf.len() - 1);
         let impulse_response = dsp::inverse_real(&estimate.frf, impulse_size)?;
         let auto_correlation = if options.correlations { traces::correlation(values, values)? } else { vec![] };
         let cross_correlation = if options.correlations { traces::correlation(values, reference)? } else { vec![] };
-        let cumulative = ground::cumulative(&estimate.frequencies, &psd);
+        let cumulative = if options.method == SpectralMethod::Workbench {
+            let (frequencies, power): (Vec<_>, Vec<_>) = estimate.frequencies.iter().copied()
+                .zip(psd.iter().copied())
+                .filter(|(frequency, power)| *frequency > 0. && power.is_finite() && *power > 0.)
+                .unzip();
+            ground::cumulative(&frequencies, &power)
+        } else {
+            ground::cumulative(&estimate.frequencies, &psd)
+        };
         let third_octave = if unit.kind==crate::units::Kind::Force{RealCurve{x:vec![],y:vec![]}}else{
-            ground::third_octave_velocity(&estimate.frequencies,&crate::units::acceleration_psd(unit,&estimate.frequencies,&estimate.response_psd),
+            ground::third_octave_velocity(&estimate.frequencies,&crate::units::acceleration_psd(unit,&estimate.frequencies,&raw_psd),
                 dataset.sample_rate/block as f64)};
         let dynamic_stiffness = crate::units::stiffness(unit,&signals[options.reference_channel].0,&estimate.frequencies,&estimate.frf);
         channels.push(AnalysisChannel {
@@ -222,13 +314,13 @@ pub fn analyze_cancellable(
             source_unit: unit.unit.clone(),calibration_unit:unit.original.clone(),unit:conversion.unit,
             statistics: Statistics::of(&converted), time: converted, fft, psd,
             cross_psd: estimate.cross_psd, frf: estimate.frf, coherence: estimate.coherence,
-            auto_correlation, cross_correlation, impulse_response, cumulative, third_octave, dynamic_stiffness,
+            workbench_coherence, auto_correlation, cross_correlation, impulse_response, cumulative,
+            third_octave, dynamic_stiffness,
         });
         progress(i + 1, signals.len());
     }
     let offset = start + trim;
-    let origin=dataset.metadata.get("time_origin_seconds").and_then(serde_json::Value::as_f64).unwrap_or_else(||
-        dataset.metadata.get("recording_sample_start").and_then(serde_json::Value::as_u64).unwrap_or(0)as f64/dataset.sample_rate);
+    let origin = dataset.time_origin_seconds();
     if !origin.is_finite(){return Err(Error::Invalid("Nonfinite data time origin".into()));}
     Ok(AnalysisResult {
         title: dataset.title.clone(), sample_rate: dataset.sample_rate, source_samples: n,
@@ -241,12 +333,25 @@ pub fn analyze_cancellable(
 }
 impl AnalysisResult {
     pub fn curve(&self, channel: usize, kind: TraceKind, display: &PowerDisplay) -> Result<RealCurve> {
+        self.curve_scaled(channel, kind, display, 1.)
+    }
+
+    pub fn curve_scaled(&self, channel: usize, kind: TraceKind, display: &PowerDisplay, scale: f64) -> Result<RealCurve> {
         let values = self.channels.get(channel).ok_or_else(|| Error::Invalid("Analysis channel is out of range".into()))?;
-        let complex_curve = |x: &[f64], values: &[Complex64]| traces::spectral_curve(kind, x, values, display);
+        let gain = kind.analysis_gain(scale);
+        let complex_curve = |x: &[f64], values: &[Complex64]| {
+            if gain == 1. {
+                traces::spectral_curve(kind, x, values, display)
+            } else {
+                let scaled: Vec<_> = values.iter().map(|value| value * gain).collect();
+                traces::spectral_curve(kind, x, &scaled, display)
+            }
+        };
         let real_curve = |x: &[f64], values: &[f64]| RealCurve {
             x: x.to_vec(),
-            y: values.iter().map(|&value| traces::real_display_value(kind, display.mode, value)).collect(),
+            y: values.iter().map(|&value| traces::real_display_value(kind, display.mode, value * gain)).collect(),
         };
+        let scale_real_curve = |curve: &RealCurve| real_curve(&curve.x, &curve.y);
         Ok(match kind {
             TraceKind::Time => real_curve(&self.time_axis, &values.time),
             TraceKind::Fft => complex_curve(&self.fft_frequencies, &values.fft),
@@ -262,7 +367,7 @@ impl AnalysisResult {
                 }
                 RealCurve { x: self.frequencies.clone(),
                     y: traces::power_display(&self.frequencies,
-                        &values.psd.iter().map(|v| v * self.rbw_hz).collect::<Vec<_>>(), &config) }
+                        &values.psd.iter().map(|v| v * self.rbw_hz * gain).collect::<Vec<_>>(), &config) }
             }
             TraceKind::CrossSpectrum => complex_curve(&self.frequencies, &values.cross_psd),
             TraceKind::Frf => complex_curve(&self.frequencies, &values.frf),
@@ -276,8 +381,8 @@ impl AnalysisResult {
                 let axis: Vec<_> = (0..values.impulse_response.len()).map(|i| i as f64 / self.sample_rate).collect();
                 real_curve(&axis, &values.impulse_response)
             }
-            TraceKind::Cumulative => values.cumulative.clone(),
-            TraceKind::ThirdOctave => values.third_octave.clone(),
+            TraceKind::Cumulative => scale_real_curve(&values.cumulative),
+            TraceKind::ThirdOctave => scale_real_curve(&values.third_octave),
             TraceKind::DynamicStiffness => values.dynamic_stiffness.clone(),
             TraceKind::Xy=>return Err(Error::Invalid("普通 XY 曲线由表格导入，不由时域频谱计算生成".into())),
         })
@@ -315,5 +420,29 @@ mod tests {
         assert_eq!(result.time_axis[0], 100.0 / 1024.0);
         let cancel = AtomicBool::new(true);
         assert!(analyze_cancellable(&dataset(), &options, &cancel, &mut |_, _| {}).is_err());
+    }
+
+    #[test]
+    fn analysis_curve_gain_matches_python_main_view_quantity_rules() {
+        let result = analyze(&dataset(), &AnalysisOptions::default()).unwrap();
+        let scale = 2.5_f64;
+        for (kind, mode, gain, offset) in [
+            (TraceKind::Time, ValueMode::Real, scale, 0.),
+            (TraceKind::Psd, ValueMode::Power, scale * scale, 0.),
+            (TraceKind::Cumulative, ValueMode::Linear, scale, 0.),
+            (TraceKind::Frf, ValueMode::Db, 1., 20. * scale.log10()),
+            (TraceKind::Frf, ValueMode::Phase, 1., 0.),
+            (TraceKind::Coherence, ValueMode::Linear, 1., 0.),
+        ] {
+            let display = PowerDisplay { mode, ..Default::default() };
+            let ordinary = result.curve(1, kind, &display).unwrap();
+            let scaled = result.curve_scaled(1, kind, &display, scale).unwrap();
+            assert_eq!(ordinary.x, scaled.x);
+            assert!(!scaled.y.is_empty());
+            for (&before, &after) in ordinary.y.iter().zip(&scaled.y) {
+                let expected = before * gain + offset;
+                assert!((expected - after).abs() <= 1e-10 * expected.abs().max(1.), "{kind:?}: {expected} != {after}");
+            }
+        }
     }
 }

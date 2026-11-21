@@ -6,6 +6,7 @@ use vna_core::{Dataset, Error, Result, SessionConfig};
 
 const MAX_CHANNELS: usize = 256;
 const MAX_VALUES: usize = 16_000_000;
+pub(crate) const MODAL_RAW_TIME: &str = "modal_raw_time";
 
 // JSON cannot represent nonfinite bins. IEEE bits retain gaps, signed zero,
 // and complex phase without round-trip error or a change of engineering units.
@@ -143,6 +144,8 @@ pub struct RecordedSpectra {
     sampled_channels: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     time_axis: Option<Bins>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    modal_samples: BTreeMap<usize, Bins>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     channel_list: Option<Bins>,
     frequencies: Bins,
@@ -201,10 +204,15 @@ impl RecordedSpectra {
             }
         }
         let time_axis = Bins::read(slm.field("tdxvec"));
+        let modal_samples = rows.iter().enumerate().filter_map(|(slot, row)| {
+            let values = row.and_then(|fields| fields.get(MODAL_RAW_TIME))?;
+            Some((slot, Bins::read(Some(values))))
+        }).collect();
         let spectra = Self {
             rate: dataset.sample_rate, channels: dataset.channel_names.clone(), slots,
             sampled_channels: (!sampled.is_empty() && sampled != dataset.channel_names).then(|| sampled.to_vec()),
             time_axis: (!time_axis.real.is_empty()).then_some(time_axis),
+            modal_samples,
             channel_list: slm.field("clist").map(|value| Bins::read(Some(value))),
             frequencies: Bins::read(slm.field("fdxvec")), rbw: scalar(slm.field("rbw")),
             window: scalar(slm.field("winsel")), averages: scalar(slm.field("navg")),
@@ -248,6 +256,9 @@ impl RecordedSpectra {
             })
             || self.settings.as_ref().is_some_and(|settings| settings.size(count).is_none())
             || self.time_axis.as_ref().is_some_and(|axis| !axis.validate(&mut total))
+            || self.modal_samples.iter().any(|(slot, bins)| {
+                *slot >= count || !bins.imaginary.is_empty() || !bins.validate(&mut total)
+            })
             || self.channel_list.as_ref().is_some_and(|list| !list.validate(&mut total))
             || !self.frequencies.validate(&mut total) || !self.processing_options.validate(&mut total)
             || self.singles.iter().flatten().chain(self.references.iter()
@@ -259,6 +270,7 @@ impl RecordedSpectra {
 
     pub fn bin_values(&self) -> usize {
         self.time_axis.iter().chain(self.channel_list.iter()).chain([&self.frequencies, &self.processing_options])
+            .chain(self.modal_samples.values())
             .chain(self.singles.iter().flatten())
             .chain(self.references.iter().flat_map(|entry| entry.responses.iter().flat_map(|(_, bins)| bins)))
             .map(|bins| bins.real.len().saturating_add(bins.imaginary.len()))
@@ -274,6 +286,66 @@ impl RecordedSpectra {
 
     pub fn channel_number(&self, index: usize) -> Option<usize> {
         self.slots.get(index).map(|slot| slot + 1)
+    }
+
+    pub(crate) fn modal_axes(&self) -> (MatValue, MatValue) {
+        (
+            self.time_axis.as_ref().map_or(MatValue::Empty, Bins::mat),
+            self.frequencies.mat(),
+        )
+    }
+
+    pub(crate) fn modal_raw_samples(&self, slot: usize) -> Option<MatValue> {
+        self.modal_samples.get(&slot).map(Bins::mat)
+    }
+
+    pub(crate) fn has_modal_samples(&self) -> bool {
+        !self.modal_samples.is_empty()
+    }
+
+    pub(crate) fn modal_calibration(&self, slot: usize) -> Option<vna_core::analysis::Calibration> {
+        let row = self.settings.as_ref()?.channels.get(slot)?;
+        let unit = row.get("eu_string").map(Setting::mat);
+        let factor = row.get("euscale_fac").map(Setting::mat);
+        Some(vna_core::analysis::Calibration {
+            unit: unit.as_ref().map(MatValue::text).unwrap_or("").to_owned(),
+            factor: scalar(factor.as_ref()).filter(|factor| *factor != 0.).unwrap_or(1.),
+        })
+    }
+
+    pub(crate) fn modal_arrays(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, usize, Option<usize>, MatValue)> + '_ {
+        let autospectra = self.singles.iter().enumerate().map(|(slot, bins)| {
+            ("autospectrum", slot, None, &bins[1])
+        });
+        let pairs = self.references.iter().flat_map(|entry| {
+            entry.responses.iter().flat_map(move |(slot, bins)| {
+                ["frf", "coherence", "cross_spectra"]
+                    .into_iter()
+                    .zip(bins)
+                    .map(move |(field, bins)| (field, entry.slot, Some(*slot), bins))
+            })
+        });
+        autospectra.chain(pairs)
+            .filter(|(_, _, _, bins)| !bins.real.is_empty())
+            .map(|(field, left, right, bins)| (field, left, right, bins.mat()))
+    }
+
+    pub fn modal_autospectrum(&self, channel: usize) -> Option<(Vec<f64>, Vec<Option<num_complex::Complex64>>)> {
+        let bins = self.singles.get(channel.checked_sub(1)?)?.get(1)?;
+        let count = bins.real.len().min(self.frequencies.real.len());
+        if count == 0 { return None; }
+        let frequency: Vec<_> = self.frequencies.real[..count].iter().copied().map(f64::from_bits).collect();
+        if frequency.iter().any(|value| !value.is_finite()) || frequency.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return None;
+        }
+        let values = bins.real[..count].iter().enumerate().map(|(index, &bits)| {
+            let value = num_complex::Complex64::new(f64::from_bits(bits),
+                bins.imaginary.get(index).copied().map_or(0., f64::from_bits));
+            (value.re.is_finite() && value.im.is_finite()).then_some(value)
+        }).collect();
+        Some((frequency, values))
     }
 
     pub(super) fn sample_rate(&self) -> f64 { self.rate }

@@ -129,12 +129,21 @@ fn interpolate_grid(data: &CurveData, step: f64, frequency: bool, power: bool,
 }
 
 pub fn synthesize(psd: &RealCurve, sample_rate: f64, count: usize, seed: u64) -> Result<RealCurve> {
+    synthesize_psd(psd, sample_rate, count, seed, false)
+}
+
+pub fn resynthesize_time_plot(psd: &RealCurve, sample_rate: f64, count: usize, seed: u64) -> Result<RealCurve> {
+    synthesize_psd(psd, sample_rate, count, seed, true)
+}
+
+fn synthesize_psd(psd: &RealCurve, sample_rate: f64, count: usize, seed: u64, time_plot: bool) -> Result<RealCurve> {
     psd.validate()?;
     if psd.x.len() < 2 {
         return Err(Error::Invalid("PSD 至少需要两个频点".into()));
     }
     let band = [psd.x[0], psd.x[psd.x.len() - 1]];
-    if band[0] < 0. || !sample_rate.is_finite() || sample_rate / 2. < band[1]
+    if band[0] < 0. || !sample_rate.is_finite() || sample_rate <= 0.
+        || (!time_plot && sample_rate / 2. < band[1])
         || !(2..=MAX_POINTS).contains(&count) || psd.y.iter().any(|&value| value < 0.) {
         return Err(Error::Invalid("请检查 PSD、点数及采样率，最高频率必须在奈奎斯特频率内".into()));
     }
@@ -147,7 +156,9 @@ pub fn synthesize(psd: &RealCurve, sample_rate: f64, count: usize, seed: u64) ->
     let bin_width = sample_rate / count as f64;
     let mut state = seed;
     let mut fft_variance = 0.;
-    for bin in 1..=count / 2 {
+    // The Python plot synthesizer leaves the last positive-frequency bin empty for odd lengths.
+    let last_bin = count / 2 - usize::from(time_plot && count % 2 != 0);
+    for bin in 1..=last_bin {
         let frequency = bin as f64 * bin_width;
         if !(band[0]..=band[1]).contains(&frequency) { continue; }
         let (left, right) = bracket(&psd.x, frequency);
@@ -165,10 +176,10 @@ pub fn synthesize(psd: &RealCurve, sample_rate: f64, count: usize, seed: u64) ->
             spectrum[count - bin] = spectrum[bin].conj();
         }
     }
-    if !fft_variance.is_finite() || (variance > 0. && fft_variance <= 0.) {
+    if !fft_variance.is_finite() || (!time_plot && variance > 0. && fft_variance <= 0.) {
         return Err(Error::Invalid("合成频点不足或积分溢出，请检查 PSD 或增加采样点数".into()));
     }
-    let scale = if variance == 0. { 0. } else { variance.sqrt() / fft_variance.sqrt() };
+    let scale = if variance == 0. || fft_variance == 0. { 0. } else { variance.sqrt() / fft_variance.sqrt() };
     FftPlanner::new().plan_fft_inverse(count).process(&mut spectrum);
     let result = RealCurve { x: (0..count).map(|i| i as f64 / sample_rate).collect(),
         y: spectrum.into_iter().map(|v| v.re * scale).collect() };

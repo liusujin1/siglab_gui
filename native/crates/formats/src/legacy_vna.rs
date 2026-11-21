@@ -739,7 +739,8 @@ pub(crate) fn read_channels(dataset: &mut Dataset, values: &BTreeMap<String, Mat
             Some(MatValue::Numeric { real, imaginary, .. }) if real.len() >= 2 && imaginary.is_empty() => Some(real),
             _ => None,
         };
-        if !stored_slots.contains(&index) && data.is_none() { continue; }
+        let modal_time = catalog_only && object.contains_key(crate::recorded_vna::MODAL_RAW_TIME);
+        if !stored_slots.contains(&index) && data.is_none() && !modal_time { continue; }
         let packed: Vec<_> = text_at(values.get("vdlg1_s2"), index).unwrap_or("")
             .split('~').map(str::trim).filter(|part| !part.is_empty()).collect();
         let name = packed.first().copied().or_else(|| text_at(values.get("ChanLabel"), packed_index).filter(|_| channel_enabled))
@@ -1018,6 +1019,17 @@ pub(crate) fn stored_curves_with_samples(path: &Path, slm: &MatValue, dataset: &
         let Some(Some(channel)) = channels.get(*source) else { continue };
         let label = &dataset.channel_names[index];
         let unit = &physical[index].unit;
+        if let Some(samples) = channel.get(crate::recorded_vna::MODAL_RAW_TIME).map(MatValue::numbers) {
+            let times = slm.field("tdxvec").map_or(&[][..], MatValue::numbers);
+            let count = if times.is_empty() { samples.len() } else { samples.len().min(times.len()) };
+            let x: Vec<_> = (0..count).map(|i| times.get(i).copied()
+                .unwrap_or(i as f64 / dataset.sample_rate)).collect();
+            let y = samples[..count].iter().map(|value| {
+                let scaled = value * scales[index];
+                scaled.is_finite().then_some(scaled)
+            }).collect();
+            add(format!("{label} 时域"), TraceKind::Time, unit.clone(), CurveData::Real { x, y }, label, None);
+        }
         if let Some(data) = recorded_time_curve(channel.get("acor"), dataset.sample_rate, scales[index].powi(2), true) {
             add(format!("{label} 实测自相关"), TraceKind::AutoCorrelation, vna_core::units::squared(unit), data, label, None);
         }

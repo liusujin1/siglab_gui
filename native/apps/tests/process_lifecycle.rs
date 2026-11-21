@@ -359,6 +359,457 @@ fn latest_derived_batch_exports_exactly_its_results_and_is_cleared_by_undo() {
 }
 
 #[test]
+fn processing_batch_exports_the_chosen_mode_with_sidecars_and_rejects_stale_results() {
+    use std::{fs, sync::{atomic::AtomicBool, mpsc, Arc}};
+    use vna_core::{ground::RealCurve, traces::TraceKind,
+        workspace::{BatchDerivation, Command, CurveData, PsdResult, WorkspaceCurve}};
+    use vna_ui::runtime::{Request, Runtime, WorkspaceRequest};
+
+    let folder = tempfile::tempdir().unwrap();
+    let runtime = Runtime::start(vna_ui::Product::Analysis);
+    let request = |request| {
+        let before = runtime.snapshot().revision;
+        runtime.request(request);
+        let start = Instant::now();
+        loop {
+            let state = runtime.snapshot();
+            if !state.busy && state.revision > before {
+                return state;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "{}", state.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let curve = |name: &str, trace, unit: &str, data| WorkspaceCurve {
+        id: 0, name: name.into(), trace, unit: unit.into(), data,
+        provenance: Default::default(), nonpositive_clipped: false,
+    };
+    let added = request(Request::Workspace(WorkspaceRequest::AddCurves(vec![
+        curve("传递率", TraceKind::Frf, "1", CurveData::Complex {
+            x: vec![4., 64.], y: vec![Some(num_complex::Complex64::from(2.)); 2],
+        }),
+        curve("一号", TraceKind::Psd, "(m/s^2)^2/Hz",
+            CurveData::real(RealCurve { x: (1..=64).map(f64::from).collect(), y: vec![1.; 64] })),
+        curve("二号", TraceKind::Psd, "(m/s^2)^2/Hz",
+            CurveData::real(RealCurve { x: (1..=64).map(f64::from).collect(), y: vec![2.; 64] })),
+    ])));
+    assert!(added.error.is_none(), "{:?}", added.error);
+    let batch = BatchDerivation {
+        targets: vec![2, 3], transfer: 1, name_template: "{name}结果".into(),
+        output_unit: "(m/s^2)^2/Hz".into(), trace: TraceKind::Psd, result: PsdResult::Psd,
+        options: vna_core::curves::DerivationOptions {
+            frequency_min_hz: Some(8.), frequency_max_hz: Some(60.), ..Default::default()
+        },
+        coherence_id: None,
+    };
+    let calculated = request(Request::Workspace(WorkspaceRequest::Execute(Command::DeriveBatch(batch.clone()))));
+    assert!(calculated.fresh_derivation().is_some());
+    let saved = request(Request::Workspace(WorkspaceRequest::Save { path: folder.path().join("work.vnaworkspace") }));
+    assert!(Arc::ptr_eq(&saved.workspace, &calculated.workspace));
+    let plotted = request(Request::Workspace(WorkspaceRequest::Plot {
+        ids: calculated.last_derivation_ids.clone(), slot: vna_ui::runtime::PlotSlot::Upper,
+    }));
+    assert!(Arc::ptr_eq(&plotted.workspace, &calculated.workspace));
+    let prepare = |mode, template: &str| {
+        let (ready, receiver) = mpsc::channel();
+        let state = request(Request::PrepareDerivationExport {
+            expected: calculated.workspace.clone(), mode, template: template.into(), ready,
+        });
+        assert!(state.error.is_none(), "{:?}", state.error);
+        receiver.try_recv().unwrap()
+    };
+    for (mode, key, export_name, trace) in [
+        (PsdResult::Psd, "psd", "psd", TraceKind::Psd),
+        (PsdResult::Cumulative, "cumulative", "cumpsd", TraceKind::Cumulative),
+        (PsdResult::Foundation, "foundation", "地基振动", TraceKind::ThirdOctave),
+        (PsdResult::ApproximateTime, "time", "近似时域", TraceKind::Time),
+    ] {
+        let directory = folder.path().join(key);
+        fs::create_dir(&directory).unwrap();
+        let existing = directory.join(format!("{export_name}.json"));
+        fs::write(&existing, "保留").unwrap();
+        let prepared = prepare(mode, "{mode}");
+        assert_eq!(prepared.names().collect::<Vec<_>>(), [export_name, export_name]);
+        let after = request(Request::ExportDerivation { directory: directory.clone(), prepared });
+        assert_eq!(after.status, "已导出 2 条结果及 JSON 处理元数据");
+        assert!(Arc::ptr_eq(&after.workspace, &calculated.workspace));
+        assert_eq!(fs::read_to_string(existing).unwrap(), "保留");
+        assert!(!directory.join(format!("{export_name}.csv")).exists());
+        for (index, label) in [(2, "一号结果"), (3, "二号结果")] {
+            let csv = directory.join(format!("{export_name}#{index}.csv"));
+            let bytes = fs::read(&csv).unwrap();
+            assert!(bytes.starts_with(b"\xef\xbb\xbf# python_vna_plot_export=1\n"));
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(text.contains(&format!("# plot_kind={key}\n{label}_x,{label}_y\n")));
+            let reimported = vna_formats::external_import::load(&csv, &Default::default(), &AtomicBool::new(false)).unwrap();
+            assert_eq!(reimported.curves[0].trace, trace);
+            if trace == TraceKind::Psd {
+                assert_eq!(reimported.curves[0].data.as_real().unwrap().y, vec![4. * f64::from(index - 1); 53]);
+            }
+            let json: serde_json::Value = serde_json::from_slice(&fs::read(csv.with_extension("json")).unwrap()).unwrap();
+            assert_eq!(json["format"], "vianalysis_processing_metadata_v1");
+            assert_eq!(json["recipe"]["output_name_template"], "{mode}");
+            assert_eq!(json["validation"]["valid_points"], 106);
+            assert_eq!(json["validation"]["discarded_points"], 22);
+            assert_eq!(json["exported_curves"], serde_json::json!([label]));
+            assert_eq!(json["statistical_time"].is_object(), trace == TraceKind::Time);
+        }
+    }
+    let prepared = prepare(PsdResult::Psd, "{name}_{mode}");
+    let changed = request(Request::Workspace(WorkspaceRequest::Execute(Command::Rename { id: 2, name: "新目标".into() })));
+    assert!(changed.fresh_derivation().is_none());
+    let rejected = request(Request::ExportDerivation { directory: folder.path().to_path_buf(), prepared });
+    assert!(rejected.error.as_deref().unwrap().contains("结果待更新"));
+    assert!(!folder.path().join("一号结果_psd.csv").exists());
+    let calculated = request(Request::Workspace(WorkspaceRequest::Execute(Command::DeriveBatch(batch.clone()))));
+    assert!(calculated.fresh_derivation().is_some());
+    let failed = request(Request::Workspace(WorkspaceRequest::Execute(Command::DeriveBatch(BatchDerivation {
+        targets: vec![999], ..batch
+    }))));
+    assert!(failed.error.is_some());
+    assert!(failed.fresh_derivation().is_none());
+    assert_eq!(failed.last_derivation_ids, calculated.last_derivation_ids);
+}
+
+#[test]
+fn ordinary_workspace_result_switches_four_modes_after_project_reopen() {
+    use vna_core::{
+        ground::RealCurve, traces::TraceKind,
+        workspace::{BatchDerivation, Command, CurveData, PsdResult, WorkspaceCurve},
+    };
+    use vna_ui::runtime::{Request, Runtime, Snapshot, WorkspaceRequest};
+
+    let workspace = Runtime::start(vna_ui::Product::Analysis);
+    let wait = |runtime: &Runtime, ready: &dyn Fn(&Snapshot) -> bool| {
+        let start = Instant::now();
+        loop {
+            let state = runtime.snapshot();
+            assert!(state.error.is_none(), "{:?}", state.error);
+            if !state.busy && ready(&state) { return state; }
+            assert!(start.elapsed() < Duration::from_secs(10), "{}", state.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let curve = |name: &str, trace, unit: &str, data| WorkspaceCurve {
+        id: 0, name: name.into(), trace, unit: unit.into(), data,
+        provenance: Default::default(), nonpositive_clipped: false,
+    };
+    workspace.request(Request::Workspace(WorkspaceRequest::AddCurves(vec![
+        curve("参考传递率", TraceKind::Frf, "V/V", CurveData::Complex {
+            x: vec![5., 256.], y: vec![Some(num_complex::Complex64::from(2.)); 2],
+        }),
+        curve("输入 PSD", TraceKind::Psd, "(m/s^2)^2/Hz", CurveData::real(RealCurve {
+            x: (5..=256).map(f64::from).collect(), y: vec![1.; 252],
+        })),
+    ])));
+    wait(&workspace, &|state| state.workspace.curves.len() == 2);
+    workspace.request(Request::Workspace(WorkspaceRequest::Execute(Command::DeriveBatch(BatchDerivation {
+        targets: vec![2], transfer: 1, name_template: "响应".into(), output_unit: "(m/s^2)^2/Hz".into(),
+        trace: TraceKind::Psd, result: PsdResult::Cumulative, options: Default::default(), coherence_id: None,
+    }))));
+    let calculated = wait(&workspace, &|state| state.last_derivation_ids.len() == 1);
+    let id = calculated.last_derivation_ids[0];
+    assert!(calculated.derivation_psd.contains_key(&id));
+    assert_eq!(calculated.workspace.curves[2].trace, TraceKind::Cumulative);
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("换算四模式.vnaproject");
+    workspace.request(Request::SaveProject { path: path.clone(), display: Default::default(), modal_draft: None });
+    wait(&workspace, &|state| state.status == "分析工程已保存");
+    let reopened = Runtime::start(vna_ui::Product::Analysis);
+    reopened.request(Request::Load { path });
+    let saved = wait(&reopened, &|state| state.status == "分析工程已恢复");
+    assert_eq!(saved.last_derivation_ids, [id]);
+
+    let mut reference_time = None;
+    for mode in [PsdResult::Psd, PsdResult::ApproximateTime, PsdResult::Foundation,
+                 PsdResult::Cumulative, PsdResult::ApproximateTime, PsdResult::Psd] {
+        let options = vna_ui::workspace_display::Options { mode, show_sources: true, display: None };
+        reopened.request(Request::PreviewWorkspaceResult {
+            expected: saved.workspace.clone(), ids: vec![id], options,
+        });
+        let state = wait(&reopened, &|state| state.workspace_result_plot.as_ref()
+            .is_some_and(|plot| plot.matches(&saved.workspace, &[id], options)));
+        assert!(std::sync::Arc::ptr_eq(&saved.workspace, &state.workspace));
+        assert_eq!(state.workspace.curves.len(), 3);
+        assert_eq!(state.last_derivation_ids, [id]);
+        let plot = state.workspace_result_plot.as_ref().unwrap();
+        assert_eq!(plot.visible, [id]);
+        assert!(plot.issue.is_none(), "{:?}", plot.issue);
+        let curve = &plot.document.curves[0];
+        assert_eq!(curve.trace, mode.trace());
+        assert_eq!(plot.sources.len(), 1);
+        let input = &plot.document.curves[1];
+        assert_eq!(input.id, plot.sources[0]);
+        assert_eq!(input.trace, mode.trace());
+        assert!(input.name.starts_with("待换算: 输入 PSD"));
+        let data = curve.data.as_real().unwrap();
+        match mode {
+            PsdResult::Psd => {
+                assert_eq!(curve.unit, "(m/s^2)^2/Hz");
+                assert_eq!(data.x, (5..=256).map(f64::from).collect::<Vec<_>>());
+                assert!(data.y.iter().all(|v| (*v - 4.).abs() < 1e-12));
+            }
+            PsdResult::Cumulative => {
+                assert_eq!(data.y[0], 0.);
+                assert!((data.y.last().unwrap() - 3. * (4_f64 * 251.).sqrt()).abs() < 1e-10);
+            }
+            PsdResult::Foundation => {
+                assert_eq!(curve.unit, "um/s");
+                assert!(data.x.len() > 6 && data.y.iter().all(|v| *v > 0.));
+            }
+            PsdResult::ApproximateTime => {
+                assert_eq!(curve.unit, "m/s^2");
+                assert_eq!(data.x.len(), 514);
+                assert!((data.x[1] - (1. / 514.)).abs() < 1e-15);
+                assert!(curve.name.ends_with("PSD合成"));
+                if let Some(previous) = &reference_time {
+                    assert_eq!(previous, &data.y);
+                } else {
+                    reference_time = Some(data.y);
+                }
+            }
+        }
+    }
+
+    let display = vna_ui::mimo_display::MimoDisplay {
+        quantity: vna_core::ground::Quantity::Velocity,
+        highpass: Some(10.),
+    };
+    for mode in [PsdResult::Psd, PsdResult::Cumulative, PsdResult::ApproximateTime] {
+        let options = vna_ui::workspace_display::Options::with_display(mode, true, display);
+        reopened.request(Request::PreviewWorkspaceResult {
+            expected: saved.workspace.clone(), ids: vec![id], options,
+        });
+        let state = wait(&reopened, &|state| state.workspace_result_plot.as_ref()
+            .is_some_and(|plot| plot.matches(&saved.workspace, &[id], options)));
+        let plot = state.workspace_result_plot.as_ref().unwrap();
+        let result = &plot.document.curves[0];
+        let source = &plot.document.curves[1];
+        let expected_unit = if mode == PsdResult::Psd { "(um/s)^2/Hz" } else { "um/s" };
+        assert_eq!(result.unit, expected_unit);
+        assert_eq!(source.unit, expected_unit);
+        let result = result.data.as_real().unwrap();
+        let source = source.data.as_real().unwrap();
+        assert_eq!(source.x, result.x);
+        if mode == PsdResult::ApproximateTime {
+            let original = reference_time.as_ref().unwrap();
+            let expected = vna_core::ground::convert_time(original, 514., display.quantity, display.highpass).unwrap();
+            assert_eq!(result.x.len(), expected.len());
+            for ((actual, input), expected) in result.y.iter().zip(&source.y).zip(expected) {
+                assert!((actual - expected).abs() < 1e-8);
+                assert!((actual - 2. * input).abs() < 1e-8);
+            }
+            assert!(std::sync::Arc::ptr_eq(&state.workspace, &saved.workspace));
+            continue;
+        }
+        assert_eq!(result.x, (10..=256).map(f64::from).collect::<Vec<_>>());
+        let velocity_power = |f: f64| (1e6 / (std::f64::consts::TAU * f)).powi(2);
+        let relative_error = |actual: f64, expected: f64| (actual / expected - 1.).abs();
+        if mode == PsdResult::Psd {
+            assert!(relative_error(result.y[0], 4. * velocity_power(10.)) < 1e-12);
+            assert!(relative_error(source.y[0], velocity_power(10.)) < 1e-12);
+        } else {
+            let variance: f64 = (10..256).map(|f| (velocity_power(f.into()) + velocity_power((f + 1).into())) / 2.).sum();
+            assert_eq!(result.y[0], 0.);
+            assert!(relative_error(*result.y.last().unwrap(), 6. * variance.sqrt()) < 1e-12);
+            assert!(relative_error(*source.y.last().unwrap(), 3. * variance.sqrt()) < 1e-12);
+        }
+        assert!(std::sync::Arc::ptr_eq(&state.workspace, &saved.workspace));
+        assert_eq!(state.workspace.curves[2].unit, "m/s^2");
+    }
+
+    let axis: Vec<_> = (0..32).map(|i| 0.125 + f64::from(i) / 64.).collect();
+    let phase = |frequency: f64, t: f64| std::f64::consts::TAU * frequency * (t - 0.125);
+    let amplitude: Vec<_> = axis.iter().map(|&t| 5. + phase(4., t).cos() + phase(16., t).cos()).collect();
+    reopened.request(Request::Workspace(WorkspaceRequest::AddCurves(vec![
+        curve("时程", TraceKind::Time, "m/s^2", CurveData::real(RealCurve { x: axis.clone(), y: amplitude })),
+        curve("相位传递率", TraceKind::Frf, "1", CurveData::Complex {
+            x: vec![1., 32.], y: vec![Some(num_complex::Complex64::new(0., 3.)); 2],
+        }),
+    ])));
+    let ready = wait(&reopened, &|state| state.workspace.curves.len() == 5);
+    reopened.request(Request::Workspace(WorkspaceRequest::Execute(Command::DeriveBatch(BatchDerivation {
+        targets: vec![ready.workspace.curves[3].id], transfer: ready.workspace.curves[4].id,
+        name_template: "相位换算".into(), output_unit: "(m/s^2)^2/Hz".into(),
+        trace: TraceKind::Psd, result: PsdResult::ApproximateTime,
+        options: vna_core::curves::DerivationOptions { input_factor: 2., ..Default::default() }, coherence_id: None,
+    }))));
+    let calculated = wait(&reopened, &|state| state.last_derivation_ids.first().is_some_and(|&found| found != id));
+    let time_id = calculated.last_derivation_ids[0];
+    let mode = PsdResult::ApproximateTime;
+    let display = vna_ui::mimo_display::MimoDisplay { highpass: Some(16.), ..display };
+    let options = vna_ui::workspace_display::Options::with_display(mode, true, display);
+    reopened.request(Request::PreviewWorkspaceResult {
+        expected: calculated.workspace.clone(), ids: vec![time_id], options,
+    });
+    let velocity = wait(&reopened, &|state| state.workspace_result_plot.as_ref()
+        .is_some_and(|plot| plot.matches(&calculated.workspace, &[time_id], options)));
+    let preview = velocity.workspace_result_plot.as_ref().unwrap();
+    assert!(preview.issue.is_none(), "{:?}", preview.issue);
+    assert_eq!(preview.document.curves.len(), 2);
+    assert!(preview.document.curves.iter().all(|curve| curve.unit == "um/s" && !curve.name.contains("PSD合成")));
+    let converted = preview.document.curves[0].data.as_real().unwrap();
+    let source = preview.document.curves[1].data.as_real().unwrap();
+    assert_eq!(converted.x, axis);
+    assert_eq!(source.x, axis);
+    let velocity_scale = 1e6 / (std::f64::consts::TAU * 16.);
+    for (i, &t) in axis.iter().enumerate() {
+        let omega_t = phase(16., t);
+        assert!((converted.y[i] - 6. * velocity_scale * omega_t.cos()).abs() < 1e-8);
+        assert!((source.y[i] - 2. * velocity_scale * omega_t.sin()).abs() < 1e-8);
+    }
+
+    let force = vna_ui::mimo_display::MimoDisplay { quantity: vna_core::ground::Quantity::Force, ..display };
+    let options = vna_ui::workspace_display::Options::with_display(mode, true, force);
+    reopened.request(Request::PreviewWorkspaceResult {
+        expected: calculated.workspace.clone(), ids: vec![time_id], options,
+    });
+    let force_preview = wait(&reopened, &|state| state.workspace_result_plot.as_ref()
+        .is_some_and(|plot| plot.matches(&calculated.workspace, &[time_id], options)));
+    let plot = force_preview.workspace_result_plot.as_ref().unwrap();
+    assert_eq!(plot.visible, [time_id]);
+    assert!(plot.sources.is_empty());
+    assert_eq!(plot.document.curves[0].unit, "m/s^2");
+
+    reopened.request(Request::Workspace(WorkspaceRequest::AddCurves(vec![
+        curve("超过采样带的传递率", TraceKind::Frf, "1", CurveData::Complex {
+            x: vec![35., 40.],
+            y: vec![Some(num_complex::Complex64::new(0., 3.)); 2],
+        }),
+    ])));
+    let ready = wait(&reopened, &|state| state.workspace.curves.len() == 7);
+    reopened.request(Request::Workspace(WorkspaceRequest::Execute(Command::DeriveBatch(BatchDerivation {
+        targets: vec![ready.workspace.curves[3].id], transfer: ready.workspace.curves[6].id,
+        name_template: "无有效频点的实测换算".into(), output_unit: "(m/s^2)^2/Hz".into(),
+        trace: TraceKind::Psd, result: PsdResult::ApproximateTime,
+        options: Default::default(), coherence_id: None,
+    }))));
+    let calculated = wait(&reopened, &|state| state.last_derivation_ids.first()
+        .is_some_and(|&found| found != time_id));
+    let zero_id = calculated.last_derivation_ids[0];
+    let options = vna_ui::workspace_display::Options::with_display(mode, true, display);
+    reopened.request(Request::PreviewWorkspaceResult {
+        expected: calculated.workspace.clone(), ids: vec![zero_id], options,
+    });
+    let plotted = wait(&reopened, &|state| state.workspace_result_plot.as_ref()
+        .is_some_and(|plot| plot.matches(&calculated.workspace, &[zero_id], options)));
+    let preview = plotted.workspace_result_plot.as_ref().unwrap();
+    assert!(preview.issue.is_none(), "{:?}", preview.issue);
+    assert_eq!(preview.visible, [zero_id]);
+    assert_eq!(preview.sources.len(), 1);
+    let zero = preview.document.curves[0].data.as_real().unwrap();
+    assert_eq!(zero.x, axis);
+    assert_eq!(zero.y, vec![0.; 32]);
+    assert!(!preview.document.curves[0].name.contains("PSD合成"));
+}
+
+#[test]
+fn ordinary_workspace_sources_follow_saved_bands_and_input_factors() {
+    use vna_core::{
+        curves::{DerivationOptions, Direction}, ground::{Quantity, RealCurve}, traces::TraceKind,
+        workspace::{BatchDerivation, Command, CurveData, PsdResult, WorkspaceCurve},
+    };
+    use vna_ui::{mimo_display::MimoDisplay, runtime::{Request, Runtime, Snapshot, WorkspaceRequest}, workspace_display::Options};
+
+    let wait = |runtime: &Runtime, ready: &dyn Fn(&Snapshot) -> bool| {
+        let start = Instant::now();
+        loop {
+            let state = runtime.snapshot();
+            assert!(state.error.is_none(), "{:?}", state.error);
+            if !state.busy && ready(&state) { return state; }
+            assert!(start.elapsed() < Duration::from_secs(10), "{}", state.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let runtime = Runtime::start(vna_ui::Product::Analysis);
+    let curve = |name: &str, trace, unit: &str, data| WorkspaceCurve {
+        id: 0, name: name.into(), trace, unit: unit.into(), data,
+        provenance: Default::default(), nonpositive_clipped: false,
+    };
+    runtime.request(Request::Workspace(WorkspaceRequest::AddCurves(vec![
+        curve("传递率", TraceKind::Frf, "1", CurveData::Complex {
+            x: vec![10., 25.], y: vec![Some(num_complex::Complex64::from(2.)); 2],
+        }),
+        curve("输入", TraceKind::Psd, "(m/s^2)^2/Hz", CurveData::real(RealCurve {
+            x: vec![4., 8., 12., 16., 20., 24., 28.], y: vec![1., 2., 4., 8., 16., 32., 64.],
+        })),
+    ])));
+    wait(&runtime, &|state| state.workspace.curves.len() == 2);
+    let mut ids = Vec::new();
+    for (low, high, gain, direction) in [
+        (8., 20., 2.5, Direction::BaseToTop),
+        (16., 28., 2.5, Direction::BaseToTop),
+        (8., 20., 2.5, Direction::BaseToTop),
+        (8., 20., -2., Direction::BaseToTop),
+        (8., 20., 2.5, Direction::TopToBase),
+    ] {
+        runtime.request(Request::Workspace(WorkspaceRequest::Execute(Command::DeriveBatch(BatchDerivation {
+            targets: vec![2], transfer: 1, name_template: "响应".into(), output_unit: "(m/s^2)^2/Hz".into(),
+            trace: TraceKind::Psd, result: PsdResult::Psd,
+            options: DerivationOptions {
+                frequency_min_hz: Some(low), frequency_max_hz: Some(high), input_factor: gain, direction,
+                ..Default::default()
+            }, coherence_id: None,
+        }))));
+        let state = wait(&runtime, &|state| state.workspace.curves.len() == ids.len() + 3);
+        ids.push(state.last_derivation_ids[0]);
+    }
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("源谱范围.vnaproject");
+    runtime.request(Request::SaveProject { path: path.clone(), display: Default::default(), modal_draft: None });
+    wait(&runtime, &|state| state.status == "分析工程已保存");
+    let reopened = Runtime::start(vna_ui::Product::Analysis);
+    reopened.request(Request::Load { path });
+    let saved = wait(&reopened, &|state| state.status == "分析工程已恢复");
+    let preview = |mode, quantity| {
+        let options = Options::with_display(mode, true, MimoDisplay { quantity, highpass: None });
+        reopened.request(Request::PreviewWorkspaceResult {
+            expected: saved.workspace.clone(), ids: ids.clone(), options,
+        });
+        let state = wait(&reopened, &|state| state.workspace_result_plot.as_ref()
+            .is_some_and(|plot| plot.matches(&saved.workspace, &ids, options)));
+        assert!(std::sync::Arc::ptr_eq(&saved.workspace, &state.workspace));
+        state.workspace_result_plot.unwrap()
+    };
+    let spectrum = preview(PsdResult::Psd, Quantity::Original);
+    assert!(spectrum.issue.is_none(), "{:?}", spectrum.issue);
+    assert_eq!(spectrum.visible, ids);
+    assert_eq!(spectrum.sources.len(), 3);
+    assert_eq!(spectrum.document.curves[0].data.axis()[0], 12.);
+    for (index, name, x, y) in [
+        (0, "待换算: 输入 (x2.5)", [8., 12., 16., 20.], [12.5, 25., 50., 100.]),
+        (1, "待换算: 输入 (x2.5)#2", [16., 20., 24., 28.], [50., 100., 200., 400.]),
+        (2, "待换算: 输入 (x-2)", [8., 12., 16., 20.], [8., 16., 32., 64.]),
+    ] {
+        let source = &spectrum.document.curves[spectrum.visible.len() + index];
+        assert_eq!(source.name, name);
+        assert_eq!(source.id, spectrum.sources[index]);
+        let actual = source.data.as_real().unwrap();
+        assert_eq!(actual.x, x);
+        assert_eq!(actual.y, y);
+    }
+    let time = preview(PsdResult::ApproximateTime, Quantity::Original);
+    assert_eq!(time.sources.len(), 3);
+    let sources = &time.document.curves[ids.len()..];
+    assert_eq!(sources[0].name, "待换算: 输入 (x2.5) | PSD合成");
+    assert_eq!(sources[1].name, "待换算: 输入 (x2.5)#2 | PSD合成");
+    for (curve, fs) in sources.iter().zip([48., 64.]) {
+        assert_eq!(curve.data.axis()[1], 1. / fs);
+    }
+    let force = preview(PsdResult::Psd, Quantity::Force);
+    assert_eq!(force.visible, ids);
+    assert!(force.sources.is_empty());
+    let foundation = preview(PsdResult::Foundation, Quantity::Force);
+    assert!(foundation.issue.is_none(), "{:?}", foundation.issue);
+    assert_eq!(foundation.sources.len(), 1);
+    let overlay = foundation.document.curves.last().unwrap();
+    assert_eq!(overlay.name, "待换算: 输入 (x2.5)");
+    assert_eq!(overlay.trace, TraceKind::ThirdOctave);
+}
+
+#[test]
 fn workspace_and_coupling_runtime_publish_save_reload_and_retain_results_on_failure() {
     use vna_ui::runtime::{MimoRequest,MimoTarget,PlotSlot,Request,Runtime,WorkspaceRequest};
     use vna_core::{coupling::{Direction, Evaluation, MatrixGroup},mimo::EstimateOptions,traces::TraceKind};
@@ -1238,6 +1689,7 @@ fn modal_runtime_preserves_results_on_failure_and_suppresses_stale_pole_mass() {
     let session = directory.path().join("通过质量校核.vnamodal");
     runtime.request(Request::SaveModalSession {
         path: session.clone(), lines: vec![["P0".into(), "P1".into()], ["P1".into(), "P2".into()]],
+        source_paths: Vec::new(),
         draft: vna_formats::project::ModalDraft {
             preview_views: vna_formats::modal::PreviewViews {
                 mode_selected: true,
@@ -1422,6 +1874,7 @@ fn measured_force_reference_modal_fit_exports_without_qualifying_mass() {
 
     let path = directory.path().join("锤击会话.vnamodal");
     runtime.request(Request::SaveModalSession {
+        source_paths: Vec::new(),
         path: path.clone(), lines: vec![], draft: vna_formats::project::ModalDraft {
             measurements, included: vec![true], settings, preview_views: PreviewViews {
                 mode_shape: Some(camera), mode_selected: true, result_selection: Some(PreviewResult::Fitted(0)),
@@ -1510,6 +1963,7 @@ fn measured_vna_modal_candidates_and_operating_shape_keep_phase_without_assuming
     assert!(rejected.modal_result.is_none());
     let path = root.path().join("实测会话.vnamodal");
     runtime.request(Request::SaveModalSession {
+        source_paths: Vec::new(),
         path: path.clone(), lines, draft: ModalDraft {
             measurements, included, settings, candidate_settings,
             local_frequency_hz: Some(frequency),
@@ -1526,7 +1980,7 @@ fn measured_vna_modal_candidates_and_operating_shape_keep_phase_without_assuming
     assert!(document.identified.is_none());
     assert_eq!(document.candidates.unwrap().fingerprint, candidates.fingerprint);
     std::fs::remove_file(&source).unwrap();
-    runtime.request(Request::LoadModalSession { path });
+    runtime.request(Request::LoadModalSession { path, previous_dataset_ids: vec![] });
     let restored = wait(saved.revision, &|view| view.modal_document.is_some());
     assert_eq!(restored.modal_document.as_ref().unwrap().measurements.len(), 3);
     assert_eq!(restored.modal_document.as_ref().unwrap().preview_views.single_frequency.as_ref().unwrap().requested_frequency_hz, frequency);
@@ -1627,6 +2081,7 @@ fn modal_candidates_and_local_preview_are_independent_and_preserve_success_on_er
     };
     runtime.request(Request::SaveModalSession {
         path: path.clone(), draft: draft.clone(), lines: vec![["P0".into(), "P1".into()]],
+        source_paths: Vec::new(),
     });
     wait(&|s|!s.busy&&s.status=="模态会话已保存");
     let restored_runtime=Runtime::start(vna_ui::Product::Analysis);
@@ -1674,7 +2129,14 @@ fn modal_candidates_and_local_preview_are_independent_and_preserve_success_on_er
         modal_draft: Some(std::sync::Arc::new(edited_draft)) });
     wait(&|snapshot| !snapshot.busy && snapshot.revision > frequency_saved.revision && snapshot.status == "分析工程已保存");
     let document = vna_formats::project::load(&stale, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
-    assert!(document.modal_results.local.is_none() && document.modal_results.candidates.is_none());
+    assert!(document.modal_results.local.is_none());
+    let historical = document.modal_results.candidates.unwrap();
+    assert!(historical.stale);
+    assert_eq!(historical.fingerprint, candidates.fingerprint);
+    let stale_export = directory.path().join("过期候选.csv");
+    let request = vna_core::modal::candidates::Request { curves: Vec::new(), settings: Default::default() };
+    assert!(vna_formats::modal::export_candidates(&stale_export, &request, &historical, || false).is_err());
+    assert!(!stale_export.exists());
     runtime.request(Request::ModalLocal{request:modal::Request{measurements,settings,driving_index:0,selected_poles:None},frequency:200.});
     let failed=wait(&|s|!s.busy&&s.error.is_some());
     assert!(std::sync::Arc::ptr_eq(&preview,failed.modal_local.as_ref().unwrap()));
@@ -1948,6 +2410,17 @@ fn sensor_logs_plot_ranges_without_mutating_raw_data_and_restore_sources_from_wo
     let plot=plotted.log_upper.unwrap();
     assert!(matches!(&plot.curves[0].data,CurveData::Real{x,y}if x==&vec![2.,3.]&&y==&vec![Some(-5.),Some(5.)]));
     assert_eq!(serde_json::to_value(plotted.workspace.as_ref()).unwrap(),document);
+    runtime.request(Request::PlotLogPage { selections: vec![(key.clone(), Options {
+        channels: vec![1], start: 4, end: Some(2), ..Default::default()
+    })], files: vec![path.file_name().unwrap().to_string_lossy().into_owned()], hold: false });
+    let page = wait(&runtime, |state| !state.busy && state.log_page.is_some());
+    assert!(std::sync::Arc::ptr_eq(&plot, page.log_upper.as_ref().unwrap()));
+    let local = page.log_page.as_ref().unwrap();
+    assert_eq!(local.curves[0].selection.1.start, 2);
+    assert_eq!(local.curves[0].selection.1.end, Some(4));
+    assert!(matches!(&local.curves[0].data.data, CurveData::Real { x, y }
+        if x == &vec![2.,3.,4.] && y == &vec![Some(200.),Some(300.),Some(400.)]));
+    assert_eq!(page.workspace.log_sources[&local.curves[0].selection.0].raw_time_text[1], "2026-11-18 09:00:01");
     runtime.request(Request::PlotLog{source:key.clone(),options:Options{end:Some(5),..options.clone()},slot:PlotSlot::Upper});
     let failed=wait(&runtime,|s|!s.busy&&s.error.is_some());
     assert!(std::sync::Arc::ptr_eq(&plot,failed.log_upper.as_ref().unwrap()));

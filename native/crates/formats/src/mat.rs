@@ -269,27 +269,33 @@ fn load_mat_for_analysis(path: &Path, fs_hint: f64, cancel: &std::sync::atomic::
         let imported = crate::external_import::from_table(path, table, &Default::default(), cancel)?;
         return Ok(AnalysisSource::Cangfu(imported));
     }
-    analysis_from_values(path, fs_hint, &values, cancel, crate::legacy_vna::matlab_view_limits(path))
+    analysis_from_values(path, fs_hint, &values, cancel, crate::legacy_vna::matlab_view_limits(path), None)
 }
 
 pub fn capture_for_analysis(path: &Path, session: &SessionConfig, frame: &Frame, measurement: Option<&Measurement>,
     cancel: &AtomicBool) -> Result<AnalysisSource> {
     let values = crate::legacy_vna::measurement_variables(session, Some(frame), measurement, None, None)?;
-    analysis_from_values(path, frame.sample_rate, &values, cancel, false)
+    analysis_from_values(path, frame.sample_rate, &values, cancel, false, None)
 }
 
-fn analysis_from_values(path: &Path, fs_hint: f64, values: &BTreeMap<String, MatValue>,
-    cancel: &AtomicBool, matlab_view_limits: bool) -> Result<AnalysisSource> {
+pub(crate) fn analysis_from_values(path: &Path, fs_hint: f64, values: &BTreeMap<String, MatValue>,
+    cancel: &AtomicBool, matlab_view_limits: bool, spectrum_density: Option<(f64, f64)>) -> Result<AnalysisSource> {
     let mut dataset = dataset_from_values(path, fs_hint, values, cancel, true, matlab_view_limits)?;
     if let Some(slm) = values.get("SLm") {
         let mut catalog = Dataset { title: dataset.title.clone(), sample_rate: dataset.sample_rate,
             channel_names: vec![], values: vec![], units: vec![], metadata: BTreeMap::new() };
         crate::legacy_vna::read_channels(&mut catalog, values, slm, matlab_view_limits, true)?;
+        if let Some((bandwidth, window_correction)) = spectrum_density {
+            for metadata in [&mut catalog.metadata, &mut dataset.metadata] {
+                metadata.insert("stored_rbw_hz".into(), serde_json::json!(bandwidth));
+                metadata.insert("legacy_window_power_correction".into(), serde_json::json!(window_correction));
+            }
+        }
         let curves = crate::legacy_vna::stored_curves_with_samples(path, slm, &catalog, &dataset, cancel)?;
-        if dataset.values.is_empty() && curves.is_empty() {
+        let archived = crate::recorded_vna::RecordedSpectra::read(values, slm, &catalog, &dataset.channel_names)?;
+        if dataset.values.is_empty() && curves.is_empty() && !archived.has_modal_samples() {
             return Err(Error::Invalid("VNA 文件不含可读取的时程或存档谱；采集设置请通过配置导入打开".into()));
         }
-        let archived = crate::recorded_vna::RecordedSpectra::read(values, slm, &catalog, &dataset.channel_names)?;
         if dataset.values.is_empty() {
             dataset = catalog;
         } else if let Some(display) = catalog.metadata.remove("legacy_display") {

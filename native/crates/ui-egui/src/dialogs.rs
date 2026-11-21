@@ -7,9 +7,21 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows_sys::Win32::UI::Shell::{BIF_EDITBOX, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS};
+use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO};
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
+}
+
+pub fn confirm(title: &str, message: &str) -> bool {
+    let title = wide(title);
+    let message = wide(message);
+    // SAFETY: The active window handle is obtained on the UI thread and both strings
+    // remain null-terminated and valid for the duration of this modal call.
+    unsafe {
+        MessageBoxW(GetActiveWindow(), message.as_ptr(), title.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES
+    }
 }
 
 fn build_filter(pairs: &[(&str, &str)]) -> Vec<u16> {

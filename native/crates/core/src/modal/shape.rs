@@ -5,6 +5,36 @@ use num_complex::Complex64;
 use serde::{Deserialize,Serialize};
 use std::{collections::{BTreeSet,HashMap},f64::consts::PI};
 
+#[path = "preview_bins.rs"]
+mod preview_bins;
+pub use preview_bins::nearest_spectrum_bin;
+
+pub struct PreviewSpectrum<'a> {
+    pub point: &'a str,
+    pub coordinates: [f64; 3],
+    pub axis: usize,
+    pub factor: f64,
+    pub force_factor: f64,
+    pub frequency: &'a [f64],
+    pub values: &'a [Option<Complex64>],
+    pub coherence: &'a [Option<f64>],
+}
+
+impl<'a> From<&'a Measurement> for PreviewSpectrum<'a> {
+    fn from(measurement: &'a Measurement) -> Self {
+        Self {
+            point: &measurement.point, coordinates: measurement.coordinates, axis: measurement.axis,
+            factor: measurement.response_factor, force_factor: measurement.force_factor,
+            frequency: &measurement.frequency_hz, values: &measurement.values, coherence: &measurement.coherence,
+        }
+    }
+}
+
+pub struct PreviewFrequencyRow<'a> {
+    pub point: &'a str,
+    pub frequency: Option<f64>,
+}
+
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Point {
     pub label:String,pub coordinates:[f64;3],pub displacement:[Complex64;3],
@@ -21,7 +51,23 @@ impl Shape {
         measurements: &'a [Measurement], included: &[bool], target_hz: f64,
         geometry: impl IntoIterator<Item = (&'a str, [f64; 3])>, lines: &[[String; 2]],
     ) -> Result<(Self, f64)> {
-        if !target_hz.is_finite() || target_hz <= 0. || measurements.len() != included.len() {
+        if measurements.len() != included.len() {
+            return Err(Error::Invalid("单频点预览需要有效的正频率和测点映射".into()));
+        }
+        let mapped = measurements.iter().zip(included);
+        let enabled = mapped.clone().filter_map(|(measurement, &included)| included.then(|| measurement.into()));
+        let disabled = mapped.filter_map(|(measurement, &included)| {
+            (!included).then_some((measurement.point.as_str(), measurement.coordinates))
+        });
+        Self::from_frequency_rows(enabled, target_hz, geometry.into_iter().chain(disabled), lines, &[])
+    }
+
+    pub fn from_frequency_rows<'a>(
+        spectra: impl IntoIterator<Item = PreviewSpectrum<'a>>, target_hz: f64,
+        geometry: impl IntoIterator<Item = (&'a str, [f64; 3])>, lines: &[[String; 2]],
+        row_frequencies: &[PreviewFrequencyRow<'_>],
+    ) -> Result<(Self, f64)> {
+        if !target_hz.is_finite() || target_hz <= 0. {
             return Err(Error::Invalid("单频点预览需要有效的正频率和测点映射".into()));
         }
         struct Sample {
@@ -37,65 +83,76 @@ impl Shape {
         }
         let mut groups: Vec<Group<'a>> = Vec::new();
         let mut by_point = HashMap::new();
-        for (measurement, &use_measurement) in measurements.iter().zip(included) {
-            if !use_measurement { continue; }
-            let label = measurement.point.trim();
+        for source in spectra {
+            let label = source.point.trim();
             let index = *by_point.entry(label.to_uppercase()).or_insert_with(|| {
-                groups.push(Group { label, coordinates: measurement.coordinates, components: [None, None, None] });
+                groups.push(Group { label, coordinates: source.coordinates, components: [None, None, None] });
                 groups.len() - 1
             });
             let group = &mut groups[index];
-            let axis = measurement.axis;
-            if label.is_empty() || axis >= 3 || measurement.coordinates != group.coordinates
-                || measurement.coordinates.iter().any(|value| !value.is_finite())
-                || !measurement.response_factor.is_finite() || measurement.response_factor == 0.
-                || !measurement.force_factor.is_finite() || measurement.force_factor <= 0. {
+            let axis = source.axis;
+            if label.is_empty() || axis >= 3 || source.coordinates != group.coordinates
+                || source.coordinates.iter().any(|value| !value.is_finite())
+                || !source.factor.is_finite() || (row_frequencies.is_empty() && source.factor == 0.)
+                || !source.force_factor.is_finite() || source.force_factor <= 0. {
                 return Err(Error::Invalid(format!("{label}：测点坐标、方向或通道系数无效")));
             }
-            let grid = &measurement.frequency_hz;
-            if grid.len() != measurement.values.len() || grid.is_empty()
+            let grid = source.frequency;
+            if grid.len() != source.values.len() || grid.is_empty()
                 || grid.iter().any(|value| !value.is_finite())
                 || grid.windows(2).any(|pair| pair[0] >= pair[1]) {
-                return Err(Error::Invalid(format!("{label}：FRF 频率轴无效")));
+                return Err(Error::Invalid(format!("{label}：频率轴无效")));
             }
-            if target_hz < grid[0] || target_hz > grid[grid.len() - 1] { continue; }
-            let positive_grid = grid.partition_point(|&frequency| frequency <= 0.);
-            if positive_grid == grid.len() || target_hz < grid[positive_grid] { continue; }
-            let right = grid.partition_point(|&frequency| frequency < target_hz);
-            let nearest = if right > positive_grid && target_hz - grid[right - 1] <= grid[right] - target_hz {
-                right - 1
-            } else { right };
+            let start = if row_frequencies.is_empty() {
+                let start = grid.partition_point(|&frequency| frequency <= 0.);
+                if start == grid.len() || target_hz < grid[start] || target_hz > grid[grid.len() - 1] { continue; }
+                start
+            } else {
+                grid.partition_point(|&frequency| frequency < 0.)
+            };
+            let Some(nearest) = nearest_spectrum_bin(&grid[start..], target_hz).map(|index| index + start)
+                else { continue; };
             let frequency = grid[nearest];
-            if frequency <= 0. { continue; }
-            let Some(raw) = measurement.values[nearest] else { continue; };
-            let value = raw * (measurement.response_factor / measurement.force_factor);
+            let Some(raw) = source.values[nearest] else { continue; };
+            let value = raw * (source.factor / source.force_factor);
             if !value.re.is_finite() || !value.im.is_finite() {
                 return Err(Error::Invalid(format!("{label}：单频点换算溢出或数据无效")));
             }
             if value == Complex64::default() { continue; }
-            let coherence = measurement.coherence.get(nearest).copied().flatten()
+            let coherence = source.coherence.get(nearest).copied().flatten()
                 .filter(|value| (0. ..=1.).contains(value));
             let component = &mut group.components[axis];
             if component.as_ref().map_or(true, |old| coherence > old.coherence) {
-                *component = Some(Sample { value, sign: measurement.response_factor.signum(), coherence, frequency });
+                *component = Some(Sample { value, sign: source.factor.signum(), coherence, frequency });
             }
+        }
+        let mut row_bins: HashMap<String, (usize, Vec<f64>)> = HashMap::new();
+        for (index, row) in row_frequencies.iter().enumerate() {
+            let (_, bins) = row_bins.entry(row.point.trim().to_uppercase()).or_insert((index, Vec::new()));
+            bins.extend(row.frequency);
+        }
+        if !row_bins.is_empty() {
+            groups.sort_by_cached_key(|group| {
+                row_bins.get(&group.label.to_uppercase()).map_or(usize::MAX, |(order, _)| *order)
+            });
         }
         let samples = groups.iter().flat_map(|group| group.components.iter().flatten());
         let first = samples.clone().next().ok_or_else(|| {
-            Error::Invalid("指定频率没有可用的非零复数 FRF；不会外推或填补缺失点".into())
+            Error::Invalid("指定频率没有可用的非零频谱数据".into())
         })?;
         let reference = first.value * first.sign;
-        let frequencies: Vec<_> = samples.map(|sample| sample.frequency).collect();
-        let actual_frequency = super::median(&frequencies);
+        let actual_frequency = preview_bins::grouped_frequency(groups.iter().filter_map(|group| {
+            group.components.iter().any(Option::is_some).then(|| {
+                row_bins.get(&group.label.to_uppercase()).into_iter()
+                    .flat_map(|(_, bins)| bins.iter().copied())
+            })
+        })).unwrap_or_else(|| super::median(&samples.map(|sample| sample.frequency).collect::<Vec<_>>()));
         // Normalize against the first available direction, retaining a negative mapping sign.
         let entries = groups.iter().flat_map(|group| group.components.iter().enumerate()
             .map(move |(axis, component)| (group.label, group.coordinates, axis,
                 component.as_ref().map(|sample| sample.value / reference))));
         // Keep omitted endpoints addressable by lines without inventing a displacement.
-        let omitted = measurements.iter().zip(included).filter(|(_, enabled)| !**enabled)
-            .map(|(measurement, _)| (measurement.point.as_str(), measurement.coordinates, 0, None));
-        let entries = entries.chain(omitted)
-            .chain(geometry.into_iter().map(|(point, coordinates)| (point, coordinates, 0, None)));
+        let entries = entries.chain(geometry.into_iter().map(|(point, coordinates)| (point, coordinates, 0, None)));
         let shape = Self::from_points(entries, actual_frequency, lines)?;
         let mut low = [f64::INFINITY; 3];
         let mut high = [f64::NEG_INFINITY; 3];
@@ -205,8 +262,7 @@ impl Shape {
         if self.points.is_empty()||self.points.len()>10_000||self.lines.len()>100_000
             ||!self.frequency_hz.is_finite()||self.frequency_hz<0.
             ||self.points.iter().any(|p|p.coordinates.iter().any(|v|!v.is_finite())
-                ||p.displacement.iter().any(|v|!v.re.is_finite()||!v.im.is_finite()
-                    ||(self.frequency_hz==0.&&*v!=Complex64::default())))
+                ||p.displacement.iter().any(|v|!v.re.is_finite()||!v.im.is_finite()))
             ||self.lines.iter().any(|[a,b]|*a>=self.points.len()||*b>=self.points.len()||a==b) {
             return Err(Error::Invalid("无效的骨架或复数振型数据".into()));
         }Ok(())

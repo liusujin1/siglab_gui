@@ -1,9 +1,7 @@
 use crate::{
     dialogs,
-    plot,
     theme::{self, Palette},
 };
-use egui_plot::{Legend, Line, LineStyle, Plot, PlotPoints};
 use std::sync::{Arc, Weak};
 use vna_core::{
     coupling::{matches_psd_unit, Direction, Evaluation, MatrixGroup, Model},
@@ -12,9 +10,18 @@ use vna_core::{
     traces::TraceKind,
     units, vc, Dataset,
 };
-use vna_ui::runtime::{MimoPsdSource, MimoRequest, MimoTarget, Request, Runtime, Snapshot};
+use vna_ui::{
+    mimo_display::MimoDisplay,
+    runtime::{mimo_dataset_psd_unit, MimoAssembly, MimoDatasetPsd, MimoPsdSource, MimoRequest, MimoTarget, Request, Runtime, Snapshot},
+};
+#[path = "mimo_labels.rs"]
+mod labels;
+#[path = "mimo_result_view.rs"]
+mod result_view;
+use result_view::ResultView;
 
 const AXES: [&str; 3] = ["X", "Y", "Z"];
+const DEFAULT_PSD_TARGETS: [[Option<MimoPsdSource>; 3]; 2] = [[Some(MimoPsdSource::Vc(vc::Level::C)); 3]; 2];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ModelSource {
@@ -35,7 +42,7 @@ impl TargetSource {
     fn label(self) -> &'static str {
         match self {
             Self::Time => "当前时域通道",
-            Self::Psd => "工作区 PSD / VC 参考线",
+            Self::Psd => "导入 PSD / 工作区 / VC 参考线",
             Self::Archived => "当前 VNA / HDF5 存档互谱",
         }
     }
@@ -43,34 +50,18 @@ impl TargetSource {
     fn supports(self, direction: Direction, complete_phase: bool) -> bool {
         match self {
             Self::Time => complete_phase || direction == Direction::InverseIndependent,
-            Self::Psd => direction != Direction::Inverse,
+            Self::Psd => true,
             Self::Archived => complete_phase && direction == Direction::Inverse,
         }
     }
 }
 
-struct ResultView {
-    result: Option<Weak<Evaluation>>,
-    group: MatrixGroup,
-    axis: usize,
-    log_power: bool,
-    plotted: Option<(MatrixGroup, usize, bool)>,
-    series: Vec<PsdSeries>,
-}
-
-struct PsdSeries {
-    label: &'static str,
-    segments: Vec<Vec<[f64; 2]>>,
-    reference: bool,
-}
-
-impl Default for ResultView {
-    fn default() -> Self {
-        Self { result: None, group: MatrixGroup::Primary, axis: 0, log_power: true, plotted: None, series: Vec::new() }
-    }
-}
-
 pub struct MimoViewState {
+    configuration_open: bool,
+    pending_calculation: Option<u64>,
+    observed_result: Option<Weak<Evaluation>>,
+    observed_derivation: Vec<u64>,
+    show_result: bool,
     dataset: Option<Weak<Dataset>>,
     model: Option<Weak<Model>>,
     model_source: ModelSource,
@@ -100,12 +91,17 @@ pub struct MimoViewState {
 impl Default for MimoViewState {
     fn default() -> Self {
         Self {
+            configuration_open: false,
+            pending_calculation: None,
+            observed_result: None,
+            observed_derivation: Vec::new(),
+            show_result: false,
             dataset: None,
             model: None,
-            model_source: ModelSource::Time,
+            model_source: ModelSource::Frf,
             transfer_path: TransferPath::BaseToTop,
-            input_count: 1,
-            output_count: 1,
+            input_count: 3,
+            output_count: 3,
             inputs: [None; 3],
             outputs: [None; 3],
             title: "FRF 耦合模型".into(),
@@ -113,10 +109,10 @@ impl Default for MimoViewState {
             output_units: Default::default(),
             frfs: [[None; 3]; 3],
             options: EstimateOptions::default(),
-            direction: Direction::Forward,
-            source: TargetSource::Time,
+            direction: Direction::Inverse,
+            source: TargetSource::Psd,
             time: [[None; 3]; 2],
-            psd: [[None; 3]; 2],
+            psd: DEFAULT_PSD_TARGETS,
             archived: [None; 3],
             floor: 1e-6,
             synth_group: MatrixGroup::Primary,
@@ -125,6 +121,59 @@ impl Default for MimoViewState {
             synth_seed: 7,
             result_view: ResultView::default(),
         }
+    }
+}
+
+impl MimoViewState {
+    pub(crate) fn open_imported_model(&mut self) {
+        self.configuration_open = true;
+    }
+
+    pub(crate) fn open_configuration(&mut self, direction: TransferPath, floor: f64) {
+        if direction != self.transfer_path {
+            self.frfs = [[None; 3]; 3];
+            std::mem::swap(&mut self.input_units, &mut self.output_units);
+            std::mem::swap(&mut self.input_count, &mut self.output_count);
+            self.transfer_path = direction;
+        }
+        self.floor = floor;
+        self.configuration_open = true;
+    }
+
+    pub(crate) fn observe_results(&mut self, snapshot: &Snapshot) {
+        let mimo_changed = source_changed(&mut self.observed_result, snapshot.mimo_result.as_ref());
+        if self.observed_derivation != snapshot.last_derivation_ids {
+            self.observed_derivation.clone_from(&snapshot.last_derivation_ids);
+            self.show_result = false;
+        }
+        if mimo_changed {
+            self.show_result = snapshot.mimo_result.is_some();
+        }
+        if self.pending_calculation.is_some_and(|revision| revision != snapshot.revision)
+            && !snapshot.busy
+        {
+            self.pending_calculation = None;
+            if mimo_changed && snapshot.mimo_result.is_some() {
+                self.configuration_open = false;
+            }
+        }
+    }
+
+    pub(crate) fn show_workspace_result(
+        &mut self, ui: &mut egui::Ui, snapshot: &Snapshot, runtime: &Runtime,
+        p: Palette, display: MimoDisplay, height: f32,
+    ) -> bool {
+        let Some(result) = snapshot.mimo_result.as_ref().filter(|_| self.show_result) else { return false; };
+        self.result_view.render(ui, result, snapshot, runtime, p, display, height);
+        true
+    }
+
+    pub(crate) fn hide_workspace_result(&mut self) {
+        self.show_result = false;
+    }
+
+    pub(crate) fn render_detached(&mut self, ctx: &egui::Context, p: Palette, status: &mut Option<String>) {
+        self.result_view.render_detached(ctx, p, status);
     }
 }
 
@@ -154,20 +203,33 @@ fn choose<T: Copy + Eq>(
     value: &mut Option<T>,
     choices: &[(T, String)],
 ) {
+    let width = (ui.available_width() - 10.).clamp(64., 260.);
+    choose_at_width(ui, id, value, choices, width);
+}
+
+fn choose_at_width<T: Copy + Eq>(
+    ui: &mut egui::Ui, id: impl std::hash::Hash, value: &mut Option<T>,
+    choices: &[(T, String)], width: f32,
+) {
     let current = choices.iter().find(|(key, _)| Some(*key) == *value);
     if current.is_none() {
         *value = None;
     }
-    let width = (ui.available_width() - 10.).clamp(64., 260.);
+    let full_label = current.map_or("请选择", |(_, label)| label);
+    let limit = ((width - 23.) / 13.).max(4.) as usize;
+    let mut label: String = full_label.chars().take(limit).collect();
+    if label.len() < full_label.len() {
+        label.push('…');
+    }
     egui::ComboBox::from_id_source(id)
         .width(width)
-        .selected_text(current.map_or("请选择", |(_, label)| label))
+        .selected_text(label)
         .show_ui(ui, |ui| {
             ui.selectable_value(value, None, "请选择");
             for (key, label) in choices {
                 ui.selectable_value(value, Some(*key), label);
             }
-        });
+        }).response.on_hover_text(full_label);
 }
 
 fn ordered_selection<T: Copy + Eq>(selection: &[Option<T>]) -> Option<Vec<T>> {
@@ -231,10 +293,9 @@ fn model_form(
             }
         });
     }
-    let (input_label, output_label) = match (state.model_source, state.transfer_path) {
-        (ModelSource::Frf, TransferPath::TopToBase) => ("顶部", "基底"),
-        _ => ("基底", "顶部"),
-    };
+    let [input_label, output_label] = labels::endpoints(
+        state.model_source == ModelSource::Frf && state.transfer_path == TransferPath::TopToBase,
+    );
     ui.horizontal_wrapped(|ui| {
         axis_count(ui, &format!("{input_label}轴数"), &mut state.input_count);
         axis_count(ui, &format!("{output_label}轴数"), &mut state.output_count);
@@ -324,17 +385,22 @@ fn model_form(
                     });
                 }
             }
-            for (row, output) in AXES[..state.output_count].iter().enumerate() {
-                for (column, input) in AXES[..state.input_count].iter().enumerate() {
-                    ui.label(format!("{output_label} {output} ← {input_label} {input}"));
-                    choose(
-                        ui,
-                        ("transfer", row, column),
-                        &mut state.frfs[row][column],
-                        &curves,
-                    );
+            ui.strong(format!("{}×{} 传递率矩阵 H", state.output_count, state.input_count));
+            let cell_width = ((ui.available_width() - 84.) / state.input_count as f32).clamp(78., 230.);
+            egui::Grid::new("mimo-matrix").spacing([6., 4.]).show(ui, |ui| {
+                ui.label("");
+                for axis in &AXES[..state.input_count] {
+                    ui.label(format!("输入{axis}"));
                 }
-            }
+                ui.end_row();
+                for (row, axis) in AXES[..state.output_count].iter().enumerate() {
+                    ui.label(format!("响应{axis}"));
+                    for column in 0..state.input_count {
+                        choose_at_width(ui, ("transfer", row, column), &mut state.frfs[row][column], &curves, cell_width);
+                    }
+                    ui.end_row();
+                }
+            });
             let input_units: Vec<_> = state.input_units[..state.input_count]
                 .iter()
                 .map(|unit| unit.trim().into())
@@ -386,11 +452,23 @@ fn archived_choices(snapshot: &Snapshot) -> Vec<(usize, String)> {
         .collect()
 }
 
-fn psd_choices(snapshot: &Snapshot, unit: &str) -> Vec<(MimoPsdSource, String)> {
-    let mut choices: Vec<_> = snapshot.workspace.curves.iter()
+fn psd_choices(
+    snapshot: &Snapshot, unit: &str, from_time: bool,
+    labels: &std::collections::HashMap<(u64, &str), &str>,
+) -> Vec<(MimoPsdSource, String)> {
+    let mut choices = Vec::new();
+    for entry in &snapshot.datasets {
+        for (channel, name) in entry.archived_channels().iter().enumerate() {
+            if let Some(source_unit) = mimo_dataset_psd_unit(snapshot, entry, channel, unit, from_time) {
+                let label = labels.get(&(entry.id, name.as_str())).copied().unwrap_or(name);
+                choices.push((MimoPsdSource::Dataset { id: entry.id, channel },
+                    format!("导入PSD | {label} [{}]", units::density(&source_unit))));
+            }
+        }
+    }
+    choices.extend(snapshot.workspace.curves.iter()
         .filter(|curve| curve.trace == TraceKind::Psd && matches_psd_unit(&curve.unit, unit))
-        .map(|curve| (MimoPsdSource::Workspace(curve.id), format!("{} [{}]", curve.name, curve.unit)))
-        .collect();
+        .map(|curve| (MimoPsdSource::Workspace(curve.id), format!("工作区 | {} [{}]", curve.name, curve.unit))));
     if units::motion(unit).is_some() {
         choices.extend(vc::LEVELS.map(|level| (MimoPsdSource::Vc(level), level.name().into())));
     }
@@ -400,22 +478,42 @@ fn psd_choices(snapshot: &Snapshot, unit: &str) -> Vec<(MimoPsdSource, String)> 
 fn ordered_psd(selection: &[Option<MimoPsdSource>]) -> Option<Vec<MimoPsdSource>> {
     let sources: Vec<_> = selection.iter().copied().collect::<Option<_>>()?;
     for (index, source) in sources.iter().enumerate() {
-        if matches!(source, MimoPsdSource::Workspace(_)) && sources[..index].contains(source) {
+        if !matches!(source, MimoPsdSource::Vc(_)) && sources[..index].contains(source) {
             return None;
         }
     }
     Some(sources)
 }
 
+struct EvaluationAxes<'a> {
+    title: &'a str,
+    input_names: &'a [String],
+    input_units: &'a [String],
+    output_names: &'a [String],
+    output_units: &'a [String],
+    complete_phase: bool,
+}
+
+impl<'a> From<&'a Model> for EvaluationAxes<'a> {
+    fn from(model: &'a Model) -> Self {
+        Self {
+            title: &model.title, input_names: &model.input_names, input_units: &model.input_units,
+            output_names: &model.output_names, output_units: &model.output_units,
+            complete_phase: model.has_complete_phase(),
+        }
+    }
+}
+
 fn evaluation_form(
     ui: &mut egui::Ui,
     state: &mut MimoViewState,
-    model: &Model,
+    model: EvaluationAxes<'_>,
     snapshot: &Snapshot,
     channels: &[(usize, String)],
+    settings: MimoDatasetPsd,
 ) -> Option<MimoRequest> {
-    let complete_phase = model.has_complete_phase();
-    ui.strong(&model.title);
+    let complete_phase = model.complete_phase;
+    ui.strong(model.title);
     ui.label(format!(
         "{} → {}",
         model.input_names.join(" / "),
@@ -423,14 +521,19 @@ fn evaluation_form(
     ));
     if !complete_phase {
         ui.label("模型含仅幅值 FRF，可做独立输入反推或使用 PSD / VC 正向预测");
-        if state.direction == Direction::Inverse {
+        if state.direction == Direction::Inverse && state.source != TargetSource::Psd {
             state.direction = Direction::InverseIndependent;
         }
     }
     ui.horizontal_wrapped(|ui| {
         ui.radio_value(&mut state.direction, Direction::Forward, "正向预测");
-        ui.add_enabled_ui(complete_phase, |ui| {
-            ui.radio_value(&mut state.direction, Direction::Inverse, "完整相关矩阵反推");
+        ui.add_enabled_ui(complete_phase || state.source == TargetSource::Psd, |ui| {
+            if state.source == TargetSource::Psd {
+                ui.radio_value(&mut state.direction, Direction::Inverse, "自动反推")
+                    .on_hover_text("同一数据集有完整互谱时使用完整矩阵，否则按独立 PSD 反推。");
+            } else {
+                ui.radio_value(&mut state.direction, Direction::Inverse, "完整相关矩阵反推");
+            }
         });
         ui.radio_value(
             &mut state.direction,
@@ -442,12 +545,14 @@ fn evaluation_form(
     let forward = state.direction == Direction::Forward;
     let bank = usize::from(!forward);
     let (names, units) = if forward {
-        (&model.input_names, &model.input_units)
+        (model.input_names, model.input_units)
     } else {
-        (&model.output_names, &model.output_units)
+        (model.output_names, model.output_units)
     };
     let archives = archived_choices(snapshot);
-    let psd: Vec<_> = units.iter().map(|unit| psd_choices(snapshot, unit)).collect();
+    let rows = crate::analysis_series::rows(&snapshot.datasets);
+    let labels = rows.iter().map(|row| ((row.key.dataset, row.key.channel.as_str()), row.label.as_str())).collect();
+    let psd: Vec<_> = units.iter().map(|unit| psd_choices(snapshot, unit, settings.from_time, &labels)).collect();
     let direction = state.direction;
     let available = |source: TargetSource| source.supports(direction, complete_phase)
         && match source {
@@ -516,9 +621,9 @@ fn evaluation_form(
             }
             let sources = ordered_psd(selected);
             if sources.is_none() && selected.iter().all(Option::is_some) {
-                ui.label("各轴需选择不同的工作区曲线");
+                ui.label("各轴需选择不同的通道或曲线");
             }
-            MimoTarget::Psd(sources?)
+            MimoTarget::ImportedPsd { sources: sources?, settings }
         }
         TargetSource::Archived => MimoTarget::ArchivedChannels(choose_axes(
             ui,
@@ -535,7 +640,7 @@ fn evaluation_form(
     })
 }
 
-fn render_result(
+fn render_result_options(
     ui: &mut egui::Ui,
     state: &mut MimoViewState,
     model: &Model,
@@ -580,7 +685,11 @@ fn render_result(
             runtime.request(Request::Mimo(MimoRequest::SaveResult { path }));
         }
     }
-    render_result_plot(ui, &mut state.result_view, model, result, p);
+    if !state.show_result && ui.button("显示三轴换算结果").clicked() {
+        state.show_result = true;
+        state.configuration_open = false;
+    }
+    state.result_view.render_scope(ui, model, result);
     let can_synthesize = |group| result.can_synthesize(model, group);
     if !can_synthesize(state.synth_group) {
         state.synth_group = MatrixGroup::Primary;
@@ -630,81 +739,45 @@ fn result_name(result: &Evaluation) -> &'static str {
     }
 }
 
-fn result_series(result: &Evaluation, group: MatrixGroup, axis: usize, log_power: bool) -> Vec<PsdSeries> {
-    use vna_core::mimo::MatrixSpectrum;
-    let draw = |label, spectrum: &MatrixSpectrum, reference| {
-        let power: Vec<_> = spectrum.values.iter().map(|bin| bin[axis][axis].re.max(0.)).collect();
-        PsdSeries {
-            label, reference, segments: plot::draw_segments(&spectrum.frequencies, &power, [true, log_power], 3000),
-        }
-    };
-    match group {
-        MatrixGroup::Primary => {
-            let label = if result.verification.is_some() { "反推输入" } else { result_name(result) };
-            vec![draw(label, &result.spectrum, false)]
-        }
-        MatrixGroup::Reconstructed => result.verification.as_ref().map_or_else(Vec::new, |verification| vec![
-            draw("目标响应", &verification.target, true),
-            draw("重建响应", &verification.reconstructed, false),
-        ]),
+pub(crate) fn render_dialog(
+    ctx: &egui::Context,
+    state: &mut MimoViewState,
+    snapshot: &Snapshot,
+    runtime: &Runtime,
+    p: Palette,
+    settings: MimoDatasetPsd,
+) {
+    if !state.configuration_open {
+        return;
     }
-}
-
-fn render_result_plot(ui: &mut egui::Ui, view: &mut ResultView, model: &Model, result: &Arc<Evaluation>, p: Palette) {
-    if source_changed(&mut view.result, Some(result)) {
-        view.plotted = None;
-        if result.verification.is_none() { view.group = MatrixGroup::Primary; }
-    }
-    ui.horizontal_wrapped(|ui| {
-        if result.verification.is_some() {
-            ui.selectable_value(&mut view.group, MatrixGroup::Primary, "反推输入");
-            ui.selectable_value(&mut view.group, MatrixGroup::Reconstructed, "响应校核");
-        }
-        let (names, _) = result.axes(model, view.group);
-        view.axis = view.axis.min(names.len().saturating_sub(1));
-        for (axis, name) in names.iter().enumerate() {
-            ui.selectable_value(&mut view.axis, axis, name);
-        }
-        ui.checkbox(&mut view.log_power, "对数 PSD");
-    });
-    let (_, units) = result.axes(model, view.group);
-    let key = (view.group, view.axis, view.log_power);
-    let reset = view.plotted != Some(key);
-    if reset {
-        view.series = result_series(result, view.group, view.axis, view.log_power);
-        view.plotted = Some(key);
-    }
-    let log_power = view.log_power;
-    let mut graph = Plot::new("mimo-result-psd")
-        .height(220.)
-        .legend(Legend::default())
-        .x_axis_label("频率 (Hz)")
-        .y_axis_label(units::density(&units[view.axis]))
-        .x_axis_formatter(|mark, _, _| plot::format_eng(10f64.powf(mark.value)))
-        .y_axis_formatter(move |mark, _, _| plot::format_eng(if log_power { 10f64.powf(mark.value) } else { mark.value }))
-        .label_formatter(move |name, value| {
-            let power = if log_power { 10f64.powf(value.y) } else { value.y };
-            format!("{name}\n{} Hz\n{}", plot::format_eng(10f64.powf(value.x)), plot::format_eng(power))
+    let mut open = true;
+    let screen = ctx.screen_rect();
+    let width = (screen.width() - 36.).clamp(300., 900.);
+    let height = (screen.height() - 100.).clamp(140., 560.);
+    egui::Window::new("三轴耦合计算")
+        .id(egui::Id::new("mimo-configuration"))
+        .open(&mut open)
+        .collapsible(false)
+        .default_width(width)
+        .max_width(width)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                render_configuration(ui, state, snapshot, runtime, p, settings);
+            });
         });
-    if reset { graph = graph.reset(); }
-    graph.show(ui, |plot_ui| {
-        for series in &view.series {
-            for points in &series.segments {
-                let line = Line::new(PlotPoints::new(points.clone())).name(series.label)
-                    .color(if series.reference { p.warning } else { p.accent })
-                    .width(1.8);
-                plot_ui.line(if series.reference { line.style(LineStyle::Dashed { length: 7. }) } else { line });
-            }
-        }
-    });
+    if !open || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        state.configuration_open = false;
+    }
 }
 
-pub fn render(
+fn render_configuration(
     ui: &mut egui::Ui,
     state: &mut MimoViewState,
     snapshot: &Snapshot,
     runtime: &Runtime,
     p: Palette,
+    settings: MimoDatasetPsd,
 ) {
     if source_changed(&mut state.dataset, snapshot.dataset.as_ref()) {
         state.inputs.fill(None);
@@ -714,7 +787,7 @@ pub fn render(
     }
     if source_changed(&mut state.model, snapshot.mimo_model.as_ref()) {
         state.time = [[None; 3]; 2];
-        state.psd = [[None; 3]; 2];
+        state.psd = DEFAULT_PSD_TARGETS;
         state.archived.fill(None);
     }
     let channels: Vec<_> = snapshot
@@ -756,36 +829,78 @@ pub fn render(
                 }
             }
         });
-        egui::CollapsingHeader::new("建立模型")
+        let assembly = egui::CollapsingHeader::new("建立模型")
             .default_open(snapshot.mimo_model.is_none())
             .show(ui, |ui| {
-                let request = model_form(ui, state, &channels, snapshot);
-                if ui
-                    .add_enabled(request.is_some(), egui::Button::new("建立"))
-                    .clicked()
-                {
-                    if let Some(request) = request {
-                        runtime.request(Request::Mimo(request));
+                match model_form(ui, state, &channels, snapshot) {
+                    Some(MimoRequest::Assemble { title, input_units, output_units, ids, path, options }) => {
+                        Some(MimoAssembly { title, input_units, output_units, ids, path, options })
                     }
+                    Some(request) => {
+                        if ui.button("建立时域模型").clicked() {
+                            runtime.request(Request::Mimo(request));
+                        }
+                        None
+                    }
+                    None => None,
                 }
-            });
-        if let Some(model) = &snapshot.mimo_model {
+            }).body_returned.flatten();
+        let (request, standalone_assembly) = if let Some(assembly) = assembly {
             ui.separator();
-            theme::section_title(ui, "预测与反推", None, p);
-            let request = evaluation_form(ui, state, model, snapshot, &channels);
-            if ui
-                .add_enabled(request.is_some(), egui::Button::new("执行耦合计算"))
-                .clicked()
-            {
+            let request = evaluate_draft(ui, state, snapshot, &channels, settings, &assembly);
+            match request {
+                Some(MimoRequest::Evaluate { target, direction, floor }) => (
+                    Some(MimoRequest::AssembleAndEvaluate { assembly, target, direction, floor }), None,
+                ),
+                _ => (None, Some(assembly)),
+            }
+        } else if let Some(model) = &snapshot.mimo_model {
+            ui.separator();
+            (evaluation_form(ui, state, model.as_ref().into(), snapshot, &channels, settings), None)
+        } else {
+            (None, None)
+        };
+        ui.horizontal(|ui| {
+            if ui.add_enabled(request.is_some(), egui::Button::new("计算并绘图")).clicked() {
                 if let Some(request) = request {
+                    state.pending_calculation = Some(snapshot.revision);
                     runtime.request(Request::Mimo(request));
                 }
             }
-            if let Some(result) = &snapshot.mimo_result {
-                render_result(ui, state, model, result, runtime, p);
+            if let Some(assembly) = standalone_assembly {
+                if ui.button("仅建立模型").clicked() {
+                    let MimoAssembly { title, input_units, output_units, ids, path, options } = assembly;
+                    runtime.request(Request::Mimo(MimoRequest::Assemble { title, input_units, output_units, ids, path, options }));
+                }
             }
+            if ui.button("取消").clicked() {
+                state.configuration_open = false;
+            }
+        });
+        if let Some((model, result)) = snapshot.mimo_model.as_ref().zip(snapshot.mimo_result.as_ref()) {
+            egui::CollapsingHeader::new("结果校核").show(ui, |ui| {
+                render_result_options(ui, state, model, result, runtime, p);
+            });
         }
     });
+}
+
+fn evaluate_draft(
+    ui: &mut egui::Ui, state: &mut MimoViewState, snapshot: &Snapshot, channels: &[(usize, String)],
+    settings: MimoDatasetPsd, assembly: &MimoAssembly,
+) -> Option<MimoRequest> {
+    let [input, output] = labels::endpoints(assembly.path == TransferPath::TopToBase);
+    let axis_names = |endpoint: &str, count| AXES[..count].iter()
+        .map(|axis| format!("{endpoint} {axis}")).collect::<Vec<_>>();
+    let input_names = axis_names(input, assembly.input_units.len());
+    let output_names = axis_names(output, assembly.output_units.len());
+    let complete_phase = assembly.ids.iter().all(|id|
+        snapshot.workspace.curves.iter().any(|curve| curve.id == *id && curve.has_transfer_phase()));
+    let axes = EvaluationAxes {
+        title: &assembly.title, input_names: &input_names, input_units: &assembly.input_units,
+        output_names: &output_names, output_units: &assembly.output_units, complete_phase,
+    };
+    evaluation_form(ui, state, axes, snapshot, channels, settings)
 }
 
 #[cfg(test)]
@@ -799,8 +914,8 @@ mod tests {
         for (direction, phased, expected) in [
             (Forward, true, &[Time, Psd][..]),
             (Forward, false, &[Psd][..]),
-            (Inverse, true, &[Time, Archived][..]),
-            (Inverse, false, &[][..]),
+            (Inverse, true, &[Time, Psd, Archived][..]),
+            (Inverse, false, &[Psd][..]),
             (InverseIndependent, true, &[Time, Psd][..]),
             (InverseIndependent, false, &[Time, Psd][..]),
         ] {
@@ -826,17 +941,21 @@ mod tests {
     fn mimo_vc_is_available_for_motion_and_can_be_reused_across_axes() {
         let snapshot = Snapshot::default();
         let reference = MimoPsdSource::Vc(vc::Level::C);
-        assert!(psd_choices(&snapshot, "mm/s").iter().any(|(source, _)| *source == reference));
-        assert!(psd_choices(&snapshot, "N").is_empty());
+        assert!(psd_choices(&snapshot, "mm/s", false, &Default::default()).iter().any(|(source, _)| *source == reference));
+        assert!(psd_choices(&snapshot, "N", false, &Default::default()).is_empty());
         assert_eq!(ordered_psd(&[Some(reference); 3]).unwrap().len(), 3);
         let curve = MimoPsdSource::Workspace(12);
         assert!(ordered_psd(&[Some(curve), Some(reference), Some(curve)]).is_none());
+        let channel = MimoPsdSource::Dataset { id: 12, channel: 0 };
+        assert!(ordered_psd(&[Some(channel), Some(reference), Some(channel)]).is_none());
+        assert_eq!(ordered_psd(&[Some(channel), Some(curve)]).unwrap().len(), 2);
     }
 
     #[test]
-    fn mimo_result_plot_uses_selected_axis_and_keeps_both_response_series() {
+    fn mimo_result_controls_and_adjustment_warning_are_visible() {
         use num_complex::Complex64;
-        use vna_core::{coupling::InverseVerification, mimo::MatrixSpectrum};
+        use vna_core::{coupling::InverseVerification, ground::Quantity, mimo::MatrixSpectrum};
+        use vna_ui::mimo_display::{PlotData, PlotOptions, ResultMode, ResultScope};
         let spectrum = |axis_values: [f64; 2]| MatrixSpectrum {
             frequencies: vec![8., 16.],
             values: vec![vec![
@@ -856,14 +975,6 @@ mod tests {
             archived_channels: None,
             psd_sources: Vec::new(),
         };
-        let response = result_series(&result, MatrixGroup::Reconstructed, 1, false);
-        assert_eq!(response.len(), 2);
-        assert!(response[0].reference && !response[1].reference);
-        assert_eq!(response[0].segments[0][0][1], 4.);
-        assert_eq!(response[1].segments[0][0][1], 6.);
-        let inferred = result_series(&result, MatrixGroup::Primary, 1, false);
-        assert_eq!(inferred[0].segments[0][0][1], 2.);
-
         let model = Model {
             format: "pythonvna-native-coupling".into(), version: 2, title: "Plot test".into(),
             input_names: vec!["X".into(), "Y".into()], output_names: vec!["X".into(), "Y".into()],
@@ -873,37 +984,97 @@ mod tests {
             magnitude_only: Vec::new(),
         };
         let result = Arc::new(result);
-        let mut view = ResultView { group: MatrixGroup::Reconstructed, axis: 1, ..Default::default() };
         let context = egui::Context::default();
         let palette = Palette::of(false);
-        let mut painted = Vec::new();
-        for _ in 0..2 {
-            painted = context.run(egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(460., 360.))),
-                ..Default::default()
-            }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| render_result_plot(ui, &mut view, &model, &result, palette));
-            }).shapes;
-        }
-        assert_eq!(view.plotted, Some((MatrixGroup::Reconstructed, 1, true)));
-        let line_color = |color| painted.iter().any(|shape| match &shape.shape {
-            egui::epaint::Shape::LineSegment { stroke, .. } => stroke.color == color,
-            egui::epaint::Shape::Path(path) => path.stroke.color == color,
-            _ => false,
-        });
-        assert!(line_color(palette.warning) && line_color(palette.accent));
-
         let runtime = Runtime::start(vna_ui::Product::Analysis);
-        let mut state = MimoViewState { result_view: view, ..Default::default() };
+        let mut snapshot = Snapshot::default();
+        snapshot.busy = true;
+        snapshot.mimo_model = Some(Arc::new(model.clone()));
+        snapshot.mimo_result = Some(Arc::clone(&result));
+        let mut state = MimoViewState::default();
+        state.observe_results(&snapshot);
         let output = context.run(egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600., 650.))),
             ..Default::default()
         }, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| render_result(ui, &mut state, &model, &result, &runtime, palette));
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_result_options(ui, &mut state, &model, &result, &runtime, palette);
+                assert!(state.show_workspace_result(ui, &snapshot, &runtime, palette,
+                    MimoDisplay { quantity: Quantity::Original, highpass: None }, 160.));
+            });
         });
-        assert!(output.shapes.iter().any(|shape| match &shape.shape {
-            egui::epaint::Shape::Text(text) => text.galley.job.text == "目标 PSD 半正定修正 1/2 个频点",
+        let painted = |label| output.shapes.iter().any(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => text.galley.job.text == label,
             _ => false,
-        }));
+        });
+        assert!(painted("目标 PSD 半正定修正 1/2 个频点"));
+        assert!(painted("换算图窗") && painted("PSD") && painted("全部结果"));
+        for label in ["图窗", "插值", "导出数据"] {
+            assert!(painted(label), "{label}");
+        }
+        assert!(!painted("重新生成曲线"));
+
+        snapshot.busy = false;
+        snapshot.mimo_plot = Some(Arc::new(PlotData::calculate(
+            &model, &result,
+            PlotOptions {
+                mode: ResultMode::Psd, scope: ResultScope::All,
+                display: MimoDisplay { quantity: Quantity::Original, highpass: None },
+            },
+            &Default::default(),
+        ).unwrap()));
+        context.set_embed_viewports(false);
+        let mut paint = |show_mimo, events| context.run(egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600., 650.))),
+            ..Default::default()
+        }, |ctx| {
+            if show_mimo {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(state.show_workspace_result(ui, &snapshot, &runtime, palette,
+                        MimoDisplay { quantity: Quantity::Original, highpass: None }, 180.));
+                });
+            }
+            state.render_detached(ctx, palette, &mut None);
+        });
+        let position = |output: &egui::FullOutput, label| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos + text.galley.size() / 2.),
+                _ => None,
+            }).unwrap()
+        };
+        let mouse = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        let initial = paint(true, vec![]);
+        let open = position(&initial, "图窗");
+        paint(true, vec![egui::Event::PointerMoved(open), mouse(open, true)]);
+        let opened = paint(true, vec![mouse(open, false)]);
+        let detached = opened.viewport_output.keys().copied()
+            .find(|&id| id != egui::ViewportId::ROOT).expect("MIMO detached viewport");
+        assert!(paint(false, vec![]).viewport_output.contains_key(&detached));
+        let interpolate = position(&paint(true, vec![]), "插值");
+        paint(true, vec![egui::Event::PointerMoved(interpolate), mouse(interpolate, true)]);
+        paint(true, vec![mouse(interpolate, false)]);
+        let dialog = paint(true, vec![]);
+        position(&dialog, "曲线插值");
+        position(&dialog, "频率分辨率");
+        drop(paint);
+
+        state.open_configuration(TransferPath::BaseToTop, 0.);
+        state.pending_calculation = Some(snapshot.revision);
+        snapshot.revision += 1;
+        state.observe_results(&snapshot);
+        assert!(state.configuration_open, "a failed calculation keeps the configuration available");
+        assert!(state.show_result);
+        state.pending_calculation = Some(snapshot.revision);
+        snapshot.revision += 1;
+        snapshot.mimo_result = Some(Arc::new(Evaluation::measured_output(spectrum([7., 8.]))));
+        state.observe_results(&snapshot);
+        assert!(!state.configuration_open);
+        assert!(state.show_result);
+        snapshot.last_derivation_ids = vec![10];
+        state.observe_results(&snapshot);
+        assert!(!state.show_result, "a later scalar derivation takes over the same plot");
     }
 }

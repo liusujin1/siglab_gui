@@ -1,6 +1,6 @@
 """Cross-read modal archives without invoking Python from shipping binaries."""
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import subprocess
@@ -37,8 +37,9 @@ def main():
         reference = prepare_modal_input(measurements, 0, settings)
         identified = identify_modes(reference)
         assert len(identified["modes"]) == 1
+        line_rows = [[True, "P0", "P1", "manual"], [False, "P1", "P2", "auto"], [True, "P2", "", "manual"]]
         state = {
-            "datasets": [], "points": [], "lines": [[True, "P0", "P1", "manual"]],
+            "datasets": [], "points": [], "lines": line_rows,
             "preview_tab": 1, "phase_index": 12,
             "controls": {"mode_gain_spin": 7.5, "gif_frame_count_spin": 48},
             "cameras": {
@@ -62,6 +63,11 @@ def main():
 
         run("--modal-session", source, "--output", native_json)
         document = json.loads(native_json.read_text(encoding="utf-8"))
+        assert document["lines"] == [["P0", "P1"]]
+        assert document["line_rows"] == [
+            {"enabled": enabled, "endpoints": [start, end], "source": source}
+            for enabled, start, end, source in line_rows
+        ]
         restored = document["identified"]
         actual = np.array(restored["input"]["receptance"])
         actual = actual[..., 0]+1j*actual[..., 1]
@@ -90,6 +96,7 @@ def main():
         assert reloaded == document
         print("Native archive exact document/camera/result roundtrip passed.", flush=True)
         loaded = load_modal_session(target)
+        assert loaded["lines"] == line_rows
         assert loaded["preview_tab"] == 1
         assert loaded["phase_index"] == 12
         assert loaded["controls"]["mode_gain_spin"] == 7.5
@@ -124,6 +131,8 @@ def main():
         save_modal_session(raw_source, loaded)
         run("--modal-session", raw_source, "--output", reloaded_json)
         raw = json.loads(reloaded_json.read_text(encoding="utf-8"))
+        assert raw["line_rows"] == document["line_rows"]
+        assert raw["lines"] == document["lines"]
         assert raw["identified"] is None and len(raw["measurements"]) == 3
         np.testing.assert_allclose(raw["measurements"][0]["values"], document["measurements"][0]["values"],
             rtol=1e-6, atol=1e-10)
@@ -283,19 +292,292 @@ def main():
         assert local_mode["preview_only"] and local_mode["local_fit"]["mass_kg"] is None
         np.testing.assert_array_equal(local_mode["local_fit"]["coefficients"], local["coefficients"])
         print("Historical local fit retains its complex preview and errors without becoming a current result.", flush=True)
+
+        shared_path = str(root / "中文同源.vna")
+        point = {
+            "point": "三轴校准", "file_name": shared_path, "enabled": True,
+            "channels": [2, 3, 4], "factors": [2., -3., 5.], "coordinates": [1., 2., 3.],
+        }
+        orphan = dict(point, point="待加载", file_name="未传输", enabled=False)
+        base = raw["measurements"][0]
+        grouped = {
+            "measurements": [
+                dict(base, label="三轴校准-X", point=point["point"], file_name=shared_path,
+                     coordinates=point["coordinates"], response_key="ai1", axis=0, response_factor=2.),
+                dict(base, label="三轴校准-Z", point=point["point"], file_name=shared_path,
+                     coordinates=point["coordinates"], response_key="ai3", axis=2, response_factor=5.),
+            ],
+            "included": [True, True],
+            "geometry_points": [point, orphan],
+        }
+        native_json.write_text(json.dumps(grouped, ensure_ascii=False), encoding="utf-8")
+        grouped_target = root / "分组会话.vnamodal"
+        run("--modal-session-save", native_json, "--output", grouped_target)
+        grouped_mirror = load_modal_session(grouped_target)
+        assert len(grouped_mirror["datasets"]) == 1
+        restored_file = grouped_mirror["datasets"][0]
+        assert str(restored_file.path) == shared_path
+        assert set(restored_file.frf) == {"ai0->ai1", "ai0->ai3"}
+        assert len(grouped_mirror["points"]) == 2
+        row = grouped_mirror["points"][0]
+        assert row[2] == shared_path and row[3:6] == ["2", "3", "4"]
+        assert list(map(float, row[6:9])) == point["factors"]
+        np.testing.assert_allclose(restored_file.coherence["ai0->ai3"], base["coherence"])
+        grouped_mirror.pop("native_state")
+        row[2] = "中文同源"
+        mirror_target = root / "仅旧格式分组会话.vnamodal"
+        save_modal_session(mirror_target, grouped_mirror)
+        run("--modal-session", mirror_target, "--output", reloaded_json)
+        reconstructed = json.loads(reloaded_json.read_text(encoding="utf-8"))
+        assert reconstructed["geometry_points"] == [point, orphan]
+        assert [item["axis"] for item in reconstructed["measurements"]] == [0, 2]
+        assert all(item["file_name"] == shared_path for item in reconstructed["measurements"])
+        assert reconstructed["measurements"][1]["response_factor"] == 5.
+        assert any("未找到对应复数 FRF" in item for item in reconstructed["warnings"])
+        print("One embedded source retains both FRFs, the missing axis and a missing-file mapping.", flush=True)
+
+        # Switch to a reference never used by the saved mapping, with no original file.
+        from PySide6 import QtWidgets
+        from python_vna.diagnostic.pages import ModalShapePage
+
+        offline = root / "原始文件未复制.vna"
+        restored_file.path = offline
+        restored_file.series.append(AnalysisSeries(
+            dataset_id=restored_file.id, channel_index=4, channel_key="ai4",
+            display_name="备用力信号", unit="kN", scale=5.,
+        ))
+        alternate = (3. - 0.5j) * restored_file.frf["ai0->ai1"]
+        restored_file.frf["ai4->ai1"] = alternate
+        restored_file.coherence["ai4->ai1"] = np.full_like(f, .83)
+        row[2], row[3:6], row[6] = str(offline), ["2", "0", "0"], "0.5"
+        grouped_mirror["points"] = [row]
+        identification = grouped_mirror["identification"]
+        identification.update(driver=row[1], force_confirm=True, driver_confirm=True)
+        options = identification["files"].pop(shared_path)
+        options.update(force_key="ai0", force_unit_auto=True, force_factor=3., response_factor=2., force_axis="X")
+        identification["files"][str(offline)] = options
+        grouped_mirror.update(manual_peaks=[9., 13.], auto_peaks=[9., 11.], active_frequency=10.5)
+        grouped_mirror["controls"]["frequency_edit"] = 15.
+        python_pair = root / "双力参考-Python.vnamodal"
+        save_modal_session(python_pair, grouped_mirror)
+        run("--modal-session", python_pair, "--output", reloaded_json)
+        pair = json.loads(reloaded_json.read_text(encoding="utf-8"))
+        assert {item["force_key"] for item in pair["embedded_sources"]} == {"ai0", "ai4"}
+        assert pair["file_options"][str(offline).replace("\\", "/").lower()]["response_factor"] == 2.
+        assert pair["candidate_list"] == {
+            "manual": [9., 13.], "automatic": [9., 11.], "active_hz": 10.5, "editor_hz": 15.,
+        }
+        native_pair = root / "双力参考-Rust.vnamodal"
+        run("--modal-session-save", reloaded_json, "--output", native_pair)
+        exported = load_modal_session(native_pair)
+        assert len(exported["datasets"]) == 1
+        assert exported["manual_peaks"] == grouped_mirror["manual_peaks"]
+        assert exported["auto_peaks"] == grouped_mirror["auto_peaks"]
+        assert exported["active_frequency"] == 10.5 and exported["controls"]["frequency_edit"] == 15.
+        np.testing.assert_allclose(exported["datasets"][0].frf["ai4->ai1"], alternate)
+        np.testing.assert_allclose(exported["datasets"][0].coherence["ai4->ai1"], .83)
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        page = ModalShapePage()
+        page.import_session(native_pair)
+        assert page.candidate_list.count() == 3
+        assert page._candidate_frequency(page.candidate_list.currentItem()) == 9.
+        page.candidate_list.setCurrentRow(2)
+        assert page._active_frequency == 11. and page.last_mode["requested_frequency"] == 11.
+        page.delete_selected_peak()
+        assert page._active_frequency is None and page.last_mode is None
+        assert page.candidate_list.count() == 2
+        force = page.modal_input_table.cellWidget(0, 1)
+        force.setCurrentIndex(force.findData("ai4"))
+        reference_input, _ = page._modal_input_snapshot()
+        saved_response = reference_input.measurements[0]
+        assert saved_response.force_key == "ai4" and saved_response.force_unit == "kN"
+        assert saved_response.force_factor == 15. and saved_response.response_factor == 1.
+        np.testing.assert_allclose(saved_response.values, alternate)
+        assert not offline.exists()
+        page.close()
+        app.processEvents()
+        print("Both force references, scale and coherence survive a source-free Python–Rust–Python switch.", flush=True)
+        print("Manual peaks, automatic peaks, applied frequency and the frequency editor roundtrip independently.", flush=True)
+
+        spectrum_path = root / "只有自谱.vna"
+        frequency = np.arange(11, dtype=float) * 10.
+        values = np.array([2., 4., 6.])[:, None] * (1. + frequency / 100.)
+        spectrum = AnalysisDataset(
+            id=1, path=spectrum_path, name=spectrum_path.stem, sample_rate=200.,
+            frequency_hz=frequency,
+            series=[AnalysisSeries(dataset_id=1, channel_index=i, channel_key=f"ai{i}",
+                                   display_name=f"自谱{i}", unit="V", scale=i + 2.)
+                    for i in range(3)],
+            autospectrum={key: row for key, row in zip(("自谱0", "ai1", "3"), values)},
+        )
+        spectrum_state = {
+            "datasets": [spectrum],
+            "points": [[True, "P1", spectrum_path.name, "1", "2", "3", "1", "-2", "1", "0", "0", "0"]],
+            "lines": [], "controls": dict(exported["controls"], frequency_edit=5.),
+        }
+        python_spectrum = root / "自谱-Python.vnamodal"
+        save_modal_session(python_spectrum, spectrum_state)
+        page = ModalShapePage()
+        page.import_session(python_spectrum)
+        assert not page.find_peaks()
+        mode = page.extract_mode()
+        assert mode["actual_frequency"] == 0.
+        np.testing.assert_allclose(mode["disp_complex"], [[1., -4., 3.]])
+        page.export_session(python_spectrum)
+        page.close()
+        app.processEvents()
+        run("--modal-session", python_spectrum, "--output", reloaded_json)
+        autospectrum_document = json.loads(reloaded_json.read_text(encoding="utf-8"))
+        assert autospectrum_document["measurements"] == [] and autospectrum_document["candidates"] is None
+        assert len(autospectrum_document["embedded_autospectra"]) == 3
+        native_spectrum = root / "自谱-Rust.vnamodal"
+        run("--modal-session-save", reloaded_json, "--output", native_spectrum)
+        restored_spectrum = load_modal_session(native_spectrum)["datasets"][0]
+        assert not restored_spectrum.frf
+        for index, row in enumerate(values):
+            np.testing.assert_array_equal(restored_spectrum.autospectrum[f"ai{index}"], row)
+        page = ModalShapePage()
+        page.import_session(native_spectrum)
+        assert page.last_mode["actual_frequency"] == 0.
+        page.frequency_edit.setValue(26.)
+        page.apply_frequency()
+        mode = page.extract_mode()
+        assert mode["actual_frequency"] == 30. and not spectrum_path.exists()
+        np.testing.assert_allclose(mode["disp_complex"], [[1., -4., 3.]])
+        page.close()
+        app.processEvents()
+        print("Autospectrum-only archives retain the raw bins and can recompute a shape without a source file.", flush=True)
+
+        transfer_path = root / "三轴传函.vna"
+        transfer_grid = frequency + 14.
+        transfer_values = (0. + 2.j, 2. + 2.j, 4. + 2.j)
+        transfers = AnalysisDataset(
+            id=2, path=transfer_path, name=transfer_path.stem, sample_rate=200.,
+            frequency_hz=transfer_grid,
+            series=[AnalysisSeries(dataset_id=2, channel_index=i, channel_key=f"ai{i}",
+                                   display_name=f"ai{i}", unit="N" if i == 0 else "m/s^2")
+                    for i in range(4)],
+            frf={f"ai0->ai{i}": np.full(11, value) for i, value in enumerate(transfer_values, start=1)},
+            autospectrum={"ai1": np.full(11, 100.)},
+        )
+        mixed = dict(spectrum_state, datasets=[spectrum, transfers],
+                     controls=dict(spectrum_state["controls"], frequency_edit=26.),
+                     points=[[True, "自谱点", spectrum_path.name, "1", "0", "0", "-1", "1", "1", "0", "0", "0"],
+                             [True, "传函点", transfer_path.name, "2", "3", "4", "1", "1", "1", "2", "0", "0"]],
+                     lines=[[True, "自谱点", "传函点", "manual"]])
+        python_mixed = root / "混合谱-Python.vnamodal"
+        save_modal_session(python_mixed, mixed)
+        page = ModalShapePage()
+        page.import_session(python_mixed)
+        mode = page.extract_mode()
+        assert mode["actual_frequency"] == 27. and mode["labels"] == ["自谱点", "传函点"]
+        np.testing.assert_allclose(mode["disp_complex"], [[-1., 0., 0.], np.asarray(transfer_values) / 2.6])
+        grid, magnitude = page._aggregate_frf_curve()
+        assert grid[0] == 10.
+        np.testing.assert_allclose(magnitude[0], 20. * np.log10(2.2))
+        page.export_session(python_mixed)
+        page.close()
+        app.processEvents()
+        run("--modal-session", python_mixed, "--output", reloaded_json)
+        mixed_document = json.loads(reloaded_json.read_text(encoding="utf-8"))
+        assert [key[0] for key in mixed_document["point_order"]] == ["自谱点", "传函点"]
+        assert len(mixed_document["measurements"]) == 3
+        native_mixed = root / "混合谱-Rust.vnamodal"
+        run("--modal-session-save", reloaded_json, "--output", native_mixed)
+        page = ModalShapePage()
+        page.import_session(native_mixed)
+        assert not spectrum_path.exists() and not transfer_path.exists()
+        assert page.last_mode["actual_frequency"] == 27.
+        result = page.extract_mode()
+        assert result["labels"] == mode["labels"] and result["actual_frequency"] == 27.
+        np.testing.assert_allclose(result["disp_complex"], mode["disp_complex"])
+        reopened_grid, reopened_magnitude = page._aggregate_frf_curve()
+        np.testing.assert_array_equal(reopened_grid, grid)
+        np.testing.assert_allclose(reopened_magnitude, magnitude)
+        page.close()
+        app.processEvents()
+        print("Mixed autospectra and FRFs retain point order, phase, frequency and aggregate after archive conversion.", flush=True)
+
+        from python_vna.ui.analysis_viewer import AnalysisDataStore
+
+        store = AnalysisDataStore()
+        page = ModalShapePage(data_store=store)
+        page.import_session(python_spectrum)
+        old_id = store.datasets[0].id
+        independent = replace(store.datasets[0], id=40)
+        store.datasets.append(independent)
+        store.next_dataset_id = 41
+        page.import_session(python_spectrum)
+        assert all(dataset.id != old_id for dataset in store.datasets)
+        assert store.datasets[0] is independent
+        assert store.datasets[1].path == independent.path
+        assert [dataset.id for dataset in store.datasets] == [40, 41]
+        page.close()
+        app.processEvents()
+        print("Replacing a modal session keeps independently loaded data with the same path.", flush=True)
+
+        original = replace(
+            transfers,
+            time_s=np.arange(5, dtype=float) / 200. - .01,
+            channels={"ai0": np.array([0., -1., 2., 3., 4.]),
+                      "ai1": np.array([5., 4., np.nan, 2., -1.])},
+            cross_spectra={"ai0->ai1": (1. - 3.j) * np.arange(11, dtype=float)},
+            coherence={"ai0->ai1": np.linspace(.6, .9, 11)},
+            rbw_hz=2.5,
+            wincor=1.25,
+            metadata={"autospectrum_kind": "psd", "notes": "源内备注", "legacy_yapcor_index": 2},
+            readme_path=root / "工况.txt",
+            readme_text="014: 轴向冲击",
+            condition_number="014",
+            condition_text="轴向冲击",
+            notes_fallback="会话备注",
+        )
+        original.cross_spectra["ai0->ai1"][3] = np.nan + np.nan * 1j
+        embedded_input = root / "完整内嵌-Python.vnamodal"
+        embedded_output = root / "完整内嵌-Rust.vnamodal"
+        save_modal_session(embedded_input, dict(mixed, datasets=[spectrum, original]))
+        run("--modal-session-save", embedded_input, "--output", embedded_output)
+        state_with_raw = load_modal_session(embedded_output)
+        raw_by_path = {dataset.path: dataset for dataset in state_with_raw["datasets"]}
+        assert list(raw_by_path) == [spectrum.path, original.path]
+        reopened = raw_by_path[original.path]
+        assert not original.path.exists()
+        for key in ("path", "name", "sample_rate", "rbw_hz", "wincor", "metadata",
+                    "readme_path", "readme_text", "condition_number", "condition_text", "notes_fallback"):
+            assert getattr(reopened, key) == getattr(original, key), key
+        assert [replace(series, dataset_id=original.id) for series in reopened.series] == original.series
+        for key in ("time_s", "frequency_hz"):
+            np.testing.assert_array_equal(getattr(reopened, key), getattr(original, key), strict=True)
+        for key in ("channels", "autospectrum", "frf", "coherence", "cross_spectra"):
+            after, before = getattr(reopened, key), getattr(original, key)
+            assert after.keys() == before.keys(), key
+            for channel in before:
+                np.testing.assert_array_equal(after[channel], before[channel], strict=True)
+        assert raw_by_path[spectrum.path].autospectrum.keys() == spectrum.autospectrum.keys()
+        page = ModalShapePage()
+        page.import_session(embedded_output)
+        assert page.extract_mode()["actual_frequency"] == 27.
+        page.close()
+        app.processEvents()
+        print("Embedded samples, density convention, raw spectra and condition notes survive Rust re-export.", flush=True)
+
         before = target.read_bytes()
         if args.fixture_directory:
             args.fixture_directory.mkdir(parents=True, exist_ok=True)
             (args.fixture_directory/"native-example.vnamodal").write_bytes(before)
             (args.fixture_directory/"python-example.vnamodal").write_bytes(source.read_bytes())
             (args.fixture_directory/"python-single-frequency.vnamodal").write_bytes(raw_source.read_bytes())
+            (args.fixture_directory/"native-two-references.vnamodal").write_bytes(native_pair.read_bytes())
+            (args.fixture_directory/"native-autospectrum.vnamodal").write_bytes(native_spectrum.read_bytes())
+            (args.fixture_directory/"native-mixed-spectra.vnamodal").write_bytes(native_mixed.read_bytes())
+            (args.fixture_directory/"native-embedded-data.vnamodal").write_bytes(embedded_output.read_bytes())
         document["identified"]["result"]["modes"][0]["shape"] = []
         native_json.write_text(json.dumps(document), encoding="utf-8")
         result = subprocess.run([str(checker), "--modal-session-save", str(native_json),
             "--output", str(target), "--no-dialog"], capture_output=True, timeout=30)
         assert result.returncode != 0 and target.read_bytes() == before
         print("Corrupt result rejection and preservation of existing archive passed.", flush=True)
-    print("11 modal session interoperability checks passed.")
+    print("18 modal session interoperability checks passed.")
 
 
 if __name__ == "__main__":

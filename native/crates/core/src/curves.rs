@@ -104,29 +104,83 @@ pub fn apply_power_profile(source:&RealCurve,control:&RealCurve)->Result<RealCur
     Ok(fitted)
 }
 pub fn sample_db_points(source:&RealCurve,count:usize,power_values:bool,maximum:Option<usize>,threshold:Option<f64>)->Result<RealCurve>{
+    sample_db_points_on_grid(source, count, power_values, &[], maximum, threshold)
+}
+
+/// Initial control points for the VIanalysis curve editor.
+pub fn sample_editor_db_points(source: &RealCurve, power_values: bool) -> Result<RealCurve> {
+    let mut valid = source.x.iter().copied().filter(|f| f.is_finite() && *f > 0.);
+    let Some(first) = valid.next() else {
+        return sample_db_points(source, 8, power_values, None, None);
+    };
+    let (low, high, count) = valid.fold((first, first, 1usize), |(low, high, count), f| {
+        (low.min(f), high.max(f), count + 1)
+    });
+    let bands = crate::ground::third_octave_bands(low, high);
+    let mut grid: Vec<_> = bands.lower.into_iter().chain(bands.centers).chain(bands.upper)
+        .filter(|f| (low..=high).contains(f)).collect();
+    if !grid.is_empty() {
+        grid.extend([low, high]);
+        grid.sort_by(f64::total_cmp);
+        grid.dedup();
+    } else if low < high {
+        grid = logarithmic_points(low, high, count.clamp(2, 8));
+    }
+    let limit = count.min((grid.len() * 3).clamp(48, 180));
+    sample_db_points_on_grid(source, 8, power_values, &grid, Some(limit), Some(2.))
+}
+
+fn logarithmic_points(low: f64, high: f64, count: usize) -> Vec<f64> {
+    let (start, end) = (low.log10(), high.log10());
+    (0..count).map(|i| {
+        10f64.powf(start + (end - start) * i as f64 / (count - 1) as f64)
+    }).collect()
+}
+
+fn sample_db_points_on_grid(
+    source: &RealCurve, count: usize, power_values: bool, targets: &[f64],
+    maximum: Option<usize>, threshold: Option<f64>,
+) -> Result<RealCurve> {
     let source=sorted_points(&source.x,&source.y,true);
     if source.x.len()<2{return Err(Error::Invalid("Cannot sample an empty curve".into()));}
-    let low=source.x[0].log10();let high=source.x.last().unwrap().log10();
+    let low=source.x[0];let high=source.x[source.x.len() - 1];
     let count=count.max(2).min(source.x.len());
     let multiplier=if power_values{10.0}else{20.0};
     let db=RealCurve{x:source.x.clone(),y:source.y.iter().map(|v|multiplier*v.max(1e-300).log10()).collect()};
-    let mut control=RealCurve{x:(0..count).map(|i|10f64.powf(low+(high-low)*i as f64/(count-1)as f64)).collect(),y:vec![]};
-    // Retain exact endpoints to avoid losing them to log/exp roundoff.
-    control.x[0]=source.x[0];*control.x.last_mut().unwrap()=*source.x.last().unwrap();
-    control.y=control.x.iter().map(|f|interpolate(&db,*f,true)).collect();
+    let mut x: Vec<_> = targets.iter().copied().filter(|f| (low..=high).contains(f)).collect();
+    if x.len() < 2 {
+        x = logarithmic_points(low, high, count);
+        // Retain exact endpoints to avoid losing them to log/exp roundoff.
+        x[0] = low;
+        x[count - 1] = high;
+    }
+    let y: Vec<_> = x.iter().map(|&f| interpolate(&db, f, true)).collect();
+    let mut control=sorted_points(&x, &y, false);
     if let (Some(maximum),Some(threshold))=(maximum,threshold){
         if threshold.is_finite()&&threshold>0.0{
             let limit=maximum.max(2).min(source.x.len());
             while control.x.len()<limit{
                 let fitted=db_profile(&control,&source.x)?;
-                let candidate=fitted.x.iter().zip(&fitted.y).filter(|(f,_)|
-                    !control.x.iter().any(|old|(*f-*old).abs()<=1e-10*old.abs()))
-                    .map(|(f,value)|(*f,interpolate(&db,*f,true),(value-interpolate(&db,*f,true)).abs()))
-                    .max_by(|a,b|a.2.total_cmp(&b.2));
-                let Some((f,value,error))=candidate else{break};
-                if error<=threshold{break;}
-                control.x.push(f);control.y.push(value);
-                control=sorted_points(&control.x,&control.y,false);
+                let mut worst = None;
+                let mut worst_error = threshold;
+                let mut index = 0;
+                for (&f, &value) in fitted.x.iter().zip(&fitted.y) {
+                    while index < control.x.len() && control.x[index] < f { index += 1; }
+                    let near = |old: f64| (f - old).abs() <= 1e-10 * old;
+                    if (index > 0 && near(control.x[index - 1]))
+                        || control.x.get(index).copied().is_some_and(near) {
+                        continue;
+                    }
+                    let original = interpolate(&db, f, true);
+                    let error = (value - original).abs();
+                    if error > worst_error {
+                        worst_error = error;
+                        worst = Some((index, f, original));
+                    }
+                }
+                let Some((index, f, value)) = worst else { break };
+                control.x.insert(index, f);
+                control.y.insert(index, value);
             }
         }
     }
@@ -245,7 +299,7 @@ pub fn stitch(left:&RealCurve,right:&RealCurve,split:f64,blend_width:Option<f64>
 #[serde(rename_all="snake_case")]
 pub enum Direction{BaseToTop,TopToBase}
 impl Default for Direction{fn default()->Self{Self::BaseToTop}}
-#[derive(Debug,Clone,Serialize,Deserialize)]
+#[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
 #[serde(default)]
 pub struct DerivationOptions{
     pub direction:Direction,
@@ -259,7 +313,7 @@ pub struct DerivationOptions{
     pub transfer_profile: Option<RealCurve>,
     pub output_quantity: Option<OutputQuantity>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputQuantity {
     pub source_unit: String,
     pub quantity: Quantity,
@@ -286,6 +340,14 @@ impl Default for DerivationOptions{
 }
 
 impl DerivationOptions {
+    /// The frequency limits and coherence correction apply to PSD, not measured time.
+    pub fn for_measured_time(mut self) -> Self {
+        self.frequency_min_hz = None;
+        self.frequency_max_hz = None;
+        self.coherence = None;
+        self
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !self.regularization_floor.is_finite() || self.regularization_floor < 0.
             || !self.coherence_floor.is_finite() || !(0. ..=1.).contains(&self.coherence_floor) || self.coherence_floor == 0.
@@ -325,14 +387,28 @@ impl DerivationOptions {
         let Some(control) = &self.transfer_profile else { return Ok(None); };
         let mut transfer = transfer.clone();
         transfer.y.iter_mut().for_each(|value| *value *= self.transfer_factor);
-        apply_transfer_profile(&transfer, control).map(Some)
+        let edited = apply_transfer_profile(&transfer, control)?;
+        edited.validate()?;
+        Ok(Some(edited))
     }
 }
 
 pub fn derive_power(psd:&RealCurve,transfer:&ComplexCurve,options:&DerivationOptions)->Result<RealCurve>{
+    derive_power_on_grid(sorted_points(&psd.x, &psd.y, true), transfer, options)?
+        .ok_or_else(|| Error::Invalid("No valid PSD derivation overlap".into()))
+}
+
+pub(crate) fn derive_power_if_available(
+    psd: &RealCurve, transfer: &ComplexCurve, options: &DerivationOptions,
+) -> Result<Option<RealCurve>> {
+    derive_power_on_grid(sorted_points(&psd.x, &psd.y, false), transfer, options)
+}
+
+fn derive_power_on_grid(
+    psd: RealCurve, transfer: &ComplexCurve, options: &DerivationOptions,
+) -> Result<Option<RealCurve>> {
     transfer.validate()?;
     options.validate()?;
-    let psd=sorted_points(&psd.x,&psd.y,true);
     let coherence=options.coherence.as_ref();
     if psd.x.len()<2{return Err(Error::Invalid("Invalid source PSD".into()));}
     let edited = options.edited_transfer(transfer)?;
@@ -340,9 +416,14 @@ pub fn derive_power(psd:&RealCurve,transfer:&ComplexCurve,options:&DerivationOpt
     let transfer = edited.as_ref().unwrap_or(transfer);
     let conversion = options.output_quantity.as_ref().map(OutputQuantity::conversion).transpose()?;
     let [low, high] = options.band(transfer)?;
+    let start = psd.x.partition_point(|&f| f < low);
+    let end = psd.x.partition_point(|&f| f <= high);
+    if end.saturating_sub(start) < 2 {
+        return Err(Error::Invalid("实际计算频段内不足 2 个数据点".into()));
+    }
     let mut result=RealCurve{x:vec![],y:vec![]};
-    for (&f,&value) in psd.x.iter().zip(&psd.y){
-        if f<low||f>high{continue;}
+    for (&f,&value) in psd.x[start..end].iter().zip(&psd.y[start..end]){
+        if value <= 0. { continue; }
         let magnitude=(transfer.interpolate(f) * scale).norm_sqr();
         let value = value * options.input_factor.powi(2);
         let coh=coherence
@@ -353,8 +434,7 @@ pub fn derive_power(psd:&RealCurve,transfer:&ComplexCurve,options:&DerivationOpt
         } * conversion.as_ref().map_or(1., |value| value.power_gain(f, None));
         if output.is_finite()&&output>0.0{result.x.push(f);result.y.push(output);}
     }
-    if result.x.len()<2{return Err(Error::Invalid("No valid PSD derivation overlap".into()));}
-    Ok(result)
+    Ok((result.x.len() >= 2).then_some(result))
 }
 pub fn derive_time(time:&RealCurve,rate:f64,transfer:&ComplexCurve,options:&DerivationOptions)->Result<RealCurve>{
     transfer.validate()?;time.validate()?;
@@ -362,20 +442,24 @@ pub fn derive_time(time:&RealCurve,rate:f64,transfer:&ComplexCurve,options:&Deri
     if time.x.len()<2||!rate.is_finite()||rate<=0.0||options.coherence.is_some(){
         return Err(Error::Invalid("Invalid time derivation inputs".into()));
     }
-    let n=time.y.len();let values=filter::remove_mean(&time.y);
-    let mut spectrum=dsp::Spectrum::new(n)?.transform(&values,&vec![1.0;n],false)?;
     let edited = options.edited_transfer(transfer)?;
     let scale = if edited.is_some() { 1. } else { options.transfer_factor };
     let transfer = edited.as_ref().unwrap_or(transfer);
     let conversion = options.output_quantity.as_ref().map(OutputQuantity::conversion).transpose()?;
     let [low, high] = options.band(transfer)?;
-    let mut in_band = false;
+    let n = time.y.len();
+    let frequency_step = 1. / (n as f64 * rate.recip());
+    let mut frequencies = (1..=n / 2).map(|index| index as f64 * frequency_step);
+    if !frequencies.find(|&f| f >= low).is_some_and(|f| f <= high) {
+        return Ok(RealCurve { x: time.x.clone(), y: vec![0.; n] });
+    }
+    let values: Vec<_> = time.y.iter().map(|value| value * options.input_factor).collect();
+    let values = filter::remove_mean(&values);
+    let mut spectrum = dsp::Spectrum::new(n)?.transform(&values, &vec![1.; n], false)?;
     for (index,value) in spectrum.iter_mut().enumerate(){
-        let f=index as f64*rate/n as f64;
-        if f<=0.0||f<low||f>high{*value=Complex64::default();continue;}
-        in_band = true;
+        let f = index as f64 * frequency_step;
+        if index == 0 || f < low || f > high { *value = Complex64::default(); continue; }
         let h=transfer.interpolate(f) * scale;
-        *value *= options.input_factor;
         match options.direction{
             Direction::BaseToTop=>*value*=h,
             Direction::TopToBase=>{*value=if h.norm()>=options.regularization_floor&&h.norm()>0.0{*value/h}else{Complex64::default()};}
@@ -384,9 +468,6 @@ pub fn derive_time(time:&RealCurve,rate:f64,transfer:&ComplexCurve,options:&Deri
             let jw = Complex64::new(0., std::f64::consts::TAU * f);
             *value *= jw.powi(conversion.derivative) * conversion.scale;
         }
-    }
-    if !in_band {
-        return Err(Error::Invalid("时程频率网格与 FRF 没有可用的共同频点".into()));
     }
     let result = RealCurve { x: time.x.clone(), y: dsp::inverse_real(&spectrum, n)? };
     result.validate()?;
@@ -460,6 +541,60 @@ mod tests{
         for (i,value) in result.y.iter().enumerate(){
             assert!((value-2.0*(2.0*PI*16.0*i as f64/1024.0).cos()).abs()<1e-10);
         }
+    }
+
+    #[test]
+    fn derivation_rejects_a_profile_between_two_transfer_samples() {
+        let input = RealCurve { x: vec![2., 3.], y: vec![1., 1.] };
+        let transfer = ComplexCurve { x: vec![1., 4.], y: vec![Complex64::from(1.); 2] };
+        let options = DerivationOptions {
+            transfer_profile: Some(input.clone()),
+            ..Default::default()
+        };
+        assert!(derive_power(&input, &transfer, &options).is_err());
+        assert!(derive_time(&input, 1., &transfer, &options).is_err());
+    }
+
+    #[test]
+    fn time_derivation_keeps_the_original_axis_when_the_transfer_contains_no_fft_bins() {
+        let time = RealCurve {
+            x: (0..7).map(|i| 0.125 + f64::from(i) / 64.).collect(),
+            y: vec![5., 11., 4., 8., 8., -1., 7.],
+        };
+        for band in [[35., 40.], [10., 11.]] {
+            let transfer = ComplexCurve { x: band.into(), y: vec![Complex64::new(0., 2.); 2] };
+            for direction in [Direction::BaseToTop, Direction::TopToBase] {
+                let result = derive_time(&time, 64., &transfer, &DerivationOptions {
+                    direction,
+                    ..Default::default()
+                }).unwrap();
+                assert_eq!(result.x, time.x);
+                assert_eq!(result.y, vec![0.; 7]);
+            }
+        }
+    }
+
+    #[test]
+    fn time_derivation_includes_an_fft_bin_at_the_lower_transfer_endpoint() {
+        let rate = 64.1;
+        let time = RealCurve {
+            x: (0..5).map(|i| 0.125 + f64::from(i) / rate).collect(),
+            y: vec![2., 5., 0., 4., 3.],
+        };
+        let transfer = ComplexCurve {
+            x: vec![12.82, 13.],
+            y: vec![Complex64::new(2., 0.5); 2],
+        };
+        let result = derive_time(&time, rate, &transfer, &DerivationOptions {
+            input_factor: 1.3,
+            ..Default::default()
+        }).unwrap();
+        let reference = [
+            1.168763422689089, -0.38861359362716397, -1.408939832040916,
+            -0.48215911067769013, 1.110949113656681,
+        ];
+        assert_eq!(result.x, time.x);
+        assert!(result.y.iter().zip(reference).all(|(actual, expected)| (actual - expected).abs() < 1e-10));
     }
     #[test]
     fn subtract_reports_nonpositive_clipping_and_stitch_rejects_gaps(){

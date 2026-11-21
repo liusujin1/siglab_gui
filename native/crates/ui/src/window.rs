@@ -1480,15 +1480,19 @@ fn project_display(app:&App)->vna_formats::project::Display{
         overlays:app.overlays.clone(),vc_levels:app.vc_levels.clone(),
         integration_index:app.integration_index,single_plot:app.single_plot,link_x_axes:false,hold_plots:false,
         analysis_third: app.snapshot.project_display.as_ref().and_then(|display| display.analysis_third.clone()),
+        analysis_scale: app.snapshot.project_display.as_ref().map_or(1., |display| display.analysis_scale),
+        analysis_psd_from_time: app.snapshot.project_display.as_ref().is_some_and(|display| display.analysis_psd_from_time),
+        analysis_selection: app.snapshot.project_display.as_ref().and_then(|display| display.analysis_selection.clone()),
+        analysis_plotted_channels: app.snapshot.project_display.as_ref().and_then(|display| display.analysis_plotted_channels.clone()),
         visible_channels:app.display_channels.iter().zip(&app.visible).filter(|(_,visible)|**visible).map(|(name,_)|name.clone()).collect(),
         all_channels_hidden:!app.display_channels.is_empty() && !app.visible.iter().any(|&visible| visible),
         views:std::array::from_fn(|i|{
             let view=&app.views[i];
             vna_formats::project::PlotView{x:view.x,y:view.y,cursor:view.cursor,tracking:view.tracking,log_axes:view.log_axes,
-                appearance:view.appearance,x_unit:view.x_unit,history:view.history.clone(),
+                appearance:view.appearance,labels:view.labels.clone(),x_unit:view.x_unit,history:view.history.clone(),
                 xy_channel:view.xy_channel.clone(),xy_x_mode:view.xy_x_mode,fft_channel_plane:view.fft_channel_plane,
                 curve_styles:view.curve_styles.clone(),curve_presentation:view.presentation.clone(),value_mode:view.value_mode,
-                removed_curves:Default::default(),
+                removed_curves:Default::default(), acquisition_value_log: None,
                 channel_selection:view.channel_selection.clone(),integration_index:view.integration_index,
                 show_vna_spectra:view.show_vna_spectra,vna_reference:view.vna_reference.clone(),
                 annotations:view.annotations.clone(),markers:view.markers.clone(),
@@ -1506,7 +1510,7 @@ unsafe fn restore_project_display(app:&mut App,display:&vna_formats::project::Di
     app.views=std::array::from_fn(|i|{
         let view=&display.views[i];
         View{x:view.x,y:view.y,cursor:view.cursor,tracking:view.tracking,log_axes:view.log_axes,x_unit:view.x_unit,
-            appearance:view.appearance,history:view.history.clone(),xy_channel:view.xy_channel.clone(),xy_x_mode:view.xy_x_mode,
+            appearance:view.appearance,labels:view.labels.clone(),history:view.history.clone(),xy_channel:view.xy_channel.clone(),xy_x_mode:view.xy_x_mode,
             fft_channel_plane:view.fft_channel_plane,
             curve_styles:view.curve_styles.clone(),presentation:view.curve_presentation.clone(),value_mode:view.value_mode,
             channel_selection:view.channel_selection.clone(),integration_index:view.integration_index,

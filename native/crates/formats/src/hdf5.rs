@@ -420,6 +420,9 @@ pub fn read(path: &Path, cancel: &AtomicBool) -> Result<(Dataset, Vec<WorkspaceC
                     _ => ("1".into(), 1.),
                 };
                 if !scale.is_finite() { return Err(format_error(format!("HDF5 通道 {name} 的频谱校准无效"))); }
+                if trace == TraceKind::Autospectrum {
+                    provenance.metadata.insert("source_autospectrum_scale".into(), scale.into());
+                }
                 let data = if complex {
                     CurveData::complex(vna_core::curves::ComplexCurve { x: frequency.clone(),
                         y: data.chunks_exact(2).map(|pair| Complex64::new(pair[0], pair[1]) * scale).collect() })

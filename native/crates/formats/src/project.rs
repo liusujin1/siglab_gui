@@ -172,7 +172,10 @@ pub enum LegendSize {
     Small,
     Normal,
     Large,
+    Points(u8),
 }
+
+pub const LEGEND_POINT_RANGE: std::ops::RangeInclusive<u8> = 6..=30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -192,6 +195,21 @@ impl PlotAppearance {
     fn is_default(&self) -> bool { *self == Self::default() }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlotLabels {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<String>,
+}
+
+impl PlotLabels {
+    fn is_default(&self) -> bool { *self == Self::default() }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlotView {
@@ -203,6 +221,8 @@ pub struct PlotView {
     pub tracking: bool,
     #[serde(skip_serializing_if = "PlotAppearance::is_default")]
     pub appearance: PlotAppearance,
+    #[serde(skip_serializing_if = "PlotLabels::is_default")]
+    pub labels: PlotLabels,
     pub log_axes: [bool; 2],
     pub x_unit: vna_core::traces::XAxisUnit,
     pub xy_channel: Option<String>,
@@ -216,6 +236,8 @@ pub struct PlotView {
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub removed_curves: std::collections::BTreeSet<String>,
     pub value_mode: Option<ValueMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acquisition_value_log: Option<bool>,
     pub channel_selection: Option<Vec<String>>,
     pub integration_index: Option<usize>,
     pub show_vna_spectra: bool,
@@ -236,15 +258,22 @@ pub struct PlotView {
 impl Default for PlotView {
     fn default() -> Self {
         Self { x: None, y: None, cursor: None, annotations: vec![], markers: [None, None], tracking: true,
-            appearance: PlotAppearance::default(), log_axes: [false; 2], x_unit: Default::default(), history: ViewHistory::default(),
+            appearance: PlotAppearance::default(), labels: PlotLabels::default(), log_axes: [false; 2],
+            x_unit: Default::default(), history: ViewHistory::default(),
             xy_channel: None, xy_x_mode: ValueMode::Real, fft_channel_plane: false,
             curve_styles: Default::default(), curve_presentation: Default::default(),
-            removed_curves: Default::default(), value_mode: None,
+            removed_curves: Default::default(), value_mode: None, acquisition_value_log: None,
             channel_selection: None, integration_index: None, show_vna_spectra: false, vna_reference: None,
             legacy_window_correction: None, legacy_display_units: false, overlays_visible: None,
             vc_levels: None, interpolation: None, cleared: false, held_curves: Vec::new() }
     }
 }
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AnalysisChannelKey {
+    pub dataset: u64,
+    pub channel: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Display {
@@ -266,13 +295,27 @@ pub struct Display {
     pub link_x_axes: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hold_plots: bool,
+    #[serde(skip_serializing_if = "unit_analysis_scale")]
+    pub analysis_scale: f64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub analysis_psd_from_time: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analysis_selection: Option<Vec<AnalysisChannelKey>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analysis_plotted_channels: Option<Vec<AnalysisChannelKey>>,
 }
+
+fn unit_analysis_scale(value: &f64) -> bool { *value == 1. }
+
+pub const ANALYSIS_SCALE_RANGE: std::ops::RangeInclusive<f64> = 1e-12..=1e12;
+
 impl Default for Display {
     fn default() -> Self {
         Self { top: TraceKind::Time, bottom: TraceKind::Psd, value_mode: None,
             visible_channels: vec![], all_channels_hidden: false, dark: false, views: Default::default(),
             analysis_third: None, overlays: Default::default(), vc_levels: vec![], integration_index: 1, single_plot: false,
-            link_x_axes: false, hold_plots: false }
+            link_x_axes: false, hold_plots: false, analysis_scale: 1., analysis_psd_from_time: false,
+            analysis_selection: None, analysis_plotted_channels: None }
     }
 }
 impl Display {
@@ -288,6 +331,9 @@ impl Display {
         if !(1..=5).contains(&self.integration_index) {
             return Err(Error::Invalid("工程绘图的积分档位无效".into()));
         }
+        if !ANALYSIS_SCALE_RANGE.contains(&self.analysis_scale) {
+            return Err(Error::Invalid("工程的主图倍率无效".into()));
+        }
         self.overlays.validate()?;
         let views = self.views.iter().chain(self.analysis_third.iter().map(|(_, view)| view));
         for levels in std::iter::once(&self.vc_levels).chain(views.clone().filter_map(|view| view.vc_levels.as_ref())) {
@@ -298,7 +344,21 @@ impl Display {
         if self.visible_channels.len() > 256 || (self.all_channels_hidden && !self.visible_channels.is_empty()) {
             return Err(Error::Invalid("Invalid project channel visibility".into()));
         }
+        for selection in [&self.analysis_selection, &self.analysis_plotted_channels].into_iter().flatten() {
+            let mut distinct = HashSet::new();
+            if selection.len() > 64 * 256 || selection.iter().any(|key| {
+                key.dataset == 0 || !valid_curve_label(&key.channel) || !distinct.insert(key)
+            }) {
+                return Err(Error::Invalid("工程的分析通道选择无效".into()));
+            }
+        }
         for view in views {
+            if matches!(view.appearance.legend_size, LegendSize::Points(size) if !LEGEND_POINT_RANGE.contains(&size))
+                || [&view.labels.title, &view.labels.x, &view.labels.y].into_iter().flatten()
+                    .any(|label| label.len() > 2048)
+            {
+                return Err(Error::Invalid("工程图窗的字号或标题无效".into()));
+            }
             if let Some(grid) = view.interpolation { grid.validate()?; }
             if view.held_curves.len() > HELD_CURVES_LIMIT
                 || view.held_curves.iter().map(|curve| curve.x.len()).sum::<usize>() > HELD_POINTS_LIMIT {
@@ -438,6 +498,8 @@ pub struct Document {
     pub workspace_third: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub last_derivation_ids: Vec<u64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub derivation_psd: Arc<std::collections::BTreeMap<u64, workspace::DerivationPsdBasis>>,
     pub log_upper: Option<LogSelection>,
     pub log_lower: Option<LogSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -455,11 +517,29 @@ pub struct ModalDraft {
     pub measurements: Vec<vna_core::modal::Measurement>,
     pub included: Vec<bool>,
     pub driving: usize,
+    #[serde(default, skip_serializing_if = "crate::modal::embedded_sources_empty")]
+    pub embedded_sources: crate::modal::EmbeddedSources,
+    #[serde(default, skip_serializing_if = "crate::modal::embedded_autospectra_empty")]
+    pub embedded_autospectra: crate::modal::EmbeddedAutospectra,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_axis: Option<usize>,
+    #[serde(default, skip_serializing_if = "crate::modal::FileOptionsMap::is_empty")]
+    pub file_options: crate::modal::FileOptionsMap,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identification_controls: Option<crate::modal::IdentificationControls>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_list: Option<crate::modal::CandidateList>,
     pub settings: vna_core::modal::Settings,
     pub candidate_settings: vna_core::modal::candidates::Settings,
+    #[serde(skip)]
+    pub candidates_stale: bool,
+    #[serde(skip)]
+    pub fit_stale: bool,
+    #[serde(skip)]
+    pub local_stale: bool,
     pub lines: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line_rows: Vec<crate::modal::LineRow>,
     pub camera: Option<vna_core::modal::shape::Camera>,
     #[serde(default, skip_serializing_if = "crate::modal::PreviewViews::is_default")]
     pub preview_views: crate::modal::PreviewViews,
@@ -467,12 +547,14 @@ pub struct ModalDraft {
     pub local_frequency_hz: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub geometry_points: Vec<crate::point_map::Row>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub point_order: Vec<[String; 2]>,
 }
 
 impl ModalDraft {
     fn reference_group(&self) -> crate::modal::ReferenceGroup<'_> {
-        crate::modal::ReferenceGroup::new(self.measurements.iter().zip(self.included.iter().copied()),
-            self.driving, self.reference_axis)
+        crate::modal::ReferenceGroup::configured(self.measurements.iter().zip(self.included.iter().copied()),
+            self.driving, self.reference_axis, Some(&self.file_options))
     }
 
     fn ungrouped_candidate_fingerprint(&self) -> Option<String> {
@@ -486,6 +568,9 @@ impl ModalDraft {
         self.settings.validate()?;
         self.candidate_settings.validate()?;
         self.preview_views.validate()?;
+        if let Some(list) = &self.candidate_list { list.validate()?; }
+        crate::modal::validate_embedded_sources(&self.embedded_sources)?;
+        crate::modal::validate_embedded_autospectra(&self.embedded_autospectra)?;
         if self.local_frequency_hz.is_some_and(|value| !crate::modal::valid_local_frequency(value))
             || self.reference_axis.is_some_and(|axis| axis > 2) {
             return Err(Error::Invalid("工程模态预览频率或力参考方向无效".into()));
@@ -493,7 +578,10 @@ impl ModalDraft {
         if self.lines.len() > 1024 * 1024 {
             return Err(Error::Invalid("工程模态骨架草稿超过 1 MiB".into()));
         }
+        crate::modal::validate_line_rows(&self.line_rows)?;
         crate::point_map::validate_geometry(&self.geometry_points)?;
+        crate::point_map::validate_order(&self.point_order)?;
+        crate::modal::validate_file_options(&self.file_options)?;
         if self.measurements.is_empty() && self.included.is_empty() && self.driving == 0 {
             if let Some(camera) = &self.camera { camera.project(&[[0.; 3]], 640., 480.)?; }
             return Ok(());
@@ -571,6 +659,14 @@ impl Document {
         check_curves(&self.workspace_lower)?;
         check_curves(&self.workspace_third)?;
         check_curves(&self.last_derivation_ids)?;
+        let mut basis_points = 0usize;
+        for (id, basis) in self.derivation_psd.iter() {
+            basis.validate()?;
+            basis_points = basis_points.saturating_add(basis.data.axis().len());
+            if !self.last_derivation_ids.contains(id) || basis_points > 16_000_000 {
+                return Err(Error::Invalid("工程换算 PSD 基准超限或缺少换算结果".into()));
+            }
+        }
         let mut ids = HashSet::new();
         let mut total = 0usize;
         let mut total_recorded = 0usize;
@@ -581,7 +677,8 @@ impl Document {
             if let Some(readme) = &entry.readme { readme.validate()?; }
             let data = &entry.dataset;
             let count = data.values.first().map_or(0, Vec::len);
-            let archive_only = data.values.is_empty() && entry.recorded_vna.as_ref().is_some_and(|archive| archive.has_spectra());
+            let archive_only = data.values.is_empty() && entry.recorded_vna.as_ref()
+                .is_some_and(|archive| archive.has_spectra() || archive.has_modal_samples());
             if (!archive_only && (count < 2 || data.values.len() != data.channel_names.len())) || count > 1_048_576
                 || data.channel_names.is_empty() || data.channel_names.len() > 256
                 || count.saturating_mul(data.channel_names.len()) > 8_000_000
@@ -623,6 +720,16 @@ impl Document {
         }
         if self.active_dataset.map_or(false, |id| !ids.contains(&id)) {
             return Err(Error::Invalid("Project active dataset does not exist".into()));
+        }
+        for key in [&self.display.analysis_selection, &self.display.analysis_plotted_channels]
+            .into_iter().flatten().flatten()
+        {
+            if !self.datasets.iter().any(|entry| entry.id == key.dataset && (
+                entry.dataset.channel_names.contains(&key.channel)
+                || entry.recorded_vna.as_ref().is_some_and(|archive| archive.channel_names().contains(&key.channel))
+            )) {
+                return Err(Error::Invalid("工程选择了不存在的分析通道".into()));
+            }
         }
         if let Some(source) = &self.imported {
             if source.0.dataset.is_some() { return Err(Error::Invalid("Project current table must not duplicate a dataset".into())); }
@@ -754,6 +861,7 @@ mod tests {
             tables: vec![], active_table: None,
             imported: None, workspace: Arc::new(workspace::Document::default()), workspace_upper: vec![],
             workspace_lower: vec![], workspace_third: vec![], last_derivation_ids: vec![],
+            derivation_psd: Default::default(),
             log_upper: None, log_lower: None, log_third: None, mimo_model: None, mimo_result: None,
             foundation_report: None, display: Display::default(),
             workspace_history: Default::default(), modal_draft: None, modal_results: Default::default() }

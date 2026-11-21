@@ -11,6 +11,18 @@ pub enum TraceKind {
     AutoCorrelation, CrossCorrelation, ImpulseResponse, Cumulative, ThirdOctave, DynamicStiffness, Xy,
 }
 impl Default for TraceKind { fn default() -> Self { Self::Time } }
+
+impl TraceKind {
+    pub fn analysis_gain(self, scale: f64) -> f64 {
+        match self {
+            Self::Psd | Self::Autospectrum | Self::CrossSpectrum | Self::AutoCorrelation | Self::CrossCorrelation =>
+                scale * scale,
+            Self::Coherence | Self::DynamicStiffness => 1.,
+            _ => scale,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ValueMode {

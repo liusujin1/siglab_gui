@@ -36,13 +36,15 @@ pub(super) fn clear(curve: &mut WorkspaceCurve) {
     curve.provenance.metadata.remove(METADATA_KEY);
 }
 
+/// Update the result's verification values after its displayed data has been derived.
 pub(super) fn record(curve: &mut WorkspaceCurve, source_psd: Option<&WorkspaceCurve>) -> Result<()> {
     let mut items = match source_psd {
         Some(source) => compute(source).into_iter().collect(),
         None => metrics(curve),
     };
     if let Some(item) = compute(curve) {
-        items.retain(|current| current.kind != item.kind);
+        let is_time = |kind| matches!(kind, MetricKind::TimeRms | MetricKind::SyntheticTimeRms);
+        items.retain(|current| current.kind != item.kind && !(is_time(current.kind) && is_time(item.kind)));
         items.push(item);
     }
     if !items.is_empty() {

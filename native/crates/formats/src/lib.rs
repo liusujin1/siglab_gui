@@ -7,6 +7,7 @@ mod recording_text;
 pub mod session;
 pub mod text;
 pub mod workspace;
+pub mod processing_export;
 pub mod curve_points;
 pub mod tables;
 pub mod external_import;

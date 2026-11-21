@@ -110,7 +110,7 @@ pub fn groups(headers:&[String])->Result<Vec<Group>> {
     result.push(Group{name:"All Channels".into(),indices:(0..headers.len()).collect(),labels:headers.to_vec()});
     Ok(result)
 }
-fn header_axis(fields:&[String])->usize{
+pub(crate) fn header_axis(fields:&[String])->usize{
     let lower=fields.first().map(|v|v.to_lowercase()).unwrap_or_default();
     if lower=="date"&&fields.get(1).map_or(false,|v|v.eq_ignore_ascii_case("time")){2}
     else if ["time","date","timestamp","datetime"].contains(&lower.as_str()){1}else{0}

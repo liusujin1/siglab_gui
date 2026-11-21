@@ -6,6 +6,9 @@ use std::{collections::HashSet,sync::atomic::{AtomicBool,Ordering}};
 #[path = "coupling_archive.rs"]
 mod archive;
 pub use archive::{evaluate_archived, Channel as ArchivedChannel};
+#[path = "coupling_target.rs"]
+mod target;
+pub use target::{evaluate_target_pairs, pair_matrix, time_target_pairs, TargetPair};
 
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Model {
@@ -261,7 +264,7 @@ impl Evaluation {
         }
         if !self.psd_sources.is_empty() {
             let count = if self.direction == Some(Direction::Forward) { model.input_names.len() } else { model.output_names.len() };
-            if !matches!(self.direction, Some(Direction::Forward | Direction::InverseIndependent))
+            if self.direction.is_none()
                 || self.psd_sources.len() != count || self.archived_channels.is_some()
                 || self.psd_sources.iter().any(|name| name.trim().is_empty() || name.len() > 4096) {
                 return Err(Error::Invalid("工作区 PSD 或 VC 参考线的轴标记无效".into()));
@@ -351,6 +354,7 @@ pub fn evaluate(model:&Model,analysis:&AnalysisResult,channels:&[usize],directio
 #[derive(Clone, Copy)]
 pub enum PsdInput<'a> {
     Curve(&'a WorkspaceCurve),
+    DatasetCurve(&'a WorkspaceCurve),
     Vc(crate::vc::Level),
 }
 
@@ -371,7 +375,7 @@ pub fn evaluate_psd(
     let mut selected = HashSet::new();
     if sources.len() != units.len() || sources.iter().any(|source| match source {
         PsdInput::Curve(curve) => !selected.insert(curve.id),
-        PsdInput::Vc(_) => false,
+        PsdInput::DatasetCurve(_) | PsdInput::Vc(_) => false,
     }) {
         return Err(Error::Invalid("请选择与模型轴顺序对应且互不重复的 PSD 曲线".into()));
     }
@@ -380,7 +384,7 @@ pub fn evaluate_psd(
     let mut inputs = Vec::with_capacity(sources.len());
     for (source, unit) in sources.iter().zip(units) {
         let (axis, values, name) = match source {
-            PsdInput::Curve(curve) => {
+            PsdInput::Curve(curve) | PsdInput::DatasetCurve(curve) => {
                 let expected_unit = crate::units::density(unit);
                 let CurveData::Real { x, y } = &curve.data else {
                     return Err(Error::Invalid("工作区目标必须为实数 PSD".into()));

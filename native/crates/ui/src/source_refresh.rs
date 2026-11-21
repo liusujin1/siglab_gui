@@ -31,14 +31,23 @@ pub(super) fn refresh(state: &Arc<Mutex<Snapshot>>, workspace: &Arc<Mutex<Worksp
     }
     let mut report = LoadReport { total: sources.len(), refreshing: true, ..Default::default() };
     publish_report(state, &report);
-    for source in sources {
-        if cancel.load(Ordering::Relaxed) { break; }
+    let mut sources = sources.into_iter();
+    while let Some(source) = sources.next() {
         let path = source.path().to_owned();
+        if cancel.load(Ordering::Relaxed) {
+            report.skipped.push(path);
+            report.skipped.extend(sources.map(|source| source.path().to_owned()));
+            break;
+        }
         let result = match source {
             Source::Dataset(entry) => refresh_dataset(entry, state, workspace, cancel),
             Source::Table(entry) => refresh_table(entry, state, workspace, cancel),
         };
-        if cancel.load(Ordering::Relaxed) { break; }
+        if cancel.load(Ordering::Relaxed) {
+            report.skipped.push(path);
+            report.skipped.extend(sources.map(|source| source.path().to_owned()));
+            break;
+        }
         report.outcomes.push(LoadOutcome { path, result: result.map_err(|error| error.to_string()) });
         if report.outcomes.len() < report.total { publish_report(state, &report); }
     }

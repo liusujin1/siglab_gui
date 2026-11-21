@@ -45,6 +45,8 @@ pub struct DerivationRecipe {
     pub targets: Vec<CurveReference>,
     pub coherence: Option<CurveReference>,
     pub name_template: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_name_template: Option<String>,
     pub output_unit: String,
     pub batch: bool,
 }
@@ -75,6 +77,7 @@ impl DerivationRecipe {
             || self.options.coherence.is_some() || (self.trace == TraceKind::Time && self.coherence.is_some())
             || self.targets.is_empty() || self.targets.len() > 128 || (!self.batch && self.targets.len() != 1)
             || self.name_template.len() > 1024 || self.output_unit.trim().is_empty() || self.output_unit.len() > 1024
+            || self.export_name_template.as_ref().is_some_and(|value| value.len() > 1024)
             || self.targets.iter().chain(self.coherence.iter()).chain(std::iter::once(&self.transfer))
                 .any(|curve| curve.name.trim().is_empty() || curve.name.len() > 1024 || curve.unit.len() > 1024) {
             return Err(Error::Invalid("派生配方格式或字段无效".into()));
@@ -349,7 +352,8 @@ impl LegacyRecipe {
             transfer: CurveReference::from_curve(transfer),
             batch: true,
             targets: targets.into_iter().map(CurveReference::from_curve).collect(),
-            coherence, name_template: self.output_name_template, output_unit,
+            coherence, name_template: self.output_name_template.clone(),
+            export_name_template: Some(self.output_name_template), output_unit,
         })
     }
 }
@@ -594,7 +598,8 @@ mod tests{
             format: "pythonvna-native-derivation".into(), version: 1, trace: TraceKind::Psd, result: PsdResult::Cumulative,
             options: DerivationOptions { input_factor: 3., frequency_min_hz: Some(1.), ..Default::default() },
             transfer: CurveReference::from_curve(&transfer), targets: vec![CurveReference::from_curve(&target)],
-            coherence: None, name_template: "{name} · {mode}".into(), output_unit: "V^2/Hz".into(), batch: false,
+            coherence: None, name_template: "{name} · {mode}".into(), export_name_template: Some("试验_{mode}".into()),
+            output_unit: "V^2/Hz".into(), batch: false,
         };
         recipe.save(&path).unwrap();
         let original = std::fs::read(&path).unwrap();
@@ -605,6 +610,7 @@ mod tests{
         assert_eq!(restored.result, PsdResult::Cumulative);
         assert_eq!(restored.options.input_factor, 3.);
         assert_eq!(restored.name_template, "{name} · {mode}");
+        assert_eq!(restored.export_name_template.as_deref(), Some("试验_{mode}"));
         let mut workspace = Workspace::default();
         workspace.add_curves(vec![target, transfer]).unwrap();
         assert_eq!(restored.transfer.resolve(&workspace.document, TraceKind::Frf).unwrap(), 2);

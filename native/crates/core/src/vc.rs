@@ -1,4 +1,4 @@
-use crate::{ground::{self, RealCurve}, Error, Result};
+use crate::{ground::{self, Quantity, RealCurve}, workspace::PsdResult, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
@@ -34,6 +34,30 @@ impl Level {
             .map(|(i, (f, velocity))| (velocity / 1e6).powi(2) / (upper[i] - lower[i])
                 * (2. * PI * f).powi(2)).collect();
         RealCurve { x: source.x, y }
+    }
+
+    pub fn workspace_reference(
+        self, mode: PsdResult, quantity: Quantity, highpass_hz: Option<f64>,
+    ) -> Option<RealCurve> {
+        let velocity = self.velocity();
+        match mode {
+            PsdResult::Foundation => return Some(velocity),
+            PsdResult::ApproximateTime => return None,
+            _ => {}
+        }
+        let (&low, &high) = velocity.x.first().zip(velocity.x.last())?;
+        // The displayed reference includes the entire highest band.
+        let bands = ground::third_octave_bands(low * 0.8, high * 1.25);
+        let acceleration: Vec<_> = velocity.x.iter().zip(&velocity.y).map(|(&f, &v)| {
+            let (band, _) = bands.centers.iter().enumerate().min_by(|a, b| {
+                (a.1 - f).abs().total_cmp(&(b.1 - f).abs())
+            })?;
+            let bandwidth = (bands.upper[band] - bands.lower[band]).max(1e-20);
+            Some((v / 1e6).powi(2) / bandwidth * (2. * PI * f).powi(2))
+        }).collect::<Option<_>>()?;
+        let psd = ground::convert_psd(&velocity.x, &acceleration, quantity, highpass_hz);
+        let result = if mode == PsdResult::Cumulative { ground::cumulative(&psd.x, &psd.y) } else { psd };
+        (result.x.len() >= 2).then_some(result)
     }
     /// Preserve third-octave variance on a transfer grid, including band edges.
     pub fn acceleration_on_grid(self, grid: &[f64]) -> Result<RealCurve> {

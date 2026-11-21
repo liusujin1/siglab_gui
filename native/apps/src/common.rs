@@ -258,8 +258,18 @@ fn execute(product: vna_ui::Product, launch: fn(vna_ui::Options) -> Result<()>) 
         return vna_formats::tables::write_workbook(&destination,&tables);
     }
     if let Some(path)=arg(&args,"--modal-session-save") {
-        let document=serde_json::from_reader(std::fs::File::open(path)?)?;
+        let path = PathBuf::from(path);
         let target=output.ok_or_else(||Error::Invalid("--modal-session-save requires --output".into()))?;
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vnamodal")) {
+            use vna_formats::modal::{self, AnalysisArchiveSource};
+            let (document, datasets) = modal::load_for_analysis(&path, &Default::default())?;
+            let sources = datasets.iter().filter_map(|source| Some(AnalysisArchiveSource {
+                path: &source.path, dataset: &source.dataset, recorded: source.recorded.as_deref()?,
+                readme: Some(&source.readme), notes: &source.notes,
+            })).collect::<Vec<_>>();
+            return modal::save_with_analysis(&target, &document, &sources);
+        }
+        let document=serde_json::from_reader(std::fs::File::open(path)?)?;
         return vna_formats::modal::save(&target,&document);
     }
     if let Some(path)=arg(&args,"--modal-candidates") {

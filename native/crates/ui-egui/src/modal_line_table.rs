@@ -1,0 +1,412 @@
+use crate::{
+    batch_targets::Selection,
+    modal_table_input::{normalize_endpoint, row_number},
+    theme::Palette,
+};
+use std::collections::BTreeSet;
+use vna_formats::modal::LineRow;
+
+#[derive(Default)]
+pub(super) struct LineTable {
+    pub rows: Vec<LineRow>,
+    selection: Selection<usize>,
+    current: Option<usize>,
+    delete_row: String,
+}
+
+pub(super) enum Action {
+    None,
+    Changed,
+    Auto,
+}
+
+impl LineTable {
+    pub fn replace(&mut self, rows: Vec<LineRow>) {
+        *self = Self {
+            rows,
+            ..Default::default()
+        };
+    }
+
+    pub fn retain_points(&mut self, points: &BTreeSet<String>) {
+        let previous_len = self.rows.len();
+        self.rows.retain(|row| {
+            row.endpoints.iter().all(|point| points.contains(&point.trim().to_uppercase()))
+        });
+        if self.rows.len() != previous_len {
+            self.selection.replace(Vec::new());
+            self.current = None;
+        }
+    }
+
+    pub fn regenerate(&mut self, inferred: Vec<[String; 2]>) {
+        let mut manual_keys = BTreeSet::new();
+        self.rows.retain_mut(|row| {
+            let [left, right] = row
+                .endpoints
+                .each_ref()
+                .map(|point| point.trim().to_uppercase());
+            if row.source.eq_ignore_ascii_case("auto")
+                || left.is_empty()
+                || right.is_empty()
+                || left == right
+            {
+                return false;
+            }
+            row.enabled = true;
+            manual_keys.insert(edge_key([left, right]));
+            true
+        });
+        for endpoints in inferred {
+            let key = edge_key(
+                endpoints
+                    .each_ref()
+                    .map(|point| point.trim().to_uppercase()),
+            );
+            if manual_keys.insert(key) {
+                self.rows.push(LineRow::new(endpoints, "auto"));
+            }
+        }
+        self.selection.replace(Vec::new());
+        self.current = None;
+    }
+
+    fn delete(&mut self) -> usize {
+        let count = self.rows.len();
+        if count == 0 {
+            return 0;
+        }
+        let removed: BTreeSet<_> = if let Some(index) = row_number(&self.delete_row, count) {
+            self.delete_row.clear();
+            BTreeSet::from([index])
+        } else if self.selection.selected().is_empty() {
+            BTreeSet::from([self.current.unwrap_or(count - 1)])
+        } else {
+            self.selection.selected().iter().copied().collect()
+        };
+        let mut index = 0;
+        self.rows.retain(|_| {
+            let keep = !removed.contains(&index);
+            index += 1;
+            keep
+        });
+        self.selection.replace(Vec::new());
+        self.current = (!self.rows.is_empty()).then(|| {
+            removed
+                .first()
+                .copied()
+                .unwrap_or(0)
+                .min(self.rows.len() - 1)
+        });
+        count - self.rows.len()
+    }
+
+    fn set_enabled(&mut self, rows: &[usize], enabled: bool) -> bool {
+        let mut changed = false;
+        for index in rows {
+            if let Some(row) = self.rows.get_mut(*index) {
+                changed |= row.enabled != enabled;
+                row.enabled = enabled;
+            }
+        }
+        changed
+    }
+
+    fn select(&mut self, ui: &egui::Ui, index: usize) {
+        let (control, shift) = ui.input(|input| (input.modifiers.command, input.modifiers.shift));
+        let ordered: Vec<_> = (0..self.rows.len()).collect();
+        self.selection.click(&ordered, index, control, shift);
+        self.current = Some(index);
+    }
+
+    pub fn render(
+        &mut self,
+        ui: &mut egui::Ui,
+        points: &[&str],
+        enabled_points: &[&str],
+        p: Palette,
+        status: &mut Option<String>,
+    ) -> Action {
+        let mut action = Action::None;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("自动连线").clicked() {
+                action = Action::Auto;
+            }
+            if ui.button("新增连线").clicked() {
+                let endpoints = std::array::from_fn(|index| {
+                    enabled_points.get(index).copied().unwrap_or("").to_owned()
+                });
+                self.rows.push(LineRow::new(endpoints, "manual"));
+                action = Action::Changed;
+                *status = Some("已新增连线行".into());
+            }
+            ui.label("行号");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.delete_row)
+                    .desired_width(43.0)
+                    .hint_text("行号"),
+            );
+            if crate::theme::danger_button(ui, "删除连线", p).clicked() {
+                let removed = self.delete();
+                if removed > 0 {
+                    action = Action::Changed;
+                }
+                *status = Some(format!("已删除连线行：{removed} 行"));
+            }
+        });
+
+        ui.scope(|ui| {
+            let height = ui.spacing().interact_size.y.max(22.0);
+            ui.spacing_mut().interact_size.y = height;
+            ui.spacing_mut().item_spacing.y = 3.0;
+            egui::ScrollArea::both()
+                .id_source("modal_lines_scroll")
+                .max_height(180.0)
+                .auto_shrink([false, false])
+                .show_rows(ui, height, self.rows.len() + 1, |ui, rows| {
+                    egui::Grid::new("modal_line_rows")
+                        .striped(true)
+                        .spacing([7.0, 3.0])
+                        .start_row(rows.start)
+                        .show(ui, |ui| {
+                            for row_index in rows {
+                                if row_index == 0 {
+                                    for label in ["", "启用", "起点", "终点", "来源"] {
+                                        ui.add_sized(
+                                            [0.0, height],
+                                            egui::Label::new(egui::RichText::new(label).strong()),
+                                        );
+                                    }
+                                    ui.end_row();
+                                    continue;
+                                }
+                                let index = row_index - 1;
+                                let selected = self.selection.selected().contains(&index);
+                                let mut response =
+                                    ui.selectable_label(selected, (index + 1).to_string());
+                                let row = &mut self.rows[index];
+                                let mut checked = row.enabled;
+                                let checkbox = ui.checkbox(&mut checked, "");
+                                let checkbox_changed = checkbox.changed();
+                                response |= checkbox;
+                                for (column, endpoint) in row.endpoints.iter_mut().enumerate() {
+                                    let edit = ui.add(
+                                        egui::TextEdit::singleline(endpoint)
+                                            .desired_width(68.0)
+                                            .id_source(("modal_line_endpoint", index, column)),
+                                    );
+                                    if edit.lost_focus() || edit.changed() {
+                                        action = Action::Changed;
+                                    }
+                                    if edit.lost_focus() {
+                                        *endpoint = normalize_endpoint(endpoint, points);
+                                    }
+                                    response |= edit;
+                                }
+                                response |= ui.add(
+                                    egui::TextEdit::singleline(&mut row.source)
+                                        .desired_width(56.0)
+                                        .id_source(("modal_line_source", index)),
+                                );
+                                if checkbox_changed {
+                                    let rows = if selected {
+                                        self.selection.selected().to_vec()
+                                    } else {
+                                        self.select(ui, index);
+                                        vec![index]
+                                    };
+                                    if self.set_enabled(&rows, checked) {
+                                        action = Action::Changed;
+                                    }
+                                } else if response.clicked() {
+                                    self.select(ui, index);
+                                }
+                                if response.secondary_clicked() && !selected {
+                                    self.selection.replace(vec![index]);
+                                    self.current = Some(index);
+                                }
+                                response.context_menu(|ui| {
+                                    for (label, enabled) in
+                                        [("启用所选行", true), ("取消启用所选行", false)]
+                                    {
+                                        if ui
+                                            .add_enabled(
+                                                !self.selection.selected().is_empty(),
+                                                egui::Button::new(label),
+                                            )
+                                            .clicked()
+                                        {
+                                            let rows = self.selection.selected().to_vec();
+                                            if self.set_enabled(&rows, enabled) {
+                                                action = Action::Changed;
+                                                let verb =
+                                                    if enabled { "启用" } else { "取消启用" };
+                                                *status = Some(format!(
+                                                    "已{verb}所选连线：{} 行",
+                                                    rows.len()
+                                                ));
+                                            }
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
+        action
+    }
+}
+
+fn edge_key(mut endpoints: [String; 2]) -> [String; 2] {
+    endpoints.sort();
+    endpoints
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(left: &str, right: &str, source: &str) -> LineRow {
+        LineRow::new([left.into(), right.into()], source)
+    }
+
+    #[test]
+    fn modal_line_table_regenerates_auto_edges_and_keeps_manual_rows_first() {
+        let mut table = LineTable::default();
+        let mut manual = line("P2", "P1", "user");
+        manual.enabled = false;
+        table.replace(vec![line("P1", "P3", "auto"), manual]);
+        table.regenerate(vec![["P1".into(), "P2".into()], ["P2".into(), "P3".into()]]);
+        assert_eq!(
+            table.rows,
+            [line("P2", "P1", "user"), line("P2", "P3", "auto")]
+        );
+    }
+
+    #[test]
+    fn modal_line_table_applies_row_number_before_selection_and_falls_back() {
+        let rows = vec![
+            line("P1", "P2", "manual"),
+            line("P2", "P3", "manual"),
+            line("P3", "P4", "auto"),
+        ];
+        let mut table = LineTable::default();
+        table.replace(rows.clone());
+        table.selection.replace(vec![0, 2]);
+        assert!(table.set_enabled(&[0, 2], false));
+        table.delete_row = "２.９".into();
+        assert_eq!(table.delete(), 1);
+        assert!(table.delete_row.is_empty());
+        assert_eq!(table.rows[0].endpoints, rows[0].endpoints);
+        assert_eq!(table.rows[1].endpoints, rows[2].endpoints);
+        assert!(table.rows.iter().all(|row| !row.enabled));
+        table.delete_row = "6".into();
+        assert_eq!(table.delete(), 1);
+        assert_eq!(table.rows[0].endpoints, rows[0].endpoints);
+        assert_eq!(table.delete_row, "6");
+    }
+
+    #[test]
+    fn modal_line_table_context_menu_applies_to_multiple_rows() {
+        let mut table = LineTable::default();
+        table.replace(vec![line("P1", "P2", "manual"), line("P2", "P3", "auto")]);
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx, false);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let mut status = None;
+        let mut paint = |events, modifiers| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    modifiers,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.allocate_ui(egui::vec2(365.0, 285.0), |ui| {
+                            table.render(
+                                ui,
+                                &["P1", "P2", "P3"],
+                                &["P1", "P2"],
+                                Palette::of(false),
+                                &mut status,
+                            );
+                        });
+                    });
+                },
+            )
+        };
+        let find = |output: &egui::FullOutput, label| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => {
+                        Some(text.pos + text.galley.size() / 2.0)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label} not visible"))
+        };
+        let none = egui::Modifiers::NONE;
+        paint(vec![], none);
+        let output = paint(vec![], none);
+        let first = find(&output, "1");
+        let second = find(&output, "2");
+        for (pos, button, modifiers) in [
+            (first, egui::PointerButton::Primary, none),
+            (
+                second,
+                egui::PointerButton::Primary,
+                egui::Modifiers {
+                    ctrl: true,
+                    command: true,
+                    ..none
+                },
+            ),
+            (first, egui::PointerButton::Secondary, none),
+        ] {
+            paint(
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed: true,
+                        modifiers,
+                    },
+                ],
+                modifiers,
+            );
+            paint(
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: false,
+                    modifiers,
+                }],
+                modifiers,
+            );
+        }
+        let disable = find(&paint(vec![], none), "取消启用所选行");
+        for pressed in [true, false] {
+            paint(
+                vec![
+                    egui::Event::PointerMoved(disable),
+                    egui::Event::PointerButton {
+                        pos: disable,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: none,
+                    },
+                ],
+                none,
+            );
+        }
+        assert!(table.rows.iter().all(|row| !row.enabled));
+        assert_eq!(table.selection.selected(), &[0, 1]);
+    }
+}

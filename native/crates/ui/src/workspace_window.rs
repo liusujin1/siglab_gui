@@ -172,7 +172,7 @@ impl State{
         } else { None };
         Ok(DerivationRecipe { format: "pythonvna-native-derivation".into(), version: 1,
             trace, result, options: self.derivation_options(operation)?, transfer, targets, coherence,
-            name_template: self.text(NAME), output_unit: self.text(OUTPUT_UNIT), batch })
+            name_template: self.text(NAME), export_name_template: None, output_unit: self.text(OUTPUT_UNIT), batch })
     }
     unsafe fn restore_recipe(&mut self, recipe: &DerivationRecipe, snapshot: &crate::runtime::Snapshot) -> Result<()> {
         let transfer = recipe.transfer.resolve(&snapshot.workspace, TraceKind::Frf)?;

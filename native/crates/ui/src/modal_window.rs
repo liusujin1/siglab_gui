@@ -80,6 +80,7 @@ pub struct Draft {
     pub preview_views: vna_formats::modal::PreviewViews,
     pub local_frequency_hz: Option<f64>,
     pub geometry_points: Vec<vna_formats::point_map::Row>,
+    pub file_options: vna_formats::modal::FileOptionsMap,
     document_identity:usize,
 }
 impl Draft {
@@ -89,6 +90,7 @@ impl Draft {
             candidates: saved.candidate_settings.clone(), camera: saved.camera.clone(),
             preview_views: saved.preview_views.clone(),
             local_frequency_hz: saved.local_frequency_hz, geometry_points: saved.geometry_points.clone(),
+            file_options: saved.file_options.clone(),
             document_identity: 0 }
     }
 
@@ -98,23 +100,43 @@ impl Draft {
                 return vna_formats::project::ModalDraft {
                     measurements: document.measurements.clone(), included: document.included.clone(),
                     driving: document.driving, reference_axis: document.reference_axis,
+                    embedded_sources: document.embedded_sources.clone(),
+                    embedded_autospectra: document.embedded_autospectra.clone(),
                     settings: document.settings.clone(), camera: document.camera.clone(),
                     preview_views: document.preview_views.clone(),
                     candidate_settings: document.candidate_settings.clone(),
+                    candidates_stale: false,
+                    fit_stale: false,
+                    local_stale: false,
                     lines: line_text(&document.lines),
+                    line_rows: document.line_rows.clone(),
                     local_frequency_hz: document.local_frequency_hz,
                     geometry_points: document.geometry_points.clone(),
+                    point_order: document.point_order.clone(),
+                    file_options: document.file_options.clone(),
+                    identification_controls: document.identification_controls.clone(),
+                    candidate_list: document.candidate_list.clone(),
                 };
             }
         }
         vna_formats::project::ModalDraft {
             measurements: self.measurements.clone(), included: self.included.clone(), driving: self.driving,
+            embedded_sources: Default::default(),
+            embedded_autospectra: Default::default(),
             reference_axis: self.reference_axis,
             settings: self.settings.clone(), candidate_settings: self.candidates.clone(), lines: self.lines.clone(),
+            candidates_stale: false,
+            fit_stale: false,
+            local_stale: false,
+            line_rows: Vec::new(),
             camera: self.camera.clone(),
             preview_views: self.preview_views.clone(),
             local_frequency_hz: self.local_frequency_hz,
             geometry_points: self.geometry_points.clone(),
+            point_order: Vec::new(),
+            file_options: self.file_options.clone(),
+            identification_controls: None,
+            candidate_list: None,
         }
     }
 }
@@ -281,9 +303,9 @@ impl State {
     }
     unsafe fn request(&mut self,manual:bool)->Result<vna_core::modal::Request> {
         self.collect_draft()?;
-        let group = vna_formats::modal::ReferenceGroup::new(
+        let group = vna_formats::modal::ReferenceGroup::configured(
             self.draft.measurements.iter().zip(self.draft.included.iter().copied()),
-            self.draft.driving, self.draft.reference_axis);
+            self.draft.driving, self.draft.reference_axis, Some(&self.draft.file_options));
         let mut request = group.identification_request(&self.draft.settings)
             .ok_or_else(|| Error::Invalid("请选择已启用且与力参考同向的驱动点响应".into()))?;
         if manual {
@@ -307,9 +329,9 @@ impl State {
     }
     unsafe fn candidate_request(&mut self)->Result<vna_core::modal::candidates::Request>{
         self.collect_draft()?;
-        let group = vna_formats::modal::ReferenceGroup::new(
+        let group = vna_formats::modal::ReferenceGroup::configured(
             self.draft.measurements.iter().zip(self.draft.included.iter().copied()),
-            self.draft.driving, self.draft.reference_axis);
+            self.draft.driving, self.draft.reference_axis, Some(&self.draft.file_options));
         Ok(group.candidate_request(&self.draft.settings, &self.draft.candidates))
     }
     unsafe fn fit_frequency(&mut self, frequency: f64) -> Result<()> {
@@ -395,6 +417,7 @@ impl State {
                     preview_views: document.preview_views.clone(),
                     local_frequency_hz: document.local_frequency_hz,
                     geometry_points: document.geometry_points.clone(),
+                    file_options: document.file_options.clone(),
                     document_identity};
                 for (id,value) in [(MINIMUM,self.draft.settings.minimum_hz.to_string()),(MAXIMUM,self.draft.settings.maximum_hz.to_string()),
                     (ORDER,self.draft.settings.maximum_order.to_string()),(LINES,self.draft.lines.clone()),
@@ -506,7 +529,7 @@ impl State {
             }
             OPEN_SESSION=>{
                 if let Some(path)=controls::choose_file(self.hwnd,false,"恢复模态会话","模态会话\0*.vnamodal\0\0","","vnamodal")?{
-                    self.client.request(Request::LoadModalSession{path});
+                    self.client.request(Request::LoadModalSession { path, previous_dataset_ids: vec![] });
                 }
             }
             SAVE_SESSION=>{
@@ -514,7 +537,7 @@ impl State {
                 let draft = self.draft.for_project(&self.client.snapshot());
                 let lines = self.lines()?;
                 if let Some(path)=controls::choose_file(self.hwnd,true,"保存模态会话","模态会话\0*.vnamodal\0\0","modal-session.vnamodal","vnamodal")?{
-                    self.client.request(Request::SaveModalSession { path, draft, lines });
+                    self.client.request(Request::SaveModalSession { path, draft, lines, source_paths: Vec::new() });
                 }
             }
             APPLY=>self.apply()?,

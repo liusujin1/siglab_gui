@@ -99,7 +99,8 @@ impl State {
                 .or_else(||self.units.get(i).cloned()).unwrap_or_else(||"V".into())).collect::<Vec<_>>().join(", ")),
         ] { SetWindowTextW(self.control(id), wide(&value).as_ptr()); }
         for (id, value) in [
-            (METHOD, match config.method { SpectralMethod::Welch => 0, SpectralMethod::Periodogram => 1, SpectralMethod::MatlabTfestimate => 2 }),
+            (METHOD, match config.method { SpectralMethod::Welch => 0, SpectralMethod::Periodogram => 1,
+                SpectralMethod::MatlabTfestimate => 2, SpectralMethod::Workbench => 3 }),
             (WINDOW, match config.window { SpectralWindow::HannPeriodic => 0, SpectralWindow::HannSymmetric => 1, SpectralWindow::Boxcar => 2 }),
             (REFERENCE, config.reference_channel),
             (QUANTITY, match config.quantity { Quantity::Original=>0,Quantity::Acceleration => 1, Quantity::Velocity => 2, Quantity::Displacement => 3, Quantity::Force => 4 }),
@@ -178,7 +179,8 @@ impl State {
         result.overlap_percent = number(OVERLAP, "重叠比例")?;
         if !(0.0..100.0).contains(&result.overlap_percent) { return Err(Error::Invalid("重叠比例必须在 0～100% 之间".into())); }
         let selected = |id| SendMessageW(self.control(id), CB_GETCURSEL, 0, 0);
-        result.method = match selected(METHOD) { 1 => SpectralMethod::Periodogram, 2 => SpectralMethod::MatlabTfestimate, _ => SpectralMethod::Welch };
+        result.method = match selected(METHOD) { 1 => SpectralMethod::Periodogram,
+            2 => SpectralMethod::MatlabTfestimate, 3 => SpectralMethod::Workbench, _ => SpectralMethod::Welch };
         result.window = match selected(WINDOW) { 1 => SpectralWindow::HannSymmetric, 2 => SpectralWindow::Boxcar, _ => SpectralWindow::HannPeriodic };
         result.reference_channel = selected(REFERENCE).max(0) as usize;
         result.quantity = match selected(QUANTITY) { 1=>Quantity::Acceleration,2 => Quantity::Velocity, 3 => Quantity::Displacement, 4 => Quantity::Force, _ => Quantity::Original };
@@ -221,7 +223,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
         WM_CREATE => {
             state.hwnd = hwnd;
             state.entry("起始时间 / s", START, 16, 20); state.entry("结束时间 / s", END, 342, 20);
-            state.combo("谱估计", METHOD, 16, 72, &["Welch".into(), "周期图".into(), "Matlab tfestimate".into()]);
+            state.combo("谱估计", METHOD, 16, 72,
+                &["Welch".into(), "周期图".into(), "Matlab tfestimate".into(), "主处理默认".into()]);
             state.combo("窗函数", WINDOW, 342, 72, &["Hann 周期".into(), "Hann 对称".into(), "矩形".into()]);
             state.entry("分段长度 / 点", BLOCK, 16, 124); state.entry("重叠 / %", OVERLAP, 342, 124);
             state.combo("参考通道", REFERENCE, 16, 176, &state.channels);

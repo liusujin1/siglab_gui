@@ -146,29 +146,34 @@ impl UsbDisplayRanges {
                         }
                     }
                 });
-            let Some(channel) = session.ai_channels.iter().find(|channel| channel.name == name) else { return };
-            let value = self.full_scale(channel);
-            let mut edited = None;
-            egui::ComboBox::from_id_source("usb_display_range")
-                .selected_text(usb_range_label(value))
-                .width(82.)
-                .show_ui(ui, |ui| {
-                    for value_option in std::iter::once(-1.0).chain((0..10).map(|step| 10. * 0.5_f64.powi(step))) {
-                        if ui.selectable_label(value == value_option, usb_range_label(value_option)).clicked() {
-                            edited = Some(value_option);
-                        }
-                    }
-                })
-                .response.on_hover_text("采集中只改变时域图显示，停止后用于下一轮。Auto 按数据缩放，触发基准为 10 V。");
-            if let Some(value) = edited {
-                self.set_range(name, value, session, active);
-            }
+            self.render_channel(ui, session, &name, active, 82.);
         });
+    }
+
+    pub(crate) fn render_channel(&mut self, ui: &mut egui::Ui, session: &mut SessionConfig, name: &str, active: bool, width: f32) {
+        let Some(channel) = session.ai_channels.iter().find(|channel| channel.name == name) else { return };
+        let mut value = self.full_scale(channel);
+        if render_full_scale_combo(ui, &mut value, width)
+            .on_hover_text("采集中只改变时域图显示，停止后用于下一轮。Auto 按数据缩放，触发基准为 10 V。")
+            .changed() {
+            self.set_range(name.to_owned(), value, session, active);
+        }
     }
 }
 
-fn usb_range_label(value: f64) -> String {
-    if value == -1. { "Auto".into() } else { format!("{value} V") }
+pub(crate) fn render_full_scale_combo(ui: &mut egui::Ui, value: &mut f64, width: f32) -> egui::Response {
+    use crate::channel_range;
+    let mut changed = false;
+    let mut response = egui::ComboBox::from_id_source("full_scale")
+        .selected_text(channel_range::label(*value))
+        .width(width)
+        .show_ui(ui, |ui| {
+            for step in channel_range::choices() {
+                changed |= ui.selectable_value(value, step, channel_range::label(step)).clicked();
+            }
+        }).response;
+    if changed { response.mark_changed(); }
+    response
 }
 
 pub(crate) const TRIGGER_PERCENT_PRESETS: [f64; 8] = [71., 62., 53., 44., 35., 27., 18., 9.];
@@ -359,23 +364,99 @@ pub struct AcquisitionViewState {
     pub(crate) usb_ranges: UsbDisplayRanges,
 }
 
+pub(crate) struct QualityDialog(String);
+
+impl QualityDialog {
+    pub(crate) fn open(report: Option<&vna_core::quality::Report>) -> Result<Self, String> {
+        let report = report.filter(|report| report.frames > 0)
+            .ok_or_else(|| "尚无采集统计，请先完成一次采集或离线回放".to_owned())?;
+        serde_json::to_string_pretty(report).map(Self).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn render(&self, ctx: &egui::Context, status: &mut Option<String>) -> bool {
+        let screen = ctx.screen_rect();
+        let id = egui::Id::new("acquisition_quality_report");
+        crate::acquisition_setup::modal_backdrop(ctx, id);
+        let mut open = true;
+        egui::Window::new("采集质量报告（电压统计）")
+            .id(id)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_width(640f32.min((screen.width() - 48.).max(260.)))
+            .collapsible(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("DC 均值 / RMS / AC RMS / 峰峰值 / 接近量程比例 / 吞吐率");
+                egui::ScrollArea::vertical().max_height((screen.height() - 160.).clamp(100., 380.)).show(ui, |ui| {
+                    let mut text = self.0.as_str();
+                    ui.add(egui::TextEdit::multiline(&mut text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+                });
+                if ui.button("导出 JSON 报告").clicked() {
+                    if let Some(path) = dialogs::save_file("导出采集质量报告", "acquisition_quality.json", "json", &[("JSON (*.json)", "*.json")]) {
+                        use std::io::Write;
+                        let result = vna_formats::session::atomic_write(&path, |file| {
+                            file.write_all(b"\xef\xbb\xbf")?;
+                            file.write_all(self.0.as_bytes())?;
+                            Ok(())
+                        });
+                        *status = Some(match result {
+                            Ok(()) => format!("已导出质量报告：{}", path.display()),
+                            Err(error) => format!("导出失败：{error}"),
+                        });
+                    }
+                }
+            });
+        open && !ctx.input(|input| input.key_pressed(egui::Key::Escape))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn quality_report_opens_only_after_acquisition_and_can_be_dismissed() {
+    use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, Shape, Vec2};
+    use vna_core::quality::Report;
+
+    assert!(QualityDialog::open(None).is_err());
+    let report = Report {
+        format: "test", backend: "replay".into(), frames: 1, elapsed_seconds: 1.,
+        bytes_read: 8, bytes_per_second: 8., channels: Default::default(), note: "",
+    };
+    let dialog = QualityDialog::open(Some(&report)).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&dialog.0).unwrap()["frames"], 1);
+    let ctx = egui::Context::default();
+    let mut open = false;
+    let mut paint = |events| {
+        ctx.run(RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960., 600.))),
+            events, ..Default::default()
+        }, |ctx| {
+            open = dialog.render(ctx, &mut None);
+        })
+    };
+    paint(vec![]);
+    assert!(paint(vec![]).shapes.iter().any(|shape| matches!(&shape.shape,
+        Shape::Text(text) if text.galley.job.text == "导出 JSON 报告")));
+    paint(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true,
+        repeat: false, modifiers: Modifiers::NONE }]);
+    assert!(!open);
+}
+
 struct DaspPreview {
     path: PathBuf,
     import: vna_formats::dasp::Import,
     rows: Vec<(bool, Option<String>)>,
+    error: Option<String>,
 }
 
 impl DaspPreview {
     fn new(path: PathBuf, import: vna_formats::dasp::Import, session: &SessionConfig) -> Self {
+        let targets = dasp_targets(session);
         let rows = import.channels.iter().map(|channel| {
             let target = channel.index.checked_sub(1).and_then(|index| {
-                session.ai_channels.iter()
-                    .find(|target| vna_formats::dasp::channel_index(&target.name) == Some(index))
-                    .map(|target| target.name.clone())
-            });
-            (true, target)
+                targets.iter().find(|&&(number, _)| number == index)
+            }).or_else(|| targets.first());
+            (true, target.map(|(_, name)| (*name).to_owned()))
         }).collect();
-        Self { path, import, rows }
+        Self { path, import, rows, error: None }
     }
 
     fn apply(&self, session: &SessionConfig) -> vna_core::Result<(SessionConfig, usize)> {
@@ -392,6 +473,14 @@ impl DaspPreview {
     }
 }
 
+fn dasp_targets(session: &SessionConfig) -> Vec<(usize, &str)> {
+    let mut targets: Vec<_> = session.ai_channels.iter().filter_map(|channel| {
+        Some((vna_formats::dasp::channel_index(&channel.name)?, channel.name.as_str()))
+    }).collect();
+    targets.sort_unstable_by_key(|&(number, _)| number);
+    targets
+}
+
 impl Default for AcquisitionViewState {
     fn default() -> Self {
         Self {
@@ -403,21 +492,94 @@ impl Default for AcquisitionViewState {
 }
 
 impl AcquisitionViewState {
-    pub(crate) fn choose_dasp(&mut self, session: &SessionConfig, status: &mut Option<String>) -> bool {
+    pub(crate) fn choose_dasp(&mut self, session: &SessionConfig, status: &mut Option<String>) {
         let Some(path) = dialogs::open_file("导入 DASP 通道参数", &[("DASP 参数 (*.ini;*.par)", "*.ini;*.par")]) else {
-            return false;
+            return;
         };
         match vna_formats::dasp::load_channels(&path) {
-            Ok(import) => {
-                self.dasp_preview = Some(DaspPreview::new(path, import, session));
-                self.tab = AcqTab::DefaultsDasp;
-                true
-            }
-            Err(error) => {
-                *status = Some(format!("读取 DASP 失败：{error}"));
-                false
-            }
+            Ok(import) => self.dasp_preview = Some(DaspPreview::new(path, import, session)),
+            Err(error) => *status = Some(format!("读取 DASP 失败：{error}")),
         }
+    }
+
+    pub(crate) fn render_dasp_dialog(
+        &mut self, ctx: &egui::Context, session: &SessionConfig, idle: bool,
+        p: Palette, status: &mut Option<String>,
+    ) -> Option<SessionConfig> {
+        let preview = self.dasp_preview.as_mut()?;
+        let screen = ctx.screen_rect();
+        let id = egui::Id::new("dasp_import_preview");
+        crate::acquisition_setup::modal_backdrop(ctx, id);
+        let targets = dasp_targets(session);
+        let mut open = true;
+        let mut cancel = false;
+        let mut result = None;
+        egui::Window::new("导入 DASP 通道参数（预览）")
+            .id(id)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_width(720f32.min((screen.width() - 48.).max(260.)))
+            .collapsible(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(preview.path.display().to_string());
+                ui.add_enabled_ui(idle, |ui| {
+                    egui::ScrollArea::both().max_height((screen.height() - 175.).clamp(100., 265.)).show(ui, |ui| {
+                        egui::Grid::new("dasp_preview_grid").striped(true).show(ui, |ui| {
+                            for title in ["导入", "源通道", "标签 / 传感器", "原灵敏度", "EU/Volt", "单位", "目标通道"] {
+                                ui.strong(title);
+                            }
+                            ui.end_row();
+                            for (ch, (selected, target)) in preview.import.channels.iter().zip(&mut preview.rows) {
+                                ui.checkbox(selected, "");
+                                ui.label(format!("CH {}", ch.index));
+                                ui.label(&ch.label).on_hover_text(&ch.transducer);
+                                ui.label(format!("{} {}", ch.source_sensitivity, ch.voltage_unit));
+                                ui.label(format!("{:.10}", ch.eu_per_volt))
+                                    .on_hover_text(format!("Gain={}；External gain={}", ch.gain, ch.external_gain));
+                                ui.label(&ch.unit);
+                                let current = targets.iter().find(|(_, name)| target.as_deref() == Some(name))
+                                    .map_or_else(|| "请选择".into(), |(index, _)| format!("CH {}", index + 1));
+                                egui::ComboBox::from_id_source(("dasp_target", ch.index)).selected_text(current).show_ui(ui, |ui| {
+                                    for (index, name) in &targets {
+                                        ui.selectable_value(target, Some((*name).to_owned()), format!("CH {}", index + 1));
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                        });
+                    });
+                });
+                ui.label("仅导入标签、启用状态、单位与灵敏度。量程、耦合、IEPE 和零漂设置保留。");
+                if !preview.import.rejected.is_empty() {
+                    ui.collapsing("以下通道未导入", |ui| {
+                        for notice in &preview.import.rejected { ui.label(notice); }
+                    });
+                }
+                if let Some(error) = &preview.error {
+                    ui.colored_label(p.danger, error);
+                }
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(idle && preview.rows.iter().any(|(checked, _)| *checked),
+                        egui::Button::new("应用选中")).clicked()
+                    {
+                        match preview.apply(session) {
+                            Ok((mapped, count)) => {
+                                *status = Some(format!("已导入 {count} 个通道的传感器参数，硬件配置保持原值"));
+                                result = Some(mapped);
+                            }
+                            Err(error) => preview.error = Some(error.to_string()),
+                        }
+                    }
+                    cancel = ui.button("取消").clicked();
+                });
+            });
+        if !open || cancel || result.is_some()
+            || (!ctx.memory(|memory| memory.any_popup_open())
+                && ctx.input(|input| input.key_pressed(egui::Key::Escape)))
+        {
+            self.dasp_preview = None;
+        }
+        result
     }
 }
 
@@ -469,6 +631,40 @@ fn dasp_preview_keeps_explicit_targets_and_rejects_duplicates_atomically() {
     assert_eq!(mapped, expected);
     session.ai_channels.remove(0);
     assert!(preview.apply(&session).unwrap_err().to_string().contains("ai1"));
+
+    let solo = SessionConfig { ai_channels: vec![SessionConfig::default().ai_channels[0].clone()], ..Default::default() };
+    let import = Import { channels: vec![make_source(1), make_source(2)], rejected: vec![] };
+    let mut state = AcquisitionViewState {
+        dasp_preview: Some(DaspPreview::new("Channel.ini".into(), import, &solo)),
+        ..Default::default()
+    };
+    assert_eq!(state.dasp_preview.as_ref().unwrap().rows, [(true, Some("ai0".into())), (true, Some("ai0".into()))]);
+    assert!(state.dasp_preview.as_ref().unwrap().apply(&solo).is_err());
+    state.dasp_preview.as_mut().unwrap().rows[1].0 = false;
+
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, Vec2};
+    let ctx = egui::Context::default();
+    let mut action = None;
+    let mut status = None;
+    let mut frame = |events| {
+        ctx.run(RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960., 600.))),
+            events, ..Default::default()
+        }, |ctx| {
+            action = state.render_dasp_dialog(ctx, &solo, true, Palette::of(false), &mut status);
+        })
+    };
+    frame(vec![]);
+    let output = frame(vec![]);
+    let button = output.shapes.iter().find_map(|shape| match &shape.shape {
+        Shape::Text(text) if text.galley.job.text == "应用选中" => Some(text.pos + text.galley.size() * 0.5),
+        _ => None,
+    }).expect("DASP apply button fits in the preview dialog");
+    let pointer = |pressed| Event::PointerButton { pos: button, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    frame(vec![Event::PointerMoved(button), pointer(true)]);
+    frame(vec![pointer(false)]);
+    assert_eq!(action.unwrap().ai_channels[0].label, "Sensor 1");
+    assert!(state.dasp_preview.is_none());
 }
 
 pub fn render_acquisition_settings_page(
@@ -570,7 +766,7 @@ fn render_channels_tab(ui: &mut egui::Ui, session: &mut SessionConfig, usb: Opti
                         });
                     if let Some(ranges) = usb {
                         ui.label(if ch.coupling == "bias" { "设备固定" } else { "—" });
-                        ui.label(usb_range_label(ranges.full_scale(ch)));
+                        ui.label(crate::channel_range::label(ranges.full_scale(ch)));
                     } else {
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut ch.iepe_enabled, "");
@@ -804,7 +1000,8 @@ fn render_excitation_record_tab(
                         .width(150.0)
                         .selected_text(&exc.mode)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut exc.mode, "sine".into(), "正弦波 (sine)");
+                            ui.selectable_value(&mut exc.mode, "external".into(), "外部 (external)");
+                            ui.selectable_value(&mut exc.mode, "tone".into(), "正弦波 (tone)");
                             ui.selectable_value(&mut exc.mode, "chirp".into(), "对数扫频 (chirp)");
                             ui.selectable_value(&mut exc.mode, "random".into(), "高斯随机 (random)");
                         });
@@ -952,56 +1149,6 @@ fn render_defaults_dasp_tab(
                 if ui.button("选择 DASP 通道文件…").clicked() {
                     state.choose_dasp(session, status_toast);
                 }
-                let mut close_preview = false;
-                if let Some(preview) = &mut state.dasp_preview {
-                    ui.add_space(6.0);
-                    ui.label(preview.path.file_name().and_then(|name| name.to_str()).unwrap_or("DASP"));
-                    egui::ScrollArea::both().max_height(220.0).show(ui, |ui| {
-                        egui::Grid::new("dasp_preview_grid").striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
-                            ui.strong("选");
-                            ui.strong("源通道");
-                            ui.strong("单位");
-                            ui.strong("有效 EU/V");
-                            ui.strong("目标通道");
-                            ui.end_row();
-                            for (ch, (selected, target)) in preview.import.channels.iter().zip(&mut preview.rows) {
-                                ui.checkbox(selected, "");
-                                ui.label(format!("CH {} {}", ch.index, ch.label)).on_hover_text(&ch.transducer);
-                                ui.label(&ch.unit);
-                                ui.label(crate::plot::format_eng(ch.eu_per_volt));
-                                let name = target.as_deref().unwrap_or("请选择").to_owned();
-                                egui::ComboBox::from_id_source(("dasp_target", ch.index)).selected_text(name).show_ui(ui, |ui| {
-                                    for channel in &session.ai_channels {
-                                        if vna_formats::dasp::channel_index(&channel.name).is_some() {
-                                            ui.selectable_value(target, Some(channel.name.clone()), &channel.name);
-                                        }
-                                    }
-                                });
-                                ui.end_row();
-                            }
-                        });
-                    });
-                    if !preview.import.rejected.is_empty() {
-                        ui.collapsing("未识别的通道参数", |ui| {
-                            for notice in &preview.import.rejected { ui.label(notice); }
-                        });
-                    }
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.add_enabled(preview.rows.iter().any(|(selected, _)| *selected), egui::Button::new("应用选中")).clicked() {
-                            match preview.apply(session) {
-                                Ok((mapped, count)) => {
-                                    *session = mapped;
-                                    *status_toast = Some(format!("已映射 {count} 个 DASP 通道，量程、耦合与 IEPE 保持原值"));
-                                    close_preview = true;
-                                }
-                                Err(error) => *status_toast = Some(error.to_string()),
-                            }
-                        }
-                        close_preview |= ui.button("取消").clicked();
-                    });
-                }
-                if close_preview { state.dasp_preview = None; }
             });
         });
     });

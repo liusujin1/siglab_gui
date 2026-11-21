@@ -23,6 +23,7 @@ pub struct Source {
     pub label: String,
     pub channels: BTreeMap<usize, String>,
     pub references: BTreeMap<usize, String>,
+    pub time_only: bool,
 }
 
 fn archive_group(curve: &WorkspaceCurve) -> Option<&str> {
@@ -33,11 +34,25 @@ fn channel_number(curve: &WorkspaceCurve, key: &str) -> Option<usize> {
     usize::try_from(curve.provenance.metadata.get(key)?.as_u64()?).ok()
 }
 
+fn has_spectrum(snapshot: &Snapshot, entry: &DatasetEntry) -> bool {
+    (0..entry.archived_channels().len()).any(|index| {
+        stored(snapshot, entry, TraceKind::Psd, index, None).is_some()
+            || stored(snapshot, entry, TraceKind::Autospectrum, index, None).is_some()
+    })
+}
+
+fn display_label(number: usize, fallback: &str, first_axis: Option<usize>) -> String {
+    first_axis.and_then(|first| number.checked_sub(first))
+        .and_then(|axis| ["X", "Y", "Z"].get(axis))
+        .map_or_else(|| {
+            if fallback.is_empty() { format!("Ch {number}") } else { fallback.into() }
+        }, |axis| (*axis).into())
+}
+
 pub fn sources(snapshot: &Snapshot, vibration: bool) -> Vec<Source> {
     let mut sources: Vec<_> = snapshot
         .datasets
         .iter()
-        .filter(|entry| vibration || entry.archived_channels().len() > 1)
         .map(|entry| {
             let channels: BTreeMap<_, _> = entry
                 .archived_channels()
@@ -60,6 +75,8 @@ pub fn sources(snapshot: &Snapshot, vibration: bool) -> Vec<Source> {
             Source {
                 key: SourceKey::Dataset(entry.id),
                 label,
+                time_only: vibration && entry.dataset.values.iter().any(|data| !data.is_empty())
+                    && !has_spectrum(snapshot, entry),
                 references: if vibration {
                     BTreeMap::new()
                 } else {
@@ -92,6 +109,7 @@ pub fn sources(snapshot: &Snapshot, vibration: bool) -> Vec<Source> {
             ),
             channels: BTreeMap::new(),
             references: BTreeMap::new(),
+            time_only: false,
         });
         let metadata = &curve.provenance.metadata;
         let name = |key| metadata.get(key).and_then(serde_json::Value::as_str);
@@ -132,9 +150,6 @@ pub fn reference_curves(
     data: &[WorkspaceCurve],
     levels: &[Level],
 ) -> Vec<(String, RealCurve)> {
-    if data.is_empty() {
-        return vec![];
-    }
     match trace {
         TraceKind::ThirdOctave => levels
             .iter()
@@ -262,6 +277,12 @@ fn source_unit<'a>(snapshot: &'a Snapshot, entry: &'a DatasetEntry, index: usize
         .unwrap_or("V")
 }
 
+fn legacy_engineering_gain(source: &WorkspaceCurve) -> Option<f64> {
+    source.provenance.metadata.get("legacy_display_si_scale")
+        .and_then(serde_json::Value::as_f64).filter(|scale| scale.is_finite() && *scale > 0.)
+        .map(f64::recip)
+}
+
 fn vibration_from_archive(
     source: &WorkspaceCurve,
     persisted: Option<f64>,
@@ -290,14 +311,17 @@ fn vibration_from_archive(
         return None;
     }
     let mut power = Vec::with_capacity(y.len());
-    let scale = gain * (base.scale.powi(2) / persisted.unwrap_or(1.));
+    // Original VNA analysis integrates the stored engineering values directly.
+    let legacy_gain = legacy_engineering_gain(source);
+    let unit_scale = legacy_gain.unwrap_or_else(|| base.scale.powi(2));
+    let scale = gain * (unit_scale / persisted.unwrap_or(1.));
     for (index, value) in y.iter().enumerate() {
         if index % 4096 == 0 && cancel.load(Ordering::Relaxed) {
             return None;
         }
         power.push(value.map_or(f64::NAN, |value| value * scale));
     }
-    let acceleration = units::acceleration_psd(&base, x, &power);
+    let acceleration = if legacy_gain.is_some() { power } else { units::acceleration_psd(&base, x, &power) };
     Some(ground::third_octave_velocity(x, &acceleration, bandwidth))
 }
 
@@ -313,7 +337,8 @@ fn stiffness_from_archive(source: &WorkspaceCurve, gain: f64) -> Option<RealCurv
     let input = unit("vna_reference_unit", "source_reference_unit")?;
     let output = unit("vna_response_unit", "source_response_unit")?;
     let missing = num_complex::Complex64::new(f64::NAN, f64::NAN);
-    let scale = gain * (output.scale / input.scale);
+    let legacy_gain = legacy_engineering_gain(source);
+    let scale = gain * legacy_gain.unwrap_or(output.scale / input.scale);
     let bins: Vec<_> = match &source.data {
         CurveData::Complex { y, .. } => y
             .iter()
@@ -324,7 +349,11 @@ fn stiffness_from_archive(source: &WorkspaceCurve, gain: f64) -> Option<RealCurv
             .map(|value| value.map_or(missing, |value| (scale * value).into()))
             .collect(),
     };
-    Some(units::stiffness(&output, &input, source.data.axis(), &bins))
+    Some(if legacy_gain.is_some() {
+        ground::dynamic_stiffness(source.data.axis(), &bins, 1., 1.)
+    } else {
+        units::stiffness(&output, &input, source.data.axis(), &bins)
+    })
 }
 
 fn append_ascii(
@@ -404,6 +433,9 @@ fn append_ascii(
             let name = Path::new(group)
                 .file_name()
                 .map_or(group.into(), |name| name.to_string_lossy());
+            let fallback = source.provenance.metadata.get("floor_ascii_response_label")
+                .and_then(serde_json::Value::as_str).unwrap_or(&source.name);
+            let label = display_label(channel, fallback, Some(if input == TraceKind::Psd { 1 } else { 2 }));
             push_curve(
                 report,
                 WorkspaceCurve {
@@ -421,6 +453,7 @@ fn append_ascii(
                         description: "地面振动 ASCII 存档".into(),
                         source_files: source.provenance.source_files.clone(),
                         parent_ids: vec![source.id],
+                        metadata: BTreeMap::from([("foundation_display_label".into(), label.into())]),
                         ..Default::default()
                     },
                 },
@@ -510,6 +543,9 @@ pub fn calculate(
             cancel,
         )?;
     }
+    let vibration_is_time_only = vibration.is_some_and(|entry| {
+        entry.dataset.values.iter().any(|data| !data.is_empty()) && !has_spectrum(snapshot, entry)
+    });
     let push = |report: &mut Report,
                 entry: &DatasetEntry,
                 channel,
@@ -520,11 +556,12 @@ pub fn calculate(
                 parent,
                 options: &AnalysisOptions| {
         let has_values = data.y.iter().any(|value| value.is_finite());
-        push_curve(
-            report,
-            derived(entry, channel, trace, unit, data, origin, parent, options),
-            has_values,
-        );
+        let mut curve = derived(entry, channel, trace, unit, data, origin, parent, options);
+        let name = entry.channel_label(&entry.archived_channels()[channel]);
+        let first_axis = (trace != TraceKind::ThirdOctave || !vibration_is_time_only).then_some(2);
+        let label = display_label(channel + 1, name, first_axis);
+        curve.provenance.metadata.insert("foundation_display_label".into(), label.into());
+        push_curve(report, curve, has_values);
     };
     let vibration_gains = vibration.map(ArchivedGains::new);
     for (vibration, &channel) in vibration.into_iter().flat_map(|entry| {
@@ -535,20 +572,23 @@ pub fn calculate(
     }) {
         stop()?;
         let gain = |source: &WorkspaceCurve| vibration_gains.as_ref().map_or(1., |gains| gains.curve(source));
-        let archive = stored(snapshot, vibration, TraceKind::Psd, channel, None)
+        let read_autospectrum = || {
+            let source = stored(snapshot, vibration, TraceKind::Autospectrum, channel, None)?;
+            let metadata = &source.provenance.metadata;
+            let bandwidth = metadata.get("archived_power_rbw_hz")
+                .or_else(|| metadata.get("stored_rbw_hz"))?.as_f64()?;
+            vibration_from_archive(source, Some(bandwidth), gain(source), cancel)
+                .map(|curve| (source.id, curve))
+        };
+        let read_density = || stored(snapshot, vibration, TraceKind::Psd, channel, None)
             .and_then(|source| {
                 vibration_from_archive(source, None, gain(source), cancel).map(|curve| (source.id, curve))
-            })
-            .or_else(|| {
-                let source = stored(snapshot, vibration, TraceKind::Autospectrum, channel, None)?;
-                let metadata = &source.provenance.metadata;
-                let bandwidth = metadata
-                    .get("archived_power_rbw_hz")
-                    .or_else(|| metadata.get("stored_rbw_hz"))?
-                    .as_f64()?;
-                vibration_from_archive(source, Some(bandwidth), gain(source), cancel)
-                    .map(|curve| (source.id, curve))
             });
+        let archive = if vibration.vna_curves.is_empty() {
+            read_density().or_else(read_autospectrum)
+        } else {
+            read_autospectrum().or_else(read_density)
+        };
         let offline = vibration.analysis.as_ref().zip(sampled_position(vibration, channel));
         let (parent, curve) = match (archive, offline) {
             (Some((id, curve)), _) => (Some(id), curve),

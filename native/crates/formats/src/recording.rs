@@ -236,6 +236,9 @@ impl Drop for RecordingWriter {
 }
 
 enum SegmentReader { Binary(BufReader<File>), Text(crate::recording_text::TextReader) }
+#[path = "recording_range.rs"]
+mod range;
+
 pub struct RecordingReader {
     pub session: SessionConfig,
     pub channels: Vec<String>,
@@ -409,6 +412,7 @@ impl RecordingReader {
             ("recording_sample_start".into(),json!(start)),
             ("recording_sample_end".into(),json!(start+count)),
             ("recording_source_sample_start".into(),json!(self.sample_origin+start)),
+            ("recording_binary".into(),json!(!self.segments.is_empty() && self.segments.iter().all(|segment| segment.2))),
             ("time_origin_seconds".into(),json!((self.sample_origin+start) as f64/self.sample_rate)),
             ("total_samples".into(),json!(self.total_samples)),
             ("partial_preview".into(),json!(start!=0||count!=self.total_samples)),
@@ -506,6 +510,25 @@ pub fn load_recording_range(path:&Path,start:u64,end:u64,cancel:&AtomicBool,
     dataset.metadata.insert("recording_explicit_range".into(), true.into());
     Ok(dataset)
 }
+
+pub fn sample_range_from_seconds(
+    dataset: &Dataset, seconds: [Option<f64>; 2],
+) -> Result<std::ops::Range<u64>> {
+    let metadata = &dataset.metadata;
+    let total = metadata.get("total_samples").and_then(Value::as_u64)
+        .ok_or_else(|| Error::Invalid("连续记录缺少总样本数".into()))?;
+    let start = metadata.get("recording_sample_start").and_then(Value::as_u64).unwrap_or(0);
+    let absolute = metadata.get("recording_source_sample_start").and_then(Value::as_u64).unwrap_or(start);
+    let binary = metadata.get("recording_binary").and_then(Value::as_bool).unwrap_or(false);
+    if !dataset.sample_rate.is_finite() || dataset.sample_rate <= 0.
+        || seconds.iter().flatten().any(|value| !value.is_finite())
+        || matches!(seconds, [Some(start), Some(end)] if start > end)
+    {
+        return Err(Error::Invalid("记录时间区间无效".into()));
+    }
+    Ok(range::sample_range(total, absolute.saturating_sub(start), dataset.sample_rate, binary, seconds))
+}
+
 fn load_range(mut reader:RecordingReader,start:u64,end:u64,cancel:&AtomicBool,
     progress:&mut impl FnMut(u64,u64))->Result<Dataset> {
     let end=end.min(reader.total_samples);

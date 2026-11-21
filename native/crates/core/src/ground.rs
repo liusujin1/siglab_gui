@@ -16,7 +16,7 @@ impl Quantity {
             Self::Displacement => "um", Self::Force => "N",Self::Original=>"" }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RealCurve {
     pub x: Vec<f64>,
     pub y: Vec<f64>,

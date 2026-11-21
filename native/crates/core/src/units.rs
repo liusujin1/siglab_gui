@@ -43,6 +43,27 @@ pub fn squared(unit:&str)->String{
 }
 pub fn density(unit:&str)->String{format!("{}/Hz",squared(unit))}
 
+pub fn format_significant(value: f64, precision: usize) -> String {
+    let precision = precision.max(1);
+    let scientific = format!("{value:.decimals$e}", decimals = precision - 1);
+    let Some((mantissa, exponent)) = scientific.split_once('e') else { return scientific.to_lowercase() };
+    let Ok(exponent) = exponent.parse::<i32>() else { return scientific };
+    if exponent < -4 || exponent >= precision as i32 {
+        format!("{}e{exponent:+03}", strip_decimal_padding(mantissa))
+    } else {
+        let decimals = (precision as i32 - 1 - exponent).max(0) as usize;
+        strip_decimal_padding(&format!("{value:.decimals$}")).to_owned()
+    }
+}
+
+fn strip_decimal_padding(value: &str) -> &str {
+    if value.contains('.') {
+        value.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        value
+    }
+}
+
 pub fn density_base(unit: &str) -> Option<String> {
     let normalized = unit.trim().replace('²', "^2").replace(' ', "");
     let base = normalized.strip_suffix("/Hz").or_else(|| normalized.strip_suffix("/hz"))?

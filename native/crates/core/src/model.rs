@@ -342,6 +342,14 @@ pub struct Dataset {
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
 impl Dataset {
+    pub fn time_origin_seconds(&self) -> f64 {
+        self.metadata.get("time_origin_seconds").and_then(serde_json::Value::as_f64)
+            .unwrap_or_else(|| {
+                self.metadata.get("recording_sample_start").and_then(serde_json::Value::as_u64)
+                    .map_or(0., |index| index as f64 / self.sample_rate)
+            })
+    }
+
     pub fn frame(&self, index: u64, start: usize, count: usize) -> Result<Frame> {
         if count<2{return Err(Error::Invalid("Analysis frames require at least two samples".into()));}
         self.packet(index,start,count)

@@ -48,6 +48,7 @@ pub(super) fn document(snapshot: &Snapshot, display: Display,
         workspace_lower:snapshot.workspace_lower.clone(),
         workspace_third:snapshot.workspace_third.clone(),
         last_derivation_ids:snapshot.last_derivation_ids.clone(),
+        derivation_psd: snapshot.derivation_psd.clone(),
         log_upper:snapshot.log_upper.as_ref().map(|p|LogSelection{source:p.source.clone(),options:p.options.clone()}),
         log_lower:snapshot.log_lower.as_ref().map(|p|LogSelection{source:p.source.clone(),options:p.options.clone()}),
         log_third:snapshot.log_third.as_ref().map(|p|LogSelection{source:p.source.clone(),options:p.options.clone()}),
@@ -60,18 +61,25 @@ impl Snapshot {
     pub(crate) fn modal_results_for(&self, draft: &project::ModalDraft) -> project::ModalResults {
         let (identification, candidates) = draft.fingerprints(
             self.modal_result.is_some() || self.modal_local.is_some(),
-            self.modal_candidates.as_ref().is_some_and(|value| !value.stale));
+            !draft.candidates_stale && self.modal_candidates.as_ref().is_some_and(|value| !value.stale));
         let matching = |result: &vna_core::modal::Input| identification.as_ref() == Some(&result.fingerprint);
         project::ModalResults {
             identified: self.modal_input.as_deref().zip(self.modal_result.as_deref())
                 .filter(|(input, _)| matching(input))
-                .map(|(input, result)| vna_formats::modal::Identified { input: input.clone(), result: result.clone() }),
+                .map(|(input, result)| {
+                    let mut result = result.clone();
+                    result.historical |= draft.fit_stale;
+                    vna_formats::modal::Identified { input: input.clone(), result }
+                }),
             local: self.modal_local_input.as_deref().zip(self.modal_local.as_deref())
-                .filter(|(input, result)| matching(input) && draft.local_frequency_hz.map_or(true, |frequency|
+                .filter(|(input, result)| !draft.local_stale && matching(input) && draft.local_frequency_hz.map_or(true, |frequency|
                     result.target_frequency_hz.is_some_and(|target| (frequency - target).abs() <= 1e-10 * frequency.max(1.))))
                 .map(|(input, result)| vna_formats::modal::Local { input: input.clone(), result: result.clone() }),
-            candidates: self.modal_candidates.as_deref()
-                .filter(|result| result.stale || candidates.as_ref() == Some(&result.fingerprint)).cloned(),
+            candidates: self.modal_candidates.as_deref().map(|result| {
+                let mut result = result.clone();
+                result.stale |= draft.candidates_stale || candidates.as_ref() != Some(&result.fingerprint);
+                result
+            }),
         }
     }
 }
@@ -157,6 +165,7 @@ pub(super) fn restore(document: Document, state:&Arc<Mutex<Snapshot>>,
     candidate.workspace_lower=document.workspace_lower;
     candidate.workspace_third=document.workspace_third;
     candidate.last_derivation_ids=document.last_derivation_ids;
+    candidate.derivation_psd=document.derivation_psd;
     candidate.log_upper=restore_log(document.log_upper,&candidate.workspace,&cancel)?;
     candidate.log_lower=restore_log(document.log_lower,&candidate.workspace,&cancel)?;
     candidate.log_third=restore_log(document.log_third,&candidate.workspace,&cancel)?;

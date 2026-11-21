@@ -1,17 +1,28 @@
 use crate::Product;
-use std::{collections::VecDeque, path::{Path, PathBuf},
+use std::{collections::{BTreeMap, VecDeque}, path::{Path, PathBuf},
     process::{Child, ChildStdin, Command as ProcessCommand, Stdio},
     sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex}, time::{Duration, Instant}};
 use vna_core::{dsp::Processor, protocol::{self, Command, Device, Event},
     analysis::{self, AnalysisOptions, AnalysisResult},
+    workspace::batch::BatchStep,
     trigger::TriggerBuffer, Dataset, Error, Frame, Measurement, Result, SessionConfig};
 use vna_formats::{project::{ProjectImport, TableEntry, MAX_STANDALONE_TABLE_CELLS, MAX_STANDALONE_TABLES}, recording::RecordingWriter};
 #[path = "project_runtime.rs"]
 mod project;
 #[path = "analysis_transfer.rs"]
 mod analysis_transfer;
+#[path = "selected_transfer.rs"]
+mod selected_transfer;
+pub use selected_transfer::{SelectedTransferInput, SelectedTransferSpectrum};
 #[path = "source_refresh.rs"]
 mod source_refresh;
+#[path = "load_results.rs"]
+mod load_results;
+pub use load_results::{LoadOutcome, LoadReport};
+#[path = "mimo_dataset.rs"]
+mod mimo_dataset;
+#[path = "modal_session_runtime.rs"]
+mod modal_session;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode { Instant, Average, Record }
@@ -31,6 +42,13 @@ pub enum WorkspaceRequest{
     AddDatasetCurve { dataset: u64, source: DatasetCurveSource },
     AddCurves(Vec<vna_core::workspace::WorkspaceCurve>),
     Execute(vna_core::workspace::Command),
+    RunBatch(vna_core::workspace::BatchDerivation),
+    EditDbProfile {
+        id: u64,
+        control: Option<vna_core::ground::RealCurve>,
+        expected: Arc<vna_core::workspace::Document>,
+        committed: mpsc::Sender<()>,
+    },
     Open{path:PathBuf},
     OpenRecipe { path: PathBuf },
     Save{path:PathBuf},
@@ -46,26 +64,71 @@ pub enum MimoRequest {
         title: String, input_units: Vec<String>, output_units: Vec<String>,
         ids: Vec<u64>, path: vna_core::curves::Direction, options: vna_core::mimo::EstimateOptions,
     },
+    AssembleAndEvaluate {
+        assembly: MimoAssembly, target: MimoTarget, direction: vna_core::coupling::Direction, floor: f64,
+    },
     Evaluate { target:MimoTarget, direction:vna_core::coupling::Direction, floor:f64 },
     Synthesize { group: vna_core::coupling::MatrixGroup, sample_rate: f64, count: usize, seed: u64 },
     Open { path:PathBuf },
     Save { path:PathBuf },
     SaveResult { path:PathBuf },
+    ExportPsd {
+        path: PathBuf, group: vna_core::coupling::MatrixGroup, axis: usize,
+        display: crate::mimo_display::MimoDisplay,
+    },
 }
+pub struct MimoAssembly {
+    pub title: String,
+    pub input_units: Vec<String>,
+    pub output_units: Vec<String>,
+    pub ids: Vec<u64>,
+    pub path: vna_core::curves::Direction,
+    pub options: vna_core::mimo::EstimateOptions,
+}
+
+impl MimoAssembly {
+    fn build(
+        self, workspace: &vna_core::workspace::Workspace, cancel: &AtomicBool,
+        progress: &mut impl FnMut(usize, usize),
+    ) -> Result<vna_core::coupling::Model> {
+        let curves = self.ids.iter().map(|id| workspace.curve(*id)).collect::<Result<Vec<_>>>()?;
+        vna_core::coupling::from_transfer_curves(
+            self.title, self.input_units, self.output_units, &curves, self.path, self.options, cancel, progress,
+        )
+    }
+}
+
 pub enum MimoTarget {
     Channels(Vec<usize>),
     Psd(Vec<MimoPsdSource>),
+    ImportedPsd { sources: Vec<MimoPsdSource>, settings: MimoDatasetPsd },
     ArchivedChannels(Vec<usize>),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MimoPsdSource {
     Workspace(u64),
+    Dataset { id: u64, channel: usize },
     Vc(vna_core::vc::Level),
+}
+#[derive(Clone)]
+pub struct MimoDatasetPsd {
+    pub scale: f64,
+    pub from_time: bool,
+    pub block_size: usize,
+    pub filter: vna_core::filter::FilterConfig,
+    pub time_window_seconds: Option<[Option<f64>; 2]>,
 }
 impl MimoTarget {
     pub fn workspace_psd(ids: Vec<u64>) -> Self {
         Self::Psd(ids.into_iter().map(MimoPsdSource::Workspace).collect())
     }
+}
+
+pub fn mimo_dataset_psd_unit(
+    snapshot: &Snapshot, entry: &DatasetEntry, channel: usize, model_unit: &str, from_time: bool,
+) -> Option<String> {
+    let unit = mimo_dataset::source_unit(snapshot, entry, channel, from_time)?;
+    mimo_dataset::matches_unit(&unit, model_unit).then_some(unit)
 }
 #[derive(Clone)]
 pub struct LogPlot {
@@ -119,30 +182,28 @@ impl DatasetEntry {
     }
 }
 #[derive(Clone)]
-pub struct LoadOutcome {
-    pub path: PathBuf,
-    pub result: std::result::Result<(), String>,
+pub struct BatchRow {
+    pub label: String,
+    pub status: BatchStep,
 }
 
-#[derive(Clone, Default)]
-pub struct LoadReport {
-    pub total: usize,
-    pub outcomes: Vec<LoadOutcome>,
+#[derive(Clone)]
+pub struct BatchReport {
+    pub rows: Vec<BatchRow>,
     pub finished: bool,
-    pub refreshing: bool,
+    pub cancel_requested: bool,
 }
 
-impl LoadReport {
-    pub fn summary(&self) -> String {
-        let successes = self.outcomes.iter().filter(|item| item.result.is_ok()).count();
-        let failures = self.outcomes.len() - successes;
-        let remaining = self.total - self.outcomes.len();
-        let action = if self.refreshing { "刷新数据" } else { "批量导入" };
-        if self.finished {
-            format!("{action}完成 · 成功 {successes} · 失败 {failures} · 跳过 {remaining}")
-        } else {
-            format!("正在{action} {}/{}", self.outcomes.len() + 1, self.total)
-        }
+impl BatchReport {
+    pub fn can_cancel(&self) -> bool {
+        self.rows.len() > 1 && !self.finished && !self.cancel_requested
+    }
+
+    fn summary(&self) -> String {
+        let finished = self.rows.iter().filter(|row| matches!(row.status, BatchStep::Complete | BatchStep::Warning(_))).count();
+        let failed = self.rows.iter().filter(|row| matches!(row.status, BatchStep::Failed(_))).count();
+        let cancelled = self.rows.iter().filter(|row| row.status == BatchStep::Cancelled).count();
+        format!("换算结束 · 完成 {finished} · 失败 {failed} · 取消 {cancelled}")
     }
 }
 
@@ -180,14 +241,20 @@ pub struct Snapshot {
     next_dataset_id:u64,
     next_table_id: u64,
     pub analysis: Option<Arc<AnalysisResult>>,
+    selected_transfer: Option<Arc<selected_transfer::SelectedTransfer>>,
     pub imported:Option<Arc<vna_formats::external_import::Imported>>,
     pub import_preview:Option<Arc<vna_formats::tables::Table>>,
     pub import_preview_source:Option<PathBuf>,
     pub import_sheets:Vec<String>,
     pub workspace:Arc<vna_core::workspace::Document>,
+    pub workspace_generation: u64,
     pub workspace_can_undo:bool,
     pub workspace_can_redo:bool,
     pub last_derivation_ids: Vec<u64>,
+    pub derivation_report: Option<Arc<BatchReport>>,
+    calculated_batch: Option<Arc<crate::workspace_export::CalculatedBatch>>,
+    pub derivation_psd: Arc<std::collections::BTreeMap<u64, vna_core::workspace::DerivationPsdBasis>>,
+    pub workspace_result_plot: Option<Arc<crate::workspace_display::Preview>>,
     pub restored_derivation_recipe: Option<Arc<vna_formats::workspace::DerivationRecipe>>,
     pub workspace_upper:Vec<u64>,
     pub workspace_lower:Vec<u64>,
@@ -195,8 +262,10 @@ pub struct Snapshot {
     pub log_upper:Option<Arc<LogPlot>>,
     pub log_lower:Option<Arc<LogPlot>>,
     pub log_third:Option<Arc<LogPlot>>,
+    pub log_page: Option<Arc<crate::host_logs::Plot>>,
     pub mimo_model:Option<Arc<vna_core::coupling::Model>>,
     pub mimo_result:Option<Arc<vna_core::coupling::Evaluation>>,
+    pub mimo_plot:Option<Arc<crate::mimo_display::PlotData>>,
     pub foundation_report: Option<Arc<crate::foundation::Report>>,
     pub modal_input:Option<Arc<vna_core::modal::Input>>,
     pub modal_result:Option<Arc<vna_core::modal::Identification>>,
@@ -233,14 +302,16 @@ impl Default for Snapshot {
             measurement: None, frame: None, dataset: None,datasets:vec![],load_report:None,active_dataset:None,project_display:None,
             project_modal_draft: None, next_dataset_id:1,
             tables: Vec::new(), active_table: None, next_table_id: 1,
-            analysis: None,imported:None,
+            analysis: None, selected_transfer: None, imported:None,
             import_preview:None,import_preview_source:None,import_sheets:vec![],
             workspace:Arc::new(vna_core::workspace::Document::default()),workspace_can_undo:false,workspace_can_redo:false,
-            last_derivation_ids: Vec::new(),
+            workspace_generation: 0,
+            last_derivation_ids: Vec::new(), derivation_report: None, calculated_batch: None,
+            derivation_psd: Default::default(), workspace_result_plot: None,
             restored_derivation_recipe: None,
             workspace_upper:vec![],workspace_lower:vec![],workspace_third:vec![],
-            log_upper:None,log_lower:None,log_third:None,
-            mimo_model:None,mimo_result:None,modal_input:None,modal_result:None,
+            log_upper:None,log_lower:None,log_third:None,log_page:None,
+            mimo_model:None,mimo_result:None,mimo_plot:None,modal_input:None,modal_result:None,
             foundation_report:None,
             modal_candidates:None,modal_local_input:None,modal_local:None,modal_document:None,
             devices: vec![], last_hardware_connection: None, backend: "simulated".into(), restored_acquisition_default: None,
@@ -255,6 +326,10 @@ impl Default for Snapshot {
 type PlotAssignments = ([Vec<u64>; 3], [Option<Arc<LogPlot>>; 3]);
 
 impl Snapshot {
+    pub fn fresh_derivation(&self) -> Option<&vna_core::workspace::BatchDerivation> {
+        self.calculated_batch.as_ref()?.current(self)
+    }
+
     pub fn plot_curves(&self, slot: PlotSlot) -> &Vec<u64> {
         match slot {
             PlotSlot::Upper => &self.workspace_upper,
@@ -269,6 +344,16 @@ impl Snapshot {
             PlotSlot::Lower => &self.log_lower,
             PlotSlot::Third => &self.log_third,
         }.as_ref()
+    }
+
+    fn set_workspace_plot(&mut self, slot: PlotSlot, ids: Vec<u64>) {
+        let (selected, log) = match slot {
+            PlotSlot::Upper => (&mut self.workspace_upper, &mut self.log_upper),
+            PlotSlot::Lower => (&mut self.workspace_lower, &mut self.log_lower),
+            PlotSlot::Third => (&mut self.workspace_third, &mut self.log_third),
+        };
+        *selected = ids;
+        *log = None;
     }
 
     fn clear_plot_assignments(&mut self) {
@@ -321,6 +406,8 @@ pub enum Request {
     ReceiveAnalysis,
     OpenInAnalysis { display: vna_formats::project::Display, notes: String },
     LoadMany { paths: Vec<PathBuf> },
+    LoadHostFiles { paths: Vec<PathBuf> },
+    LoadModalFiles { files: crate::modal_inputs::FilesToLoad },
     SelectDataset {id:u64},
     RemoveDataset {id:u64},
     SelectTable { id: u64 },
@@ -333,6 +420,8 @@ pub enum Request {
     ExportImportedTable {path:PathBuf},
     LoadSession { path: PathBuf },
     Analyze { options: AnalysisOptions },
+    AnalyzeSelection { jobs: Vec<(u64, AnalysisOptions)> },
+    CalculateSelectedTransfer { input: SelectedTransferInput },
     EditAnalysisChannel { id: u64, channel: String, alias: String, options: Option<AnalysisOptions> },
     ApplyIdeFactors { ids: Vec<u64>, factors: [Option<f64>; 4] },
     Save { path: PathBuf, vna_display: Option<vna_formats::legacy_vna::LegacyDisplay>, notes: Option<String> },
@@ -340,8 +429,31 @@ pub enum Request {
     SetNotes { notes: String },
     ApplyTestReadme { vna: PathBuf, readme: vna_formats::text::ConditionReadme },
     Workspace(WorkspaceRequest),
+    CancelDerivationBatch,
+    PreviewWorkspaceResult {
+        expected: Arc<vna_core::workspace::Document>,
+        ids: Vec<u64>,
+        options: crate::workspace_display::Options,
+    },
+    PrepareDerivationExport {
+        expected: Arc<vna_core::workspace::Document>,
+        mode: vna_core::workspace::PsdResult,
+        template: String,
+        ready: mpsc::Sender<crate::workspace_export::Prepared>,
+    },
+    ExportDerivation {
+        directory: PathBuf,
+        prepared: crate::workspace_export::Prepared,
+    },
     PlotLog {source:String,options:vna_core::logs::Options,slot:PlotSlot},
+    PlotLogPage { selections: Vec<crate::host_logs::Selection>, files: Vec<String>, hold: bool },
+    ClearLogPage,
     Mimo(MimoRequest),
+    PreviewMimo {
+        expected: Arc<vna_core::coupling::Evaluation>,
+        options: crate::mimo_display::PlotOptions,
+    },
+    ExportMimoPlot { path: PathBuf, plot: Arc<crate::mimo_display::PlotData> },
     Foundation(crate::foundation::Selection),
     LoadRecordingRange { path:PathBuf, start:u64, end:u64 },
     ExportRecording { source:PathBuf, target:PathBuf },
@@ -349,11 +461,12 @@ pub enum Request {
     RemoveModalModes { request: vna_core::modal::Request, expected: Arc<vna_core::modal::Identification>, rows: Vec<usize> },
     ModalCandidates { request:vna_core::modal::candidates::Request },
     ModalLocal { request:vna_core::modal::Request, frequency:f64 },
-    LoadModalSession { path:PathBuf },
+    LoadModalSession { path: PathBuf, previous_dataset_ids: Vec<u64> },
     SaveModalSession {
         path: PathBuf,
         draft: vna_formats::project::ModalDraft,
         lines: Vec<[String; 2]>,
+        source_paths: Vec<String>,
     },
     ExportModalShape {
         path: PathBuf,
@@ -638,6 +751,7 @@ fn fail(state: &Arc<Mutex<Snapshot>>, error: impl ToString) {
 struct OfflineTask {
     done: mpsc::Receiver<Result<()>>,
     cancel: Arc<AtomicBool>,
+    cancel_batch: Option<Arc<AtomicBool>>,
 }
 impl OfflineTask {
     fn spawn(operation: impl FnOnce(Arc<AtomicBool>) -> Result<()> + Send + 'static) -> Self {
@@ -645,7 +759,7 @@ impl OfflineTask {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         std::thread::spawn(move || { let _ = sender.send(operation(flag)); });
-        Self { done, cancel }
+        Self { done, cancel, cancel_batch: None }
     }
 }
 
@@ -818,15 +932,26 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                     }
                     Request::Load { path } => {
                         if host.is_some() || offline.is_some() { return Err(Error::Invalid("Stop the current task before opening data".into())); }
-                        update(&state, |view| { view.busy = true; view.error = None; view.status = "正在加载数据…".into(); });
+                        update(&state, |view| {
+                            view.busy = true;
+                            view.error = None;
+                            view.load_report = None;
+                            view.status = "正在加载数据…".into();
+                        });
                         let state = state.clone();let workspace=workspace.clone();
                         offline = Some(OfflineTask::spawn(move |cancel| {
-                            if product == Product::Analysis && path.is_dir() {
-                                update(&state, |view| { view.load_report = None; view.status = "正在读取数据目录…".into(); });
+                            let result = if product == Product::Analysis && path.is_dir() {
+                                update(&state, |view| view.status = "正在读取数据目录…".into());
                                 load_folder(&path, &state, &workspace, &cancel)
                             } else {
                                 load(&path, &state, &workspace, &cancel)
+                            };
+                            if product == Product::Analysis && state.lock().unwrap_or_else(|error| error.into_inner())
+                                .load_report.as_ref().map_or(true, |report| !report.finished)
+                            {
+                                report_single_load(path, &state, &cancel, &result);
                             }
+                            result
                         }));
                     }
                     Request::ReceiveAnalysis => {
@@ -856,15 +981,42 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                             Ok(())
                         }));
                     }
-                    Request::LoadMany { paths } => {
+                    Request::LoadMany { ref paths } | Request::LoadHostFiles { ref paths } => {
                         if host.is_some() || offline.is_some() {
                             return Err(Error::Invalid("请先停止当前任务".into()));
                         }
                         update(&state, |view| { view.busy = true; view.error = None; view.load_report = None; });
                         let state = state.clone();
                         let workspace = workspace.clone();
+                        let paths = paths.clone();
+                        let host_files = matches!(request, Request::LoadHostFiles { .. });
                         offline = Some(OfflineTask::spawn(move |cancel| {
-                            load_many(paths, &state, &workspace, &cancel)
+                            load_many(paths, &state, &workspace, &cancel, host_files)
+                        }));
+                    }
+                    Request::LoadModalFiles { files } => {
+                        if host.is_some() || offline.is_some() {
+                            return Err(Error::Invalid("请先停止当前任务".into()));
+                        }
+                        update(&state, |view| {
+                            view.busy = true;
+                            view.error = None;
+                            view.load_report = None;
+                            view.status = "正在加载模态文件…".into();
+                        });
+                        let state = state.clone();
+                        let workspace = workspace.clone();
+                        offline = Some(OfflineTask::spawn(move |cancel| {
+                            let paths = files.paths()?;
+                            let paths = {
+                                let view = state.lock().unwrap_or_else(|error| error.into_inner());
+                                crate::modal_inputs::new_modal_paths(paths, &view)
+                            };
+                            if paths.is_empty() {
+                                update(&state, |view| view.status = "所选模态文件已加载".into());
+                                return Ok(());
+                            }
+                            load_many(paths, &state, &workspace, &cancel, false)
                         }));
                     }
                     Request::SelectDataset{id}=>{
@@ -920,6 +1072,7 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                         update(&state, |view| {
                             view.datasets.clear();
                             view.tables.clear();
+                            view.log_page = None;
                             clear_data_selection(view);
                             view.project_display = None;
                             view.status = "已关闭全部数据源".into();
@@ -958,7 +1111,13 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                         if host.is_some()||offline.is_some(){return Err(Error::Invalid("请先停止当前任务".into()));}
                         update(&state,|view|{view.busy=true;view.error=None;view.status="正在导入表格…".into();});
                         let state=state.clone();let workspace=workspace.clone();
-                        offline=Some(OfflineTask::spawn(move|cancel|import_table(&path,&options,&state,&workspace,&cancel)));
+                        offline=Some(OfflineTask::spawn(move|cancel|{
+                            let result = import_table(&path,&options,&state,&workspace,&cancel);
+                            if product == Product::Analysis {
+                                report_single_load(path, &state, &cancel, &result);
+                            }
+                            result
+                        }));
                     }
                     Request::AdjustSdm{id,sampling}=>{
                         if host.is_some()||offline.is_some(){return Err(Error::Invalid("请先停止当前任务".into()));}
@@ -1041,6 +1200,74 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                                 view.analysis = Some(result);
                                 view.clear_plot_assignments();
                                 view.status = "离线计算完成".into();
+                            });
+                            Ok(())
+                        }));
+                    }
+                    Request::AnalyzeSelection { jobs } => {
+                        if product != Product::Analysis || host.is_some() || offline.is_some() {
+                            return Err(Error::Invalid("请先停止当前任务".into()));
+                        }
+                        let view = state.lock().unwrap_or_else(|e| e.into_inner());
+                        let jobs = jobs.into_iter().map(|(id, options)| {
+                            let entry = view.datasets.iter().find(|entry| entry.id == id)
+                                .ok_or_else(|| Error::Invalid("待计算的数据集已关闭".into()))?;
+                            Ok((entry.clone(), options))
+                        }).collect::<Result<Vec<_>>>()?;
+                        let mut cached: usize = view.datasets.iter()
+                            .flat_map(|entry| &entry.dataset.values).map(Vec::len).sum();
+                        drop(view);
+                        if jobs.is_empty() { return Ok(()); }
+                        update(&state, |view| { view.busy = true; view.error = None; view.status = "正在计算所选数据…".into(); });
+                        let state = state.clone();
+                        offline = Some(OfflineTask::spawn(move |cancel| {
+                            let mut results = Vec::with_capacity(jobs.len());
+                            for (mut entry, options) in jobs {
+                                let previous: usize = entry.dataset.values.iter().map(Vec::len).sum();
+                                reanalyze_selection(&mut entry, options, &state, &cancel)?;
+                                let current: usize = entry.dataset.values.iter().map(Vec::len).sum();
+                                cached = cached.saturating_sub(previous) + current;
+                                if cached > 16_000_000 {
+                                    return Err(Error::Invalid("所选记录区间超过当前工程容量".into()));
+                                }
+                                results.push(entry);
+                            }
+                            if cancel.load(Ordering::Relaxed) { return Ok(()); }
+                            update(&state, |view| {
+                                for entry in results {
+                                    if view.active_dataset == Some(entry.id) {
+                                        view.analysis.clone_from(&entry.analysis);
+                                        if !view.dataset.as_ref().is_some_and(|data| Arc::ptr_eq(data, &entry.dataset)) {
+                                            view.dataset = Some(entry.dataset.clone());
+                                            view.frame.clone_from(&entry.frame);
+                                            view.measurement.clone_from(&entry.measurement);
+                                            view.time = entry.frame.as_ref().map_or_else(Arc::default, |frame| Arc::new(frame.volts.clone()));
+                                            view.samples = entry.analysis.as_ref().map_or(0, |result| result.source_samples as u64);
+                                        }
+                                    }
+                                    if let Some(current) = view.datasets.iter_mut().find(|item| item.id == entry.id) {
+                                        *current = entry;
+                                    }
+                                }
+                                view.status = "所选数据计算完成".into();
+                            });
+                            Ok(())
+                        }));
+                    }
+                    Request::CalculateSelectedTransfer { input } => {
+                        if product != Product::Analysis || host.is_some() || offline.is_some()
+                            || state.lock().unwrap_or_else(|e| e.into_inner()).selected_transfer(&input).is_some()
+                        {
+                            return Ok(());
+                        }
+                        update(&state, |view| { view.busy = true; view.status = "正在计算配对传递率…".into(); });
+                        let state = state.clone();
+                        offline = Some(OfflineTask::spawn(move |cancel| {
+                            let spectrum = selected_transfer::calculate(&input, &cancel);
+                            let result = Arc::new(selected_transfer::SelectedTransfer { input, spectrum });
+                            update(&state, |view| {
+                                view.status = if result.spectrum.is_some() { "已计算配对传递率" } else { "已绘制各数据源的传递率" }.into();
+                                view.selected_transfer = Some(result);
                             });
                             Ok(())
                         }));
@@ -1130,7 +1357,7 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                             Ok(())
                         }));
                     }
-                    Request::PlotLog{source,mut options,slot}=>{
+                    Request::PlotLog { source, mut options, slot } => {
                         if host.is_some()||offline.is_some(){return Err(Error::Invalid("请先停止当前任务".into()));}
                         let document=state.lock().unwrap_or_else(|e|e.into_inner()).workspace.clone();
                         let definition=document.log_sources.get(&source).cloned().ok_or_else(||Error::Invalid("日志数据源不存在".into()))?;
@@ -1151,6 +1378,36 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                                 }
                                 view.status="日志曲线已绘制".into();
                             });Ok(())
+                        }));
+                    }
+                    Request::ClearLogPage => {
+                        if offline.is_none() {
+                            update(&state, |view| view.log_page = None);
+                        }
+                    }
+                    Request::PlotLogPage { selections, files, hold } => {
+                        if host.is_some() || offline.is_some() || files.is_empty() {
+                            return Err(Error::Invalid("当前无法绘制所选日志".into()));
+                        }
+                        let (document, held) = {
+                            let view = state.lock().unwrap_or_else(|error| error.into_inner());
+                            (Arc::clone(&view.workspace), view.log_page.clone().filter(|_| hold))
+                        };
+                        update(&state, |view| {
+                            view.busy = true;
+                            view.error = None;
+                            view.status = "正在准备日志曲线…".into();
+                        });
+                        let state = Arc::clone(&state);
+                        offline = Some(OfflineTask::spawn(move |cancel| {
+                            let plot = crate::host_logs::Plot::build(&document, selections, files, held.as_deref(), &cancel)?;
+                            if !cancel.load(Ordering::Relaxed) {
+                                update(&state, |view| {
+                                    view.status = format!("已绘制上位机数据曲线：{} 条", plot.curves.len());
+                                    view.log_page = Some(Arc::new(plot));
+                                });
+                            }
+                            Ok(())
                         }));
                     }
                     Request::Save { path, vna_display, notes } => {
@@ -1216,22 +1473,108 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                     }
                     Request::Workspace(request)=>{
                         if let WorkspaceRequest::ClearPlot{slot}=&request{
-                            update(&state,|view|match slot{
-                                PlotSlot::Upper=>{view.workspace_upper.clear();view.log_upper=None;},
-                                PlotSlot::Lower=>{view.workspace_lower.clear();view.log_lower=None;},
-                                PlotSlot::Third=>{view.workspace_third.clear();view.log_third=None;}
-                            });
+                            update(&state, |view| view.set_workspace_plot(*slot, Vec::new()));
                             return Ok(());
                         }
                         if host.is_some()||offline.is_some(){return Err(Error::Invalid("请先停止当前任务".into()));}
                         let snapshot = state.lock().unwrap_or_else(|error| error.into_inner()).clone();
+                        let batch_report = if let WorkspaceRequest::RunBatch(batch) = &request {
+                            Some(Arc::new(BatchReport {
+                                rows: batch.targets.iter().take(128).map(|id| BatchRow {
+                                    label: snapshot.workspace.curves.iter().find(|curve| curve.id == *id)
+                                        .map_or_else(|| format!("#{id}"), |curve| curve.name.clone()),
+                                    status: BatchStep::Waiting,
+                                }).collect(),
+                                finished: false, cancel_requested: false,
+                            }))
+                        } else { None };
+                        let cancel_batch = batch_report.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
                         update(&state,|view|{
                             view.busy=true;view.error=None;view.status="正在处理工作区…".into();
                             view.restored_derivation_recipe = None;
+                            if matches!(&request, WorkspaceRequest::Execute(vna_core::workspace::Command::DeriveBatch(_))) {
+                                view.calculated_batch = None;
+                            }
+                            if let Some(report) = batch_report {
+                                view.calculated_batch = None;
+                                view.derivation_report = Some(report);
+                            }
                         });
                         let workspace=workspace.clone();let state=state.clone();
-                        offline=Some(OfflineTask::spawn(move|cancel|{
-                            workspace_operation(request,&workspace,&state,&snapshot,&cancel)
+                        let stop_after_target = cancel_batch.clone();
+                        let mut task = OfflineTask::spawn(move|cancel|{
+                            workspace_operation(request,&workspace,&state,&snapshot,&cancel,stop_after_target.as_deref())
+                        });
+                        task.cancel_batch = cancel_batch;
+                        offline = Some(task);
+                    }
+                    Request::CancelDerivationBatch => {
+                        let Some(cancel_batch) = offline.as_ref().and_then(|task| task.cancel_batch.as_ref()) else { return Ok(()) };
+                        update(&state, |view| {
+                            if let Some(report) = view.derivation_report.as_mut().filter(|report| report.can_cancel()) {
+                                cancel_batch.store(true, Ordering::Relaxed);
+                                Arc::make_mut(report).cancel_requested = true;
+                                view.status = "将在当前目标完成后取消剩余任务".into();
+                            }
+                        });
+                    }
+                    Request::PreviewWorkspaceResult { expected, ids, options } => {
+                        if host.is_some() || offline.is_some() || ids.len() > 1024 { return Ok(()); }
+                        let snapshot = state.lock().unwrap_or_else(|error| error.into_inner());
+                        if !Arc::ptr_eq(&snapshot.workspace, &expected) { return Ok(()); }
+                        let bases = snapshot.derivation_psd.clone();
+                        let datasets = if options.mode == vna_core::workspace::PsdResult::ApproximateTime {
+                            snapshot.datasets.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        drop(snapshot);
+                        update(&state, |view| { view.busy = true; view.error = None; });
+                        let state = state.clone();
+                        offline = Some(OfflineTask::spawn(move |cancel| {
+                            if let Some(plot) = crate::workspace_display::Preview::build(&expected, &bases, &datasets, ids, options, &cancel) {
+                                update(&state, |view| {
+                                    view.workspace_result_plot = Some(Arc::new(plot));
+                                });
+                            }
+                            Ok(())
+                        }));
+                    }
+                    Request::PrepareDerivationExport { expected, mode, template, ready } => {
+                        if host.is_some() || offline.is_some() { return Err(Error::Invalid("请先停止当前任务".into())); }
+                        let snapshot = state.lock().unwrap_or_else(|error| error.into_inner()).clone();
+                        if !Arc::ptr_eq(&snapshot.workspace, &expected) {
+                            return Err(crate::workspace_export::stale());
+                        }
+                        update(&state, |view| {
+                            view.busy = true; view.error = None; view.status = "正在准备批量导出…".into();
+                        });
+                        let state = state.clone();
+                        offline = Some(OfflineTask::spawn(move |cancel| {
+                            if let Some(prepared) = crate::workspace_export::Prepared::build(&snapshot, mode, template, &cancel)? {
+                                let _ = ready.send(prepared);
+                                update(&state, |view| view.status = "请选择批量导出目录并确认".into());
+                            }
+                            Ok(())
+                        }));
+                    }
+                    Request::ExportDerivation { directory, prepared } => {
+                        if host.is_some() || offline.is_some() { return Err(Error::Invalid("请先停止当前任务".into())); }
+                        let snapshot = state.lock().unwrap_or_else(|error| error.into_inner());
+                        if !prepared.for_document(&snapshot.workspace) || snapshot.fresh_derivation().is_none() {
+                            return Err(crate::workspace_export::stale());
+                        }
+                        drop(snapshot);
+                        update(&state, |view| {
+                            view.busy = true; view.error = None; view.status = "正在导出换算结果…".into();
+                        });
+                        let state = state.clone();
+                        offline = Some(OfflineTask::spawn(move |cancel| {
+                            let count = prepared.write(&directory, &cancel, |count| {
+                                update(&state, |view| view.status = format!("已导出 {count} 条换算结果…"));
+                            })?;
+                            update(&state, |view| view.status = format!("已导出 {count} 条结果及 JSON 处理元数据"));
+                            Ok(())
                         }));
                     }
                     Request::Mimo(request)=>{
@@ -1240,6 +1583,55 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                         update(&state,|view|{view.busy=true;view.error=None;view.status="正在处理耦合模型…".into();});
                         let workspace=workspace.clone();let state=state.clone();
                         offline=Some(OfflineTask::spawn(move|cancel|mimo_operation(request,&workspace,&state,&snapshot,&cancel)));
+                    }
+                    Request::PreviewMimo { expected, options } => {
+                        if host.is_some() || offline.is_some() { return Err(Error::Invalid("请先停止当前任务".into())); }
+                        let snapshot = state.lock().unwrap_or_else(|error| error.into_inner());
+                        if !snapshot.mimo_result.as_ref().is_some_and(|result| Arc::ptr_eq(result, &expected)) {
+                            return Err(Error::Invalid("耦合结果已变化，请重新打开结果".into()));
+                        }
+                        let model = snapshot.mimo_model.clone()
+                            .ok_or_else(|| Error::Invalid("当前结果缺少耦合模型".into()))?;
+                        drop(snapshot);
+                        update(&state, |view| {
+                            view.busy = true;
+                            view.error = None;
+                            view.status = format!("正在生成 {} 曲线…", options.mode.title());
+                        });
+                        let state = state.clone();
+                        offline = Some(OfflineTask::spawn(move |cancel| {
+                            let plot = crate::mimo_display::PlotData::calculate(&model, &expected, options, &cancel)?;
+                            if !cancel.load(Ordering::Relaxed) {
+                                update(&state, |view| {
+                                    view.status = if plot.curves.is_empty() {
+                                        format!("当前结果没有可绘制的 {} 曲线", options.mode.title())
+                                    } else {
+                                        format!("已显示 {} · {} 条曲线", options.mode.title(), plot.curves.len())
+                                    };
+                                    view.mimo_plot = Some(Arc::new(plot));
+                                });
+                            }
+                            Ok(())
+                        }));
+                    }
+                    Request::ExportMimoPlot { path, plot } => {
+                        if host.is_some() || offline.is_some() { return Err(Error::Invalid("请先停止当前任务".into())); }
+                        let matches_result = state.lock().unwrap_or_else(|error| error.into_inner())
+                            .mimo_result.as_ref().is_some_and(|result| plot.belongs_to(result));
+                        if !matches_result {
+                            return Err(Error::Invalid("耦合结果已变化，请重新打开结果".into()));
+                        }
+                        update(&state, |view| {
+                            view.busy = true;
+                            view.error = None;
+                            view.status = "正在导出耦合结果曲线…".into();
+                        });
+                        let state = state.clone();
+                        offline = Some(OfflineTask::spawn(move |cancel| {
+                            crate::mimo_display::write(&path, &plot, &cancel)?;
+                            update(&state, |view| view.status = "当前耦合结果曲线已导出".into());
+                            Ok(())
+                        }));
                     }
                     Request::Foundation(selection) => {
                         if host.is_some() || offline.is_some() { return Err(Error::Invalid("请先停止当前任务".into())); }
@@ -1338,15 +1730,16 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                             Ok(())
                         }));
                     }
-                    Request::LoadModalSession{path}=>{
+                    Request::LoadModalSession { path, previous_dataset_ids } => {
                         if host.is_some()||offline.is_some(){return Err(Error::Invalid("请先停止当前任务".into()));}
                         update(&state,|view|{view.busy=true;view.error=None;view.status="正在恢复模态会话…".into();});
                         let state=state.clone();
+                        let workspace = workspace.clone();
                         offline=Some(OfflineTask::spawn(move|cancel|{
-                            load_modal_session(&path,&state,&cancel)
+                            modal_session::load(&path, &previous_dataset_ids, &state, &workspace, &cancel)
                         }));
                     }
-                    Request::SaveModalSession { path, draft, lines } => {
+                    Request::SaveModalSession { path, draft, lines, source_paths } => {
                         if host.is_some() || offline.is_some() {
                             return Err(Error::Invalid("请先停止当前任务".into()));
                         }
@@ -1360,25 +1753,67 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                         offline = Some(OfflineTask::spawn(move |cancel| {
                             if cancel.load(Ordering::Relaxed) { return Ok(()); }
                             let results = snapshot.modal_results_for(&draft);
+                            let mut sources = draft.embedded_sources;
+                            let mut autospectra = draft.embedded_autospectra;
+                            let source_keys: std::collections::BTreeSet<_> = source_paths.iter().map(String::as_str)
+                                .chain(draft.measurements.iter().map(|value| value.file_name.as_str()))
+                                .chain(draft.geometry_points.iter().map(|row| row.file_name.as_str()))
+                                .map(vna_formats::modal::file_key).collect();
+                            let mut analysis_sources = Vec::new();
+                            let mut analysis_indices = std::collections::BTreeMap::new();
+                            for entry in &snapshot.datasets {
+                                if cancel.load(Ordering::Relaxed) { return Ok(()); }
+                                let identity = vna_formats::modal::file_key(&entry.source.to_string_lossy());
+                                if !source_keys.contains(&identity) { continue; }
+                                if let Some(recorded) = entry.recorded_vna.as_deref() {
+                                    let source = vna_formats::modal::AnalysisArchiveSource {
+                                        path: &entry.source, dataset: &entry.dataset, recorded,
+                                        readme: entry.readme.as_deref(), notes: &entry.notes,
+                                    };
+                                    if let Some(&index) = analysis_indices.get(&identity) {
+                                        if entry.dataset.metadata.contains_key("modal_session_source") {
+                                            analysis_sources[index] = source;
+                                        }
+                                    } else {
+                                        analysis_indices.insert(identity.clone(), analysis_sources.len());
+                                        analysis_sources.push(source);
+                                    }
+                                }
+                                if !sources.iter().any(|source| vna_formats::modal::file_key(&source.file_name) == identity) {
+                                    let catalog = crate::modal_inputs::file_measurements(&snapshot, entry)
+                                        .into_iter().filter(|value| vna_formats::point_map::channel_number(&value.response_key).is_some());
+                                    Arc::make_mut(&mut sources).extend(catalog);
+                                }
+                                if !autospectra.iter().any(|source| vna_formats::modal::file_key(&source.file_name) == identity) {
+                                    Arc::make_mut(&mut autospectra).extend(crate::modal_inputs::file_autospectra(&snapshot, entry));
+                                }
+                            }
                             if cancel.load(Ordering::Relaxed) { return Ok(()); }
                             let document = vna_formats::modal::Document {
                                 measurements: draft.measurements,
                                 included: draft.included,
                                 driving: draft.driving,
+                                embedded_sources: sources,
+                                embedded_autospectra: autospectra,
                                 reference_axis: draft.reference_axis,
+                                file_options: draft.file_options,
+                                identification_controls: draft.identification_controls,
+                                candidate_list: draft.candidate_list,
                                 settings: draft.settings,
                                 candidate_settings: draft.candidate_settings,
                                 lines,
+                                line_rows: draft.line_rows,
                                 camera: draft.camera,
                                 preview_views: draft.preview_views,
                                 local_frequency_hz: draft.local_frequency_hz,
                                 geometry_points: draft.geometry_points,
+                                point_order: draft.point_order,
                                 identified: results.identified,
                                 candidates: results.candidates,
                                 local: results.local,
                                 ..Default::default()
                             };
-                            vna_formats::modal::save(&path, &document)?;
+                            vna_formats::modal::save_with_analysis(&path, &document, &analysis_sources)?;
                             if !cancel.load(Ordering::Relaxed) {
                                 update(&state, |view| view.status = "模态会话已保存".into());
                             }
@@ -1397,13 +1832,12 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                         let state = state.clone();
                         offline = Some(OfflineTask::spawn(move |cancel| {
                             if cancel.load(Ordering::Relaxed) { return Ok(()); }
-                            let [width, height] = [960, 640];
                             if let Some(count) = gif_frames {
-                                crate::shape_window::write_gif(&path, &scene, width, height, count, &cancel, |frame| {
+                                crate::modal_gif::write(&path, &scene, count, &cancel, |frame| {
                                     update(&state, |view| view.status = format!("正在导出 GIF · {frame}/{count}"));
                                 })?;
                             } else {
-                                crate::shape_window::write_scene_image(&path, &scene, [width, height], phase)?;
+                                crate::shape_window::write_scene_image(&path, &scene, [960, 640], phase)?;
                             }
                             if !cancel.load(Ordering::Relaxed) {
                                 update(&state, |view| view.status = "模态图像已导出".into());
@@ -1475,6 +1909,25 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                 Err(mpsc::TryRecvError::Empty) => None,
             };
             if let Some(result) = completed {
+                if task.cancel_batch.is_some() {
+                    update(&state, |view| {
+                        if let Some(report) = &mut view.derivation_report {
+                            let report = Arc::make_mut(report);
+                            report.finished = true;
+                            for row in &mut report.rows {
+                                if task.cancel.load(Ordering::Relaxed)
+                                    && !matches!(row.status, BatchStep::Failed(_) | BatchStep::Cancelled) {
+                                    row.status = BatchStep::Cancelled;
+                                } else if let Err(error) = &result {
+                                    if !matches!(row.status, BatchStep::Failed(_) | BatchStep::Cancelled) {
+                                        row.status = BatchStep::Failed(error.to_string());
+                                    }
+                                }
+                            }
+                            view.status = report.summary();
+                        }
+                    });
+                }
                 if task.cancel.load(Ordering::Relaxed) {
                     update(&state, |view| {
                         view.busy = false;
@@ -1639,39 +2092,100 @@ fn mimo_operation(request:MimoRequest,workspace:&Arc<Mutex<vna_core::workspace::
             model=Some(Arc::new(estimated));changed=true;"联合传递矩阵已加入工作区".into()
         }
         MimoRequest::Assemble { title, input_units, output_units, ids, path, options } => {
-            let curves = ids.iter().map(|id| candidate.curve(*id)).collect::<Result<Vec<_>>>()?;
-            let assembled = coupling::from_transfer_curves(
-                title, input_units, output_units, &curves, path, options, cancel, &mut progress,
-            )?;
+            let assembled = MimoAssembly { title, input_units, output_units, ids, path, options }
+                .build(&candidate, cancel, &mut progress)?;
             let bins = assembled.transfer()?.frequencies.len();
             let phase_note = if assembled.has_complete_phase() { "" } else { " · 仅支持独立 PSD 运算" };
             model = Some(Arc::new(assembled));
             result = None;
             format!("FRF 耦合模型已建立，共 {bins} 个频点{phase_note}")
         }
-        MimoRequest::Evaluate{target,direction,floor}=>{
+        request @ (MimoRequest::Evaluate { .. } | MimoRequest::AssembleAndEvaluate { .. }) => {
+            let (target, direction, floor) = match request {
+                MimoRequest::Evaluate { target, direction, floor } => (target, direction, floor),
+                MimoRequest::AssembleAndEvaluate { assembly, target, direction, floor } => {
+                    model = Some(Arc::new(assembly.build(&candidate, cancel, &mut progress)?));
+                    (target, direction, floor)
+                }
+                _ => unreachable!("the enclosing branch accepts only MIMO evaluation requests"),
+            };
             let model=model.as_ref().ok_or_else(||Error::Invalid("请先估计或打开耦合模型".into()))?;
-            if direction == Direction::Inverse && !model.has_complete_phase() {
+            if direction == Direction::Inverse && !model.has_complete_phase()
+                && !matches!(&target, MimoTarget::ImportedPsd { .. })
+            {
                 return Err(Error::Invalid("完整相关矩阵反推需要包含相位的传递矩阵".into()));
             }
+            let mut source_files = Vec::new();
             let (computed, parents) = match target {
                 MimoTarget::Channels(channels) => {
                     let analysis = snapshot.analysis.as_ref()
                         .ok_or_else(|| Error::Invalid("请先打开目标数据".into()))?;
                     (coupling::evaluate(model, analysis, &channels, direction, floor, cancel, &mut progress)?, vec![])
                 }
-                MimoTarget::Psd(sources) => {
-                    let inputs = sources.iter().map(|source| match *source {
+                target @ (MimoTarget::Psd(_) | MimoTarget::ImportedPsd { .. }) => {
+                    let (sources, settings) = match target {
+                        MimoTarget::Psd(sources) => (sources, None),
+                        MimoTarget::ImportedPsd { sources, settings } => (sources, Some(settings)),
+                        _ => unreachable!(),
+                    };
+                    let units = if direction == Direction::Forward { &model.input_units } else { &model.output_units };
+                    if sources.len() != units.len() || sources.iter().enumerate().any(|(index, source)| {
+                        !matches!(source, MimoPsdSource::Vc(_)) && sources[..index].contains(source)
+                    }) {
+                        return Err(Error::Invalid("请选择与模型轴顺序对应且互不重复的 PSD 通道或曲线".into()));
+                    }
+                    let mut prepared = Vec::with_capacity(sources.len());
+                    let mut parents = Vec::new();
+                    for (&source, unit) in sources.iter().zip(units) {
+                        let curve = match source {
+                            MimoPsdSource::Dataset { id, channel } => {
+                                let settings = settings.as_ref().ok_or_else(|| Error::Invalid("缺少目标 PSD 的主处理参数".into()))?;
+                                let entry = snapshot.datasets.iter().find(|entry| entry.id == id)
+                                    .ok_or_else(|| Error::Invalid("目标 PSD 数据集已关闭".into()))?;
+                                let curve = mimo_dataset::curve(snapshot, entry, channel, unit, settings, cancel)?;
+                                parents.extend(curve.provenance.parent_ids.iter().copied());
+                                source_files.extend(curve.provenance.source_files.iter().cloned());
+                                Some(curve)
+                            }
+                            MimoPsdSource::Workspace(id) => { parents.push(id); None }
+                            MimoPsdSource::Vc(_) => None,
+                        };
+                        prepared.push(curve);
+                    }
+                    let inputs = sources.iter().zip(&prepared).map(|(source, curve)| match *source {
                         MimoPsdSource::Vc(level) => Ok(coupling::PsdInput::Vc(level)),
                         MimoPsdSource::Workspace(id) => candidate.curve(id).map(coupling::PsdInput::Curve)
                             .map_err(|_| Error::Invalid("目标 PSD 曲线已不存在".into())),
-                    })
-                        .collect::<Result<Vec<_>>>()?;
-                    let computed = coupling::evaluate_psd(model, &inputs, direction, floor, cancel, &mut progress)?;
-                    let parents = sources.into_iter().filter_map(|source| match source {
-                        MimoPsdSource::Workspace(id) => Some(id),
-                        MimoPsdSource::Vc(_) => None,
-                    }).collect();
+                        MimoPsdSource::Dataset { .. } => curve.as_ref().map(coupling::PsdInput::DatasetCurve)
+                            .ok_or_else(|| Error::Invalid("目标 PSD 通道已不存在".into())),
+                    }).collect::<Result<Vec<_>>>()?;
+                    let automatic = direction == Direction::Inverse && settings.is_some();
+                    let correlated = if automatic && model.has_complete_phase() {
+                        match (settings.as_ref(), sources.as_slice(), prepared.as_slice()) {
+                            (Some(settings), [
+                                MimoPsdSource::Dataset { id, channel: x },
+                                MimoPsdSource::Dataset { id: y_id, channel: y },
+                                MimoPsdSource::Dataset { id: z_id, channel: z },
+                            ], [Some(a), Some(b), Some(c)]) if id == y_id && id == z_id => {
+                                let entry = snapshot.datasets.iter().find(|entry| entry.id == *id)
+                                    .ok_or_else(|| Error::Invalid("目标 PSD 数据集已关闭".into()))?;
+                                mimo_dataset::correlated(snapshot, entry, model, [*x, *y, *z], [a, b, c],
+                                    settings, floor, cancel, &mut progress)?
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let computed = if let Some((evaluation, ids)) = correlated {
+                        parents.extend(ids);
+                        evaluation
+                    } else {
+                        let direction = if automatic { Direction::InverseIndependent } else { direction };
+                        coupling::evaluate_psd(model, &inputs, direction, floor, cancel, &mut progress)?
+                    };
+                    parents.dedup();
+                    source_files.dedup();
                     (computed, parents)
                 }
                 MimoTarget::ArchivedChannels(indices) => {
@@ -1690,10 +2204,22 @@ fn mimo_operation(request:MimoRequest,workspace:&Arc<Mutex<vna_core::workspace::
                     (result, curves.iter().map(|curve| curve.id).collect())
                 }
             };
-            candidate.add_curves(coupling::evaluation_curves(model, &computed, &parents, cancel)?)?;
+            let mut curves = coupling::evaluation_curves(model, &computed, &parents, cancel)?;
+            for curve in &mut curves {
+                for path in &source_files {
+                    if !curve.provenance.source_files.contains(path) {
+                        curve.provenance.source_files.push(path.clone());
+                    }
+                }
+            }
+            candidate.add_curves(curves)?;
             let frequency = &computed.spectrum.frequencies;
-            let label = if direction == Direction::Forward { "正向预测" }
-                else if computed.archived_channels.is_some() { "实测互谱反推及校核" } else { "反推及响应校核" };
+            let label = match computed.direction {
+                Some(Direction::Forward) => "正向预测",
+                Some(Direction::Inverse) if computed.archived_channels.is_some() => "实测互谱反推及校核",
+                Some(Direction::Inverse) => "完整互谱反推及校核",
+                _ => "独立输入反推及校核",
+            };
             let band = format!("{label}已加入工作区 · {:.4}–{:.4} Hz · {} 点",
                 frequency[0], frequency.last().unwrap(), frequency.len());
             result=Some(Arc::new(computed));changed=true;band
@@ -1768,6 +2294,17 @@ fn mimo_operation(request:MimoRequest,workspace:&Arc<Mutex<vna_core::workspace::
             if model.has_complete_phase() { "完整复数 PSD 矩阵已导出" }
             else { "独立 PSD 结果已导出" }.into()
         }
+        MimoRequest::ExportPsd { path, group, axis, display } => {
+            let result = result.as_ref().ok_or_else(|| Error::Invalid("没有可导出的 PSD 结果".into()))?;
+            let model = model.as_ref().ok_or_else(|| Error::Invalid("当前结果缺少耦合模型".into()))?;
+            let options = crate::mimo_display::PlotOptions {
+                mode: crate::mimo_display::ResultMode::Psd,
+                scope: crate::mimo_display::ResultScope::Axis(group, axis), display,
+            };
+            let plot = crate::mimo_display::PlotData::calculate(model, result, options, cancel)?;
+            crate::mimo_display::write(&path, &plot, cancel)?;
+            "当前 PSD 曲线已导出".into()
+        }
     };
     if cancel.load(Ordering::Relaxed){return Ok(());}
     let undo=candidate.can_undo();let redo=candidate.can_redo();
@@ -1775,21 +2312,43 @@ fn mimo_operation(request:MimoRequest,workspace:&Arc<Mutex<vna_core::workspace::
     if changed{*workspace.lock().unwrap_or_else(|e|e.into_inner())=candidate;}
     update(state,|view|{
         if changed{view.workspace=document;view.workspace_can_undo=undo;view.workspace_can_redo=redo;}
+        if !result.as_ref().is_some_and(|result| view.mimo_plot.as_ref().is_some_and(|plot| plot.belongs_to(result))) {
+            view.mimo_plot = None;
+        }
         view.mimo_model=model;view.mimo_result=result;view.status=status;
     });
     Ok(())
 }
 
+fn apply_workspace_db_profile(
+    candidate: &mut vna_core::workspace::Workspace, command: vna_core::workspace::Command,
+    snapshot: &Snapshot, cancel: &AtomicBool,
+) -> Result<Option<Arc<BTreeMap<u64, vna_core::workspace::DerivationPsdBasis>>>> {
+    let Some(id) = candidate.execute(command)? else { return Ok(None) };
+    if candidate.curve(id)?.trace != vna_core::traces::TraceKind::Frf || snapshot.last_derivation_ids.is_empty() {
+        return Ok(None);
+    }
+    let mut bases = (*snapshot.derivation_psd).clone();
+    let measured_input = |document: &_, input: &_| {
+        crate::workspace_display::measured_derivation_input(document, input, &snapshot.datasets)
+    };
+    candidate.refresh_transfer_results(id, &snapshot.last_derivation_ids, &mut bases,
+        &measured_input, || cancel.load(Ordering::Relaxed))?;
+    Ok(Some(Arc::new(bases)))
+}
+
 fn workspace_operation(request:WorkspaceRequest,workspace:&Arc<Mutex<vna_core::workspace::Workspace>>,
-    state:&Arc<Mutex<Snapshot>>,snapshot:&Snapshot,cancel:&AtomicBool)->Result<()>{
+    state:&Arc<Mutex<Snapshot>>,snapshot:&Snapshot,cancel:&AtomicBool,stop_after_target:Option<&AtomicBool>)->Result<()>{
     use vna_core::workspace::{Workspace,Command};
     if cancel.load(Ordering::Relaxed){return Ok(());}
     let mut original=workspace.lock().unwrap_or_else(|e|e.into_inner());
     let mut candidate=original.clone();
-    let mut plot=None;
     let mut replace_document=false;
     let mut derived_ids = None;
+    let mut calculated_batch = None;
+    let mut derivation_psd = None;
     let mut restored_recipe = None;
+    let mut profile_receipt = None;
     let status=match request{
         WorkspaceRequest::AddAnalysis{channel,trace}=>{
             let result=snapshot.analysis.as_deref().ok_or_else(||Error::Invalid("请先载入离线数据并完成计算".into()))?;
@@ -1804,6 +2363,8 @@ fn workspace_operation(request:WorkspaceRequest,workspace:&Arc<Mutex<vna_core::w
                     let mut curve = Workspace::analysis_curve(result, channel, trace)?;
                     let name = &result.channels[channel].name;
                     curve.name = format!("{} · {} · {}", result.title, entry.channel_label(name), crate::controls::trace_label(trace));
+                    curve.provenance.metadata.insert("analysis_dataset".into(), entry.id.into());
+                    curve.provenance.metadata.insert("analysis_channel".into(), name.as_str().into());
                     curve
                 }
                 DatasetCurveSource::Archived { id } => {
@@ -1814,6 +2375,7 @@ fn workspace_operation(request:WorkspaceRequest,workspace:&Arc<Mutex<vna_core::w
                     let mut curve = source.clone();
                     crate::plot_data::ArchivedGains::new(entry).apply(&mut curve)?;
                     curve.provenance.parent_ids = vec![id];
+                    curve.provenance.analysis_options = Some(entry.options.clone());
                     curve
                 }
             };
@@ -1826,8 +2388,63 @@ fn workspace_operation(request:WorkspaceRequest,workspace:&Arc<Mutex<vna_core::w
             "地面振动分析曲线已加入工作区"
         }
         WorkspaceRequest::Execute(Command::DeriveBatch(batch))=>{
-            derived_ids = Some(candidate.derive_batch(batch, || cancel.load(Ordering::Relaxed))?);
+            calculated_batch = Some(batch.clone());
+            let (ids, bases) = candidate.derive_batch_with_display(batch, &|document, input| {
+                crate::workspace_display::measured_derivation_input(document, input, &snapshot.datasets)
+            }, || cancel.load(Ordering::Relaxed))?;
+            derived_ids = Some(ids);
+            derivation_psd = Some(Arc::new(bases));
             "工作区批量派生完成"
+        }
+        WorkspaceRequest::RunBatch(batch) => {
+            calculated_batch = Some(batch.clone());
+            let (ids, bases) = candidate.derive_batch_interactive(batch, &|document, input| {
+                crate::workspace_display::measured_derivation_input(document, input, &snapshot.datasets)
+            }, || cancel.load(Ordering::Relaxed) || stop_after_target.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+            &mut |index, status| {
+                update(state, |view| {
+                    if let Some(report) = &mut view.derivation_report {
+                        let report = Arc::make_mut(report);
+                        if status == BatchStep::Running && !report.cancel_requested {
+                            view.status = format!("正在批量换算 {}/{}…", index + 1, report.rows.len());
+                        }
+                        if let Some(row) = report.rows.get_mut(index) {
+                            row.status = status;
+                        }
+                    }
+                });
+            })?;
+            if ids.is_empty() {
+                return Ok(());
+            }
+            derived_ids = Some(ids);
+            derivation_psd = Some(Arc::new(bases));
+            "工作区批量派生完成"
+        }
+        WorkspaceRequest::EditDbProfile { id, control, expected, committed } => {
+            if !Arc::ptr_eq(&snapshot.workspace, &expected) {
+                return Err(Error::Invalid("工作区已变化，请重新编辑曲线".into()));
+            }
+            let command = match control {
+                Some(control) => Command::ApplyDbProfile { id, control },
+                None => Command::ResetDbProfile { id },
+            };
+            derivation_psd = apply_workspace_db_profile(&mut candidate, command, snapshot, cancel)?;
+            profile_receipt = Some(committed);
+            "曲线编辑已应用"
+        }
+        WorkspaceRequest::Execute(command @ (Command::ApplyDbProfile { .. } | Command::ResetDbProfile { .. })) => {
+            derivation_psd = apply_workspace_db_profile(&mut candidate, command, snapshot, cancel)?;
+            "曲线编辑已应用"
+        }
+        WorkspaceRequest::Execute(command @ (Command::Undo | Command::Redo)) => {
+            candidate.execute(command)?;
+            if !snapshot.last_derivation_ids.is_empty() {
+                let mut bases = (*snapshot.derivation_psd).clone();
+                candidate.restore_derivation_bases(&snapshot.workspace, &snapshot.last_derivation_ids, &mut bases)?;
+                derivation_psd = Some(Arc::new(bases));
+            }
+            "工作区历史已恢复"
         }
         WorkspaceRequest::Execute(command) => {
             let derivation = matches!(&command, Command::DerivePower { .. } | Command::DeriveTime { .. } | Command::Synthesize { .. });
@@ -1849,7 +2466,11 @@ fn workspace_operation(request:WorkspaceRequest,workspace:&Arc<Mutex<vna_core::w
             restored_recipe = Some(Arc::new(recipe));
             "已加载处理配方，请检查数据映射后计算"
         }
-        WorkspaceRequest::Save{path}=>{vna_formats::workspace::save(&path,&candidate.document)?;"工作区已保存"}
+        WorkspaceRequest::Save{path}=>{
+            vna_formats::workspace::save(&path, &candidate.document)?;
+            update(state, |view| view.status = "工作区已保存".into());
+            return Ok(());
+        }
         WorkspaceRequest::ImportCurve{path}=>{
             if path.extension().and_then(|v|v.to_str()).map_or(false,|v|v.eq_ignore_ascii_case("xlsx")){
                 let imported=vna_formats::external_import::load(&path,&Default::default(),cancel)?;
@@ -1861,7 +2482,9 @@ fn workspace_operation(request:WorkspaceRequest,workspace:&Arc<Mutex<vna_core::w
             }"曲线已导入"
         }
         WorkspaceRequest::ExportCurve{id,path}=>{
-            vna_formats::workspace::export_curve(&path,&candidate.portable_curve(id)?)?;"曲线已导出"
+            vna_formats::workspace::export_curve(&path, &candidate.portable_curve(id)?)?;
+            update(state, |view| view.status = "曲线已导出".into());
+            return Ok(());
         }
         WorkspaceRequest::ExportCurves { ids, directory } => {
             if !(1..=128).contains(&ids.len()) {
@@ -1882,9 +2505,16 @@ fn workspace_operation(request:WorkspaceRequest,workspace:&Arc<Mutex<vna_core::w
                     return Err(Error::Invalid("同一绘图区域叠加的曲线需具有相同类型和单位".into()));
                 }
             }
-            plot=Some((slot,ids));"工作区曲线已绘制"
+            update(state, |view| {
+                view.set_workspace_plot(slot, ids);
+                view.status = "工作区曲线已绘制".into();
+            });
+            return Ok(());
         }
-        WorkspaceRequest::ClearPlot{slot}=>{plot=Some((slot,vec![]));"显示分析数据"}
+        WorkspaceRequest::ClearPlot{slot}=>{
+            update(state, |view| view.set_workspace_plot(slot, Vec::new()));
+            return Ok(());
+        }
     };
     if cancel.load(Ordering::Relaxed){return Ok(());}
     candidate.document.validate()?;
@@ -1893,12 +2523,16 @@ fn workspace_operation(request:WorkspaceRequest,workspace:&Arc<Mutex<vna_core::w
     *original=candidate;
     update(state,|view|{
         view.workspace=document;view.workspace_can_undo=undo;view.workspace_can_redo=redo;
+        view.workspace_result_plot = None;
         view.restored_derivation_recipe = restored_recipe;
         if replace_document {
+            view.workspace_generation = view.workspace_generation.wrapping_add(1);
             view.workspace_upper.clear();
             view.workspace_lower.clear();
             view.workspace_third.clear();
             view.last_derivation_ids.clear();
+            view.derivation_report = None;
+            view.derivation_psd = Default::default();
             for entry in &mut view.datasets {
                 entry.attached_lower.clear();
                 entry.vna_curves.clear();
@@ -1918,8 +2552,13 @@ fn workspace_operation(request:WorkspaceRequest,workspace:&Arc<Mutex<vna_core::w
         }
         if let Some(ids) = derived_ids {
             view.last_derivation_ids = ids;
+            view.derivation_psd = derivation_psd.unwrap_or_default();
+            view.calculated_batch = calculated_batch.map(|batch| Arc::new(crate::workspace_export::CalculatedBatch::new(view, batch)));
         } else if view.last_derivation_ids.iter().any(|id| !view.workspace.curves.iter().any(|curve| curve.id == *id)) {
             view.last_derivation_ids.clear();
+            view.derivation_psd = Default::default();
+        } else if let Some(bases) = derivation_psd {
+            view.derivation_psd = bases;
         }
         view.workspace_upper.retain(|id|view.workspace.curves.iter().any(|c|c.id==*id));
         view.workspace_lower.retain(|id|view.workspace.curves.iter().any(|c|c.id==*id));
@@ -1928,13 +2567,17 @@ fn workspace_operation(request:WorkspaceRequest,workspace:&Arc<Mutex<vna_core::w
             if replace_document||log.as_ref().map_or(false,|p|p.curves.iter().any(|curve|
                 !view.workspace.curves.iter().any(|raw|raw.id==curve.id))){*log=None;}
         }
-        if let Some((slot,ids))=plot{match slot{
-            PlotSlot::Upper=>{view.workspace_upper=ids;view.log_upper=None;},
-            PlotSlot::Lower=>{view.workspace_lower=ids;view.log_lower=None;},
-            PlotSlot::Third=>{view.workspace_third=ids;view.log_third=None;}
-        }}
+        if replace_document || view.log_page.as_ref().is_some_and(|plot| plot.curves.iter().any(|curve| {
+            !view.workspace.curves.iter().any(|raw| raw.id == curve.data.id)
+                || !view.workspace.log_sources.contains_key(&curve.selection.0)
+        })) {
+            view.log_page = None;
+        }
         view.status=status.into();
     });
+    if let Some(receipt) = profile_receipt {
+        let _ = receipt.send(());
+    }
     Ok(())
 }
 
@@ -1947,6 +2590,7 @@ fn analyze_offline(dataset: &Dataset, options: &AnalysisOptions, state: &Arc<Mut
 fn load_many(
     paths: Vec<PathBuf>, state: &Arc<Mutex<Snapshot>>,
     workspace: &Arc<Mutex<vna_core::workspace::Workspace>>, cancel: &Arc<AtomicBool>,
+    host_files: bool,
 ) -> Result<()> {
     if !(1..=64).contains(&paths.len()) {
         return Err(Error::Invalid("每批支持 1 到 64 个数据源".into()));
@@ -1956,17 +2600,29 @@ fn load_many(
         view.status = report.summary();
         view.load_report = Some(Arc::new(report.clone()));
     });
-    for path in paths {
-        if cancel.load(Ordering::Relaxed) { break; }
+    let mut paths = paths.into_iter();
+    while let Some(path) = paths.next() {
+        if cancel.load(Ordering::Relaxed) {
+            report.skipped.push(path);
+            report.skipped.extend(paths);
+            break;
+        }
         let is_session = path.extension().is_some_and(|extension| {
             ["vnaproject", "vnamodal", "vnamimo"].iter().any(|value| extension.eq_ignore_ascii_case(value))
         });
         let result = if is_session {
             Err(Error::Invalid("请单独打开工程、模态会话或三轴耦合模型".into()))
+        } else if host_files {
+            let options = vna_formats::external_import::Options { host_analysis: true, ..Default::default() };
+            import_table(&path, &options, state, workspace, cancel)
         } else {
             load(&path, state, workspace, cancel)
         };
-        if cancel.load(Ordering::Relaxed) { break; }
+        if cancel.load(Ordering::Relaxed) {
+            report.skipped.push(path);
+            report.skipped.extend(paths);
+            break;
+        }
         report.outcomes.push(LoadOutcome { path, result: result.map_err(|error| error.to_string()) });
         if report.outcomes.len() < report.total {
             update(state, |view| {
@@ -1981,6 +2637,16 @@ fn load_many(
         view.load_report = Some(Arc::new(report));
     });
     Ok(())
+}
+
+fn report_single_load(path: PathBuf, state: &Arc<Mutex<Snapshot>>, cancel: &AtomicBool, result: &Result<()>) {
+    let mut report = LoadReport { total: 1, finished: true, ..Default::default() };
+    if cancel.load(Ordering::Relaxed) {
+        report.skipped.push(path);
+    } else {
+        report.outcomes.push(LoadOutcome { path, result: result.as_ref().map(|_| ()).map_err(ToString::to_string) });
+    }
+    update(state, |view| view.load_report = Some(Arc::new(report)));
 }
 
 fn load_folder(
@@ -2026,7 +2692,7 @@ fn load_folder(
         return load(path, state, workspace, cancel);
     }
     inputs.sort();
-    load_many(inputs, state, workspace, cancel)
+    load_many(inputs, state, workspace, cancel, false)
 }
 
 fn load(path: &Path, state: &Arc<Mutex<Snapshot>>,workspace:&Arc<Mutex<vna_core::workspace::Workspace>>, cancel: &Arc<AtomicBool>) -> Result<()> {
@@ -2034,7 +2700,7 @@ fn load(path: &Path, state: &Arc<Mutex<Snapshot>>,workspace:&Arc<Mutex<vna_core:
         return project::load(path,state,workspace,cancel.clone());
     }
     if path.extension().and_then(|v|v.to_str()).map_or(false,|v|v.eq_ignore_ascii_case("vnamodal")){
-        return load_modal_session(path,state,cancel);
+        return modal_session::load(path, &[], state, workspace, cancel);
     }
     use vna_formats::mat::AnalysisSource;
     match read_data_source(path, state, cancel)? {
@@ -2189,19 +2855,6 @@ fn publish_import(path: &Path, imported: vna_formats::external_import::Imported,
         view.next_table_id += 1;
     });Ok(())
 }
-fn load_modal_session(path:&Path,state:&Arc<Mutex<Snapshot>>,cancel:&AtomicBool)->Result<()>{
-    let document=vna_formats::modal::load(path)?;
-    if cancel.load(Ordering::Relaxed){return Ok(());}
-    update(state,|view|{
-        view.modal_input=document.identified.as_ref().map(|v|Arc::new(v.input.clone()));
-        view.modal_result=document.identified.as_ref().map(|v|Arc::new(v.result.clone()));
-        view.modal_candidates=document.candidates.clone().map(Arc::new);
-        view.modal_local_input=document.local.as_ref().map(|v|Arc::new(v.input.clone()));
-        view.modal_local=document.local.as_ref().map(|v|Arc::new(v.result.clone()));
-        view.status=if document.warnings.is_empty(){"模态会话已恢复".into()}else{document.warnings.join("；")};
-        view.modal_document=Some(Arc::new(document));
-    });Ok(())
-}
 fn clear_data_selection(view: &mut Snapshot) {
     view.active_dataset = None;
     view.active_table = None;
@@ -2281,6 +2934,54 @@ fn install_channel_edit(state: &Arc<Mutex<Snapshot>>, entry: DatasetEntry) {
         view.status = "已更新分析通道".into();
     });
 }
+
+fn reanalyze_selection(
+    entry: &mut DatasetEntry, mut options: AnalysisOptions,
+    state: &Arc<Mutex<Snapshot>>, cancel: &AtomicBool,
+) -> Result<()> {
+    if let Some(seconds) = options.time_window_seconds.filter(|_| {
+        entry.dataset.metadata.contains_key("recording_source")
+    }) {
+        let metadata = &entry.dataset.metadata;
+        let cached_start = metadata.get("recording_sample_start").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let cached_count = entry.dataset.values.first().map_or(0, Vec::len) as u64;
+        let cached_end = cached_start.saturating_add(cached_count);
+        let range = vna_formats::recording::sample_range_from_seconds(&entry.dataset, seconds)?;
+        if range.end - range.start < 2 {
+            return Err(Error::Invalid("所选时间区间至少需要两个样本".into()));
+        }
+        if range.start >= cached_start && range.end <= cached_end {
+            options.sample_start = (range.start - cached_start) as usize;
+            options.sample_end = (range.end < cached_end).then_some((range.end - cached_start) as usize);
+        } else {
+            let dataset = vna_formats::recording::load_recording_range(
+                &entry.source, range.start, range.end, cancel,
+                &mut |current, total| update(state, |view| view.status = format!("读取记录 {current}/{total} 点…")),
+            )?;
+            if dataset.channel_names != entry.dataset.channel_names || dataset.units != entry.dataset.units
+                || dataset.sample_rate != entry.dataset.sample_rate
+                || dataset.metadata.get("recording_start_unix_ns") != metadata.get("recording_start_unix_ns")
+            {
+                return Err(Error::Invalid("记录源的采样或通道信息已变化，请重新导入".into()));
+            }
+            options.sample_start = 0;
+            options.sample_end = None;
+            let (analysis, frame, measurement, _) =
+                prepare_entry(&dataset, &options, Some(entry.session.clone()), state, cancel)?;
+            entry.dataset = Arc::new(dataset);
+            entry.analysis = analysis;
+            entry.frame = frame;
+            entry.measurement = measurement;
+            entry.options = options;
+            return Ok(());
+        }
+    }
+    let result = analyze_offline(&entry.dataset, &options, state, cancel)?;
+    entry.options = result.options.clone();
+    entry.analysis = Some(Arc::new(result));
+    Ok(())
+}
+
 fn publish_dataset(dataset:Arc<Dataset>,path:&Path,state:&Arc<Mutex<Snapshot>>,cancel:&AtomicBool,
     mut imported:Option<Arc<vna_formats::external_import::Imported>>,
     attachment:Option<CurveAttachment<'_>>)->Result<()> {
@@ -2307,7 +3008,12 @@ fn publish_dataset(dataset:Arc<Dataset>,path:&Path,state:&Arc<Mutex<Snapshot>>,c
         }
         Some((workspace,candidate,ids))
     }else{None};
-    let options=AnalysisOptions::for_dataset(&dataset)?;
+    let workbench = state.lock().unwrap_or_else(|e| e.into_inner()).analysis_three_plots;
+    let options = if workbench {
+        AnalysisOptions::for_workbench_dataset(&dataset)?
+    } else {
+        AnalysisOptions::for_dataset(&dataset)?
+    };
     let (analysis, frame, measurement, mut session) = prepare_entry(&dataset, &options, None, state, cancel)?;
     let readme = vna_formats::text::read_condition_notes(path, dataset.metadata.contains_key("recording_source"));
     let embedded_notes = dataset.metadata.get("notes").and_then(serde_json::Value::as_str).unwrap_or_default();

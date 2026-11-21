@@ -4,8 +4,29 @@ use ndarray_npy::{ReadNpyExt,WriteNpyExt};
 use num_complex::Complex64;
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
-use std::{collections::{BTreeMap,HashSet},fs::File,io::{Cursor,Read,Write},path::Path};
+use std::{collections::{BTreeMap,HashSet},fs::File,io::{Cursor,Read,Write},path::Path,sync::Arc};
 use vna_core::{modal::{self,candidates,shape::{Camera, Point, Shape},Identification,Input,LocalPreview,Measurement,Settings},Error,Result};
+
+#[path = "modal_file_options.rs"]
+mod file_options;
+#[path = "modal_force_selection.rs"]
+mod force_selection;
+#[path = "modal_source_name.rs"]
+mod source_name;
+#[path = "modal_python_groups.rs"]
+mod python_groups;
+#[path = "modal_python_sources.rs"]
+mod python_sources;
+#[path = "modal_analysis_sources.rs"]
+mod analysis_sources;
+pub use analysis_sources::AnalysisDataset;
+#[path = "modal_analysis_export.rs"]
+mod analysis_export;
+pub use analysis_export::AnalysisArchiveSource;
+pub use file_options::{file_key, FileOptions, FileOptionsMap};
+pub use force_selection::selected_force;
+pub use source_name::matches_source;
+pub(crate) use file_options::validate_file_options;
 
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Identified {pub input:Input,pub result:Identification}
@@ -17,22 +38,38 @@ pub struct ReferenceGroup<'a> {
     driving: Option<usize>,
     pub excluded: usize,
     pub unassigned: usize,
+    file_options: Option<&'a FileOptionsMap>,
 }
 
 impl<'a> ReferenceGroup<'a> {
     pub fn new(rows: impl Iterator<Item = (&'a Measurement, bool)> + Clone, driving: usize, axis: Option<usize>) -> Self {
+        Self::configured(rows, driving, axis, None)
+    }
+
+    pub fn configured(
+        rows: impl Iterator<Item = (&'a Measurement, bool)> + Clone,
+        driving: usize,
+        axis: Option<usize>,
+        file_options: Option<&'a FileOptionsMap>,
+    ) -> Self {
         let axis = axis.or_else(|| rows.clone().nth(driving).map(|(driver, _)| driver.axis));
-        let mut group = Self { measurements: Vec::new(), driving: None, excluded: 0, unassigned: 0 };
+        let mut group = Self { measurements: Vec::new(), driving: None, excluded: 0, unassigned: 0, file_options };
         for (index, (measurement, enabled)) in rows.enumerate() {
             if !enabled { continue; }
-            if axis.is_some() && measurement.force_axis.is_some() && measurement.force_axis != axis {
+            let options = file_options.and_then(|options| options.get(&file_key(&measurement.file_name)));
+            if options.and_then(|options| options.force_key.as_deref())
+                .is_some_and(|force| force != measurement.force_key) {
+                continue;
+            }
+            let force_axis = options.and_then(|options| options.force_axis).or(measurement.force_axis);
+            if axis.is_some() && force_axis.is_some() && force_axis != axis {
                 group.excluded += 1;
                 continue;
             }
             if index == driving && Some(measurement.axis) == axis {
                 group.driving = Some(group.measurements.len());
             }
-            if measurement.force_axis.is_none() { group.unassigned += 1; }
+            if force_axis.is_none() { group.unassigned += 1; }
             group.measurements.push(measurement);
         }
         group
@@ -40,7 +77,13 @@ impl<'a> ReferenceGroup<'a> {
 
     pub fn identification_request(&self, settings: &Settings) -> Option<modal::Request> {
         let driving_index = self.driving?;
-        let mut measurements: Vec<_> = self.measurements.iter().map(|measurement| (*measurement).clone()).collect();
+        let mut measurements: Vec<_> = self.measurements.iter().map(|measurement| {
+            let mut measurement = (*measurement).clone();
+            if let Some(options) = self.file_options.and_then(|options| options.get(&file_key(&measurement.file_name))) {
+                options.apply(&mut measurement);
+            }
+            measurement
+        }).collect();
         // Keep the identification fingerprint of legacy drafts with no assigned force axes.
         if self.unassigned < measurements.len() {
             let axis = measurements[driving_index].axis;
@@ -234,6 +277,8 @@ pub struct PreviewViews {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result_selection: Option<PreviewResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_result_row: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub playback_speed: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_labels: Option<bool>,
@@ -263,7 +308,7 @@ impl SingleFrequencyPreview {
 
     pub fn validate(&self) -> Result<()> {
         self.shape.validate()?;
-        if self.shape.frequency_hz <= 0. || !self.shape.preview_only
+        if !self.shape.preview_only
             || !valid_local_frequency(self.requested_frequency_hz)
             || !self.base_scale.is_finite() || self.base_scale <= 0.
             || !(self.base_scale * 20.).is_finite()
@@ -272,7 +317,7 @@ impl SingleFrequencyPreview {
             return Err(invalid());
         }
         if let Some(fit) = &self.historical_fit {
-            if !fit.preview_only || fit.mass_kg.is_some() || fit.normalization != "display_only"
+            if self.shape.frequency_hz <= 0. || !fit.preview_only || fit.mass_kg.is_some() || fit.normalization != "display_only"
                 || fit.fingerprint.is_empty() || fit.frequency_hz != self.shape.frequency_hz
                 || !(0. ..0.5).contains(&fit.damping_ratio) || fit.damping_ratio == 0.
                 || fit.accepted.len() > 256 || !fit.accepted.iter().any(|&value| value)
@@ -307,7 +352,7 @@ impl PreviewViews {
     pub fn is_default(&self) -> bool {
         self.skeleton.is_none() && self.mode_shape.is_none() && !self.mode_selected
             && self.playback.is_none() && self.single_frequency.is_none() && self.result_selection.is_none()
-            && self.playback_speed.is_none() && self.show_labels.is_none()
+            && self.current_result_row.is_none() && self.playback_speed.is_none() && self.show_labels.is_none()
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -318,7 +363,8 @@ impl PreviewViews {
             !(0.1..=20.).contains(&view.gain) || !(8..=96).contains(&view.gif_frames)
                 || !(0. ..1.).contains(&view.phase_turns)
         }) || self.playback_speed.is_some_and(|speed| !(0.2..=2.5).contains(&speed))
-            || matches!(self.result_selection, Some(PreviewResult::Fitted(index)) if index >= 40) {
+            || matches!(self.result_selection, Some(PreviewResult::Fitted(index)) if index >= 40)
+            || self.current_result_row.is_some_and(|index| index >= 40) {
             return Err(invalid());
         }
         if let Some(preview) = &self.single_frequency { preview.validate()?; }
@@ -326,13 +372,91 @@ impl PreviewViews {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineRow {
+    pub enabled: bool,
+    pub endpoints: [String; 2],
+    pub source: String,
+}
+
+impl LineRow {
+    pub fn new(endpoints: [String; 2], source: &str) -> Self {
+        Self { enabled: true, endpoints, source: source.into() }
+    }
+}
+
+pub(crate) fn validate_line_rows(rows: &[LineRow]) -> Result<()> {
+    let bytes = rows.iter().flat_map(|row| row.endpoints.iter().chain(std::iter::once(&row.source)))
+        .map(String::len).try_fold(0_usize, usize::checked_add);
+    if rows.len() > 100_000 || bytes.map_or(true, |bytes| bytes > 1024 * 1024) {
+        return Err(Error::Invalid("模态连线表超过大小限制".into()));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IdentificationControls {
+    pub driver: Option<String>,
+    pub force_confirmed: bool,
+    pub driver_confirmed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CandidateList {
+    pub manual: Vec<f64>,
+    pub automatic: Option<Vec<f64>>,
+    pub active_hz: Option<f64>,
+    pub editor_hz: Option<f64>,
+}
+
+impl CandidateList {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.manual.len() > 24 || self.automatic.as_ref().is_some_and(|values| values.len() > 200)
+            || self.manual.iter().chain(self.automatic.iter().flatten()).chain(&self.active_hz)
+                .any(|&value| !valid_local_frequency(value))
+            || self.editor_hz.is_some_and(|value| !(0. ..=1e9).contains(&value)) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn from_python(state: &Value) -> Option<Self> {
+        if state.get("manual_peaks").is_none() && state.get("auto_peaks").is_none() && state.get("active_frequency").is_none() {
+            return None;
+        }
+        let peaks = |field: &str, limit| state[field].as_array().map(|rows| {
+            rows.iter().filter_map(Value::as_f64).filter(|value| valid_local_frequency(*value)).take(limit).collect()
+        });
+        Some(Self {
+            manual: peaks("manual_peaks", 24).unwrap_or_default(),
+            automatic: peaks("auto_peaks", 200),
+            active_hz: state["active_frequency"].as_f64().filter(|value| valid_local_frequency(*value)),
+            editor_hz: state["controls"]["frequency_edit"].as_f64().filter(|value| (0. ..=1e9).contains(value)),
+        })
+    }
+}
+
 #[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(default)]
 pub struct Document{
     pub version:u32,pub measurements:Vec<Measurement>,pub included:Vec<bool>,pub driving:usize,
+    #[serde(skip_serializing_if = "embedded_sources_empty")]
+    pub embedded_sources: EmbeddedSources,
+    #[serde(skip_serializing_if = "embedded_autospectra_empty")]
+    pub embedded_autospectra: EmbeddedAutospectra,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference_axis: Option<usize>,
+    #[serde(skip_serializing_if = "FileOptionsMap::is_empty")]
+    pub file_options: FileOptionsMap,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identification_controls: Option<IdentificationControls>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_list: Option<CandidateList>,
     pub settings:Settings,pub candidate_settings:candidates::Settings,pub lines:Vec<[String;2]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub line_rows: Vec<LineRow>,
     pub camera:Option<Camera>,pub identified:Option<Identified>,pub candidates:Option<candidates::SearchResult>,
     pub local:Option<Local>,pub warnings:Vec<String>,
     pub local_frequency_hz: Option<f64>,
@@ -340,11 +464,65 @@ pub struct Document{
     pub preview_views: PreviewViews,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub geometry_points: Vec<crate::point_map::Row>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub point_order: Vec<[String; 2]>,
 }
 impl Default for Document{
-    fn default()->Self{Self{version:1,measurements:vec![],included:vec![],driving:0,reference_axis:None,settings:Default::default(),
-        candidate_settings:Default::default(),lines:vec![],camera:None,identified:None,candidates:None,local:None,
-        warnings:vec![],local_frequency_hz:None,preview_views: PreviewViews::default(),geometry_points:vec![]}}
+    fn default()->Self{Self{version:1,measurements:vec![],included:vec![],driving:0,embedded_sources:Default::default(),embedded_autospectra:Default::default(),reference_axis:None,file_options:Default::default(),
+        identification_controls:None,candidate_list:None,settings:Default::default(),
+        candidate_settings:Default::default(),lines:vec![],line_rows:vec![],camera:None,identified:None,candidates:None,local:None,
+        warnings:vec![],local_frequency_hz:None,preview_views: PreviewViews::default(),geometry_points:vec![],point_order:vec![]}}
+}
+
+pub type EmbeddedSources = Arc<Vec<Measurement>>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Autospectrum {
+    pub file_name: String,
+    pub channel: usize,
+    pub frequency_hz: Vec<f64>,
+    pub values: Vec<Option<Complex64>>,
+}
+
+pub type EmbeddedAutospectra = Arc<Vec<Autospectrum>>;
+
+pub(crate) fn embedded_autospectra_empty(sources: &EmbeddedAutospectra) -> bool {
+    sources.is_empty()
+}
+
+pub(crate) fn validate_embedded_autospectra(sources: &[Autospectrum]) -> Result<()> {
+    let mut bins = 0usize;
+    let mut identities = HashSet::new();
+    for source in sources {
+        bins = bins.saturating_add(source.values.len());
+        if source.file_name.trim().is_empty() || source.channel == 0 || source.channel > 256
+            || !identities.insert((file_key(&source.file_name), source.channel))
+            || source.values.is_empty() || source.frequency_hz.len() != source.values.len()
+            || !finite(&source.frequency_hz)
+            || source.frequency_hz.windows(2).any(|pair| pair[0] >= pair[1])
+            || source.values.iter().flatten().any(|value| !value.re.is_finite() || !value.im.is_finite())
+            || identities.len() > 256 || bins > 8_000_000 {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn embedded_sources_empty(sources: &EmbeddedSources) -> bool {
+    sources.is_empty()
+}
+
+pub(crate) fn validate_embedded_sources(sources: &[Measurement]) -> Result<()> {
+    if sources.is_empty() {
+        return Ok(());
+    }
+    if sources.iter().any(|source| {
+        source.file_name.trim().is_empty() || source.force_key.trim().is_empty()
+            || crate::point_map::channel_number(&source.response_key).is_none()
+    }) {
+        return Err(invalid());
+    }
+    validate_draft(sources, &vec![true; sources.len()], 0, None)
 }
 fn invalid()->Error{Error::Invalid("模态会话维度、数值或版本无效".into())}
 pub(crate) fn valid_local_frequency(value: f64) -> bool { value.is_finite() && value > 0. }
@@ -375,8 +553,16 @@ impl Document{
         if self.version != 1 || self.lines.len() > 100_000 || self.reference_axis.is_some_and(|axis| axis > 2) ||
             self.local_frequency_hz.is_some_and(|value| !valid_local_frequency(value)) { return Err(invalid()); }
         crate::point_map::validate_geometry(&self.geometry_points)?;
+        crate::point_map::validate_order(&self.point_order)?;
+        validate_file_options(&self.file_options)?;
+        validate_embedded_sources(&self.embedded_sources)?;
+        validate_embedded_autospectra(&self.embedded_autospectra)?;
+        validate_line_rows(&self.line_rows)?;
         self.preview_views.validate()?;
-        if self.measurements.is_empty() && !self.geometry_points.is_empty() && self.included.is_empty() && self.driving == 0 {
+        if let Some(list) = &self.candidate_list { list.validate()?; }
+        if self.measurements.is_empty() && (!self.geometry_points.is_empty()
+            || !self.embedded_sources.is_empty() || !self.embedded_autospectra.is_empty())
+            && self.included.is_empty() && self.driving == 0 {
             if let Some(camera) = &self.camera { camera.project(&[[0.; 3]], 640., 480.)?; }
         } else {
             validate_draft(&self.measurements, &self.included, self.driving, self.camera.as_ref())?;
@@ -471,14 +657,90 @@ impl Encoder{
     fn object(&mut self,items:BTreeMap<String,Value>)->Value{
         json!({"type":"dict","value":items.into_iter().map(|(k,v)|json!([k,v])).collect::<Vec<_>>()})
     }
+
+    fn source_catalog(&mut self, sources: &[Measurement]) -> Result<Value> {
+        let rows = sources.iter().map(|source| {
+            let mut fields = serde_json::Map::new();
+            let metadata = json!({
+                "label": source.label, "file_name": source.file_name, "point": source.point,
+                "force_key": source.force_key, "response_key": source.response_key,
+                "axis": source.axis, "coordinates": source.coordinates,
+                "force_unit": source.force_unit, "response_unit": source.response_unit,
+                "force_factor": source.force_factor, "response_factor": source.response_factor,
+                "force_axis": source.force_axis, "mass_warning": source.mass_warning,
+            });
+            for (key, value) in metadata.as_object().ok_or_else(invalid)? {
+                fields.insert(key.clone(), self.value(value));
+            }
+            let count = source.values.len();
+            fields.insert("frequency_hz".into(), self.array(&[count], source.frequency_hz.clone())?);
+            let values = source.values.iter().map(|v| v.unwrap_or(Complex64::new(f64::NAN, f64::NAN))).collect();
+            fields.insert("values".into(), self.array(&[count], values)?);
+            let coherence = source.coherence.iter().map(|v| v.unwrap_or(f64::NAN)).collect();
+            fields.insert("coherence".into(), self.array(&[source.coherence.len()], coherence)?);
+            Ok(self.object(fields.into_iter().collect()))
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(json!({"type":"list","value":rows}))
+    }
+
+    fn autospectrum_catalog(&mut self, sources: &[Autospectrum]) -> Result<Value> {
+        let rows = sources.iter().map(|source| {
+            let count = source.values.len();
+            let frequency = self.array(&[count], source.frequency_hz.clone())?;
+            let values = self.array(&[count], spectrum_values(source))?;
+            Ok(self.object(BTreeMap::from([
+                ("file_name".into(), json!(source.file_name)),
+                ("channel".into(), json!(source.channel)),
+                ("frequency_hz".into(), frequency),
+                ("values".into(), values),
+            ])))
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(json!({"type":"list","value":rows}))
+    }
 }
+
+fn spectrum_values(source: &Autospectrum) -> Vec<Complex64> {
+    source.values.iter().map(|value| value.unwrap_or(Complex64::new(f64::NAN, f64::NAN))).collect()
+}
+
 pub fn save(path:&Path,document:&Document)->Result<()>{
+    save_with_analysis(path, document, &[])
+}
+
+pub fn save_with_analysis(path: &Path, document: &Document, sources: &[AnalysisArchiveSource<'_>]) -> Result<()> {
     document.validate()?;
+    let source_order: BTreeMap<_, _> = sources.iter().enumerate().map(|(index, source)| {
+        (file_key(&source.path.to_string_lossy()), index)
+    }).collect();
+    let mut sources: BTreeMap<_, _> = sources.iter().map(|source| {
+        (file_key(&source.path.to_string_lossy()), source)
+    }).collect();
     let reference_axis = document.reference_axis.or_else(|| document.measurements.get(document.driving).map(|value| value.axis));
     let mut encoder=Encoder::new();
-    let native=encoder.value(&serde_json::to_value(document)?);
-    let mut datasets=vec![];let mut points=vec![];let mut options=BTreeMap::new();
+    let mut native_document = document.clone();
+    native_document.embedded_sources = Default::default();
+    native_document.embedded_autospectra = Default::default();
+    let mut native = encoder.value(&serde_json::to_value(native_document)?);
+    if !document.embedded_sources.is_empty() {
+        native["value"].as_array_mut().ok_or_else(invalid)?
+            .push(json!(["embedded_sources", encoder.source_catalog(&document.embedded_sources)?]));
+    }
+    if !document.embedded_autospectra.is_empty() {
+        native["value"].as_array_mut().ok_or_else(invalid)?
+            .push(json!(["embedded_autospectra", encoder.autospectrum_catalog(&document.embedded_autospectra)?]));
+    }
+    let python_groups::PythonGroups { mut datasets, mut points, mut options, measurements, drafts } =
+        python_groups::export(&mut encoder, document, reference_axis, &mut sources)?;
     for (i,m) in document.measurements.iter().enumerate(){
+        if measurements.contains(&i) { continue; }
+        let mut effective;
+        let m = if let Some(options) = document.file_options.get(&file_key(&m.file_name)) {
+            effective = m.clone();
+            options.apply(&mut effective);
+            &effective
+        } else {
+            m
+        };
         let filename=format!("native-frf-{:03}.npz",i+1);let mut channels=vec![String::new();3];let mut scales=vec!["1".to_string();3];
         channels[m.axis]="2".into();scales[m.axis]=m.response_factor.to_string();
         // A separate embedded dataset keeps each original frequency grid intact.
@@ -513,12 +775,29 @@ pub fn save(path:&Path,document:&Document)->Result<()>{
             "force_factor":m.force_factor,"response_factor":1.,"force_axis":force_axis.map(|i|["X","Y","Z"][i]).unwrap_or(""),
             "force_unit_auto":false}));
     }
-    for row in &document.geometry_points {
-        let mut point = vec![json!(row.enabled), json!(row.point), json!(row.file_name)];
-        point.extend(row.channels.map(|value| json!(value.to_string())));
-        point.extend(row.factors.map(|value| json!(value.to_string())));
-        point.extend(row.coordinates.map(|value| json!(value.to_string())));
-        points.push(Value::Array(point));
+    let next_id = datasets.iter().filter_map(|dataset| dataset["value"]["id"].as_u64())
+        .max().unwrap_or_default() as usize + 1;
+    for (offset, source) in sources.values().enumerate() {
+        datasets.push(analysis_export::dataset(&mut encoder, next_id + offset, source, &[])?);
+    }
+    if !source_order.is_empty() {
+        datasets.sort_by_cached_key(|row| {
+            row["value"]["path"]["value"].as_str()
+                .and_then(|path| source_order.get(&file_key(path)).copied())
+                .unwrap_or(usize::MAX)
+        });
+    }
+    for (index, row) in document.geometry_points.iter().enumerate() {
+        if !drafts.contains(&index) {
+            points.push(python_groups::point(row));
+        }
+    }
+    if !document.point_order.is_empty() {
+        let positions = crate::point_map::order_positions(&document.point_order);
+        points.sort_by_cached_key(|row| {
+            let key = crate::point_map::order_key(row[1].as_str().unwrap_or_default(), row[2].as_str().unwrap_or_default());
+            positions.get(&key).copied().unwrap_or(usize::MAX)
+        });
     }
     let settings=&document.settings;
     let views = &document.preview_views;
@@ -575,19 +854,35 @@ pub fn save(path:&Path,document:&Document)->Result<()>{
         }
         Ok::<_, Error>(encoder.object(encoded))
     }).transpose()?;
-    let state=json!({"points":points,"lines":document.lines.iter().map(|[a,b]|json!([true,a,b,"native"])).collect::<Vec<_>>(),
-        "auto_peaks":document.candidates.as_ref().map(|v|v.candidates.iter().map(|r|r.frequency_hz).collect::<Vec<_>>()).unwrap_or_default(),
-        "manual_peaks":[],"active_frequency":document.local_frequency_hz,"last_mode":null,
-        "controls":{"frequency_edit":document.local_frequency_hz.unwrap_or(1.),"view_azimuth_spin":-35.,"view_elevation_spin":25.,
+    let line_rows: Vec<_> = if document.line_rows.is_empty() {
+        document.lines.iter().map(|[a,b]|json!([true,a,b,"native"])).collect()
+    } else {
+        document.line_rows.iter().map(|row| json!([row.enabled, row.endpoints[0], row.endpoints[1], row.source])).collect()
+    };
+    let list = document.candidate_list.as_ref();
+    let automatic = list.and_then(|list| list.automatic.as_deref()).map_or_else(
+        || document.candidates.as_ref().map(|result| result.candidates.iter().map(|candidate| candidate.frequency_hz).collect()).unwrap_or_default(),
+        <[f64]>::to_vec,
+    );
+    let state=json!({"points":points,"lines":line_rows,
+        "auto_peaks":automatic,
+        "manual_peaks":list.map(|list| list.manual.as_slice()).unwrap_or_default(),
+        "active_frequency":list.map_or(document.local_frequency_hz, |list| list.active_hz),"last_mode":null,
+        "controls":{"frequency_edit":list.and_then(|list| list.editor_hz).or(document.local_frequency_hz).unwrap_or(1.),"view_azimuth_spin":-35.,"view_elevation_spin":25.,
             "mode_gain_spin":playback.gain,"gif_frame_count_spin":playback.gif_frames},
         "phase_index":phase_index,"preview_tab":usize::from(views.mode_selected),"work_tab":0,"cameras":cameras,
         "identification":{"schema_version":1,"files":options,"controls":{
             "modal_frequency_min":settings.minimum_hz,"modal_frequency_max":settings.maximum_hz,"modal_max_order":settings.maximum_order,
             "modal_frequency_tol":settings.frequency_tolerance,"modal_damping_tol":settings.damping_tolerance,
             "modal_mac_tol":settings.mac_tolerance,"modal_fit_tol":settings.maximum_fit_error,"modal_complexity_tol":settings.maximum_complexity},
-            "driver":document.measurements.get(document.driving).map(|measurement| &measurement.point),
+            "driver":document.identification_controls.as_ref().map_or_else(
+                || document.measurements.get(document.driving).map(|measurement| measurement.point.as_str()),
+                |controls| controls.driver.as_deref()).unwrap_or("请选择"),
             "direction":reference_axis.unwrap_or(0),
-            "force_confirm":false,"driver_confirm":false,"stale":true,"result":null},
+            "force_confirm":document.identification_controls.as_ref().is_some_and(|controls| controls.force_confirmed),
+            "driver_confirm":document.identification_controls.as_ref().is_some_and(|controls| controls.driver_confirmed),
+            "selected_result":views.current_result_row.map_or(-1, |index| index as i64),
+            "stale":true,"result":null},
         "candidate_search":{"settings":document.candidate_settings,"result":document.candidates.as_ref().map(|result| {
             let mut result = result.clone();
             result.stale = true;
@@ -680,7 +975,7 @@ fn decode(value:&Value,arrays:&BTreeMap<String,Vec<u8>>,depth:usize)->Result<Val
         _=>Err(Error::Invalid(format!("未知模态会话类型：{kind}"))),
     }
 }
-pub fn load(path:&Path)->Result<Document>{
+fn read_archive(path: &Path) -> Result<Value> {
     let mut archive=zip::ZipArchive::new(File::open(path)?).map_err(format_error)?;
     if archive.len()>10000{return Err(invalid());}
     let mut total=0u64;let mut arrays=BTreeMap::new();let mut wire=None;let mut names=HashSet::new();
@@ -698,16 +993,30 @@ pub fn load(path:&Path)->Result<Document>{
     }
     let wire:Value=wire.ok_or_else(invalid)?;
     if wire["format"]!="vianalysis-modal"||wire["version"]!=1{return Err(invalid());}
-    let state=decode(&wire["state"],&arrays,0)?;
-    let mut document: Document = if let Some(native)=state.get("native_state"){serde_json::from_value(native.clone())?}else{from_python(&state)?};
+    decode(&wire["state"],&arrays,0)
+}
+
+pub fn load(path: &Path) -> Result<Document> {
+    document_from_state(&read_archive(path)?)
+}
+
+pub fn load_for_analysis(path: &Path, cancel: &std::sync::atomic::AtomicBool)
+    -> Result<(Document, Vec<AnalysisDataset>)>
+{
+    let state = read_archive(path)?;
+    let document = document_from_state(&state)?;
+    let datasets = analysis_sources::read(&state["datasets"], cancel)?;
+    Ok((document, datasets))
+}
+
+fn document_from_state(state: &Value) -> Result<Document> {
+    let mut document: Document = if let Some(native)=state.get("native_state"){serde_json::from_value(native.clone())?}else{from_python(state)?};
     document.validate()?;
     if let Some(result) = document.candidates.as_mut().filter(|result| !result.stale) {
-        let group = ReferenceGroup::new(document.measurements.iter().zip(document.included.iter().copied()),
-            document.driving, document.reference_axis);
-        if group.excluded > 0 {
-            let request = group.candidate_request(&document.settings, &document.candidate_settings);
-            result.stale = candidate_fingerprint(&request).as_ref() != Some(&result.fingerprint);
-        }
+        let group = ReferenceGroup::configured(document.measurements.iter().zip(document.included.iter().copied()),
+            document.driving, document.reference_axis, Some(&document.file_options));
+        let request = group.candidate_request(&document.settings, &document.candidate_settings);
+        result.stale = candidate_fingerprint(&request).as_ref() != Some(&result.fingerprint);
     }
     Ok(document)
 }
@@ -742,8 +1051,8 @@ fn from_python(state:&Value)->Result<Document>{
         return Err(invalid());
     };
     if let Some(mut draft) = draft.take() {
-        let group = ReferenceGroup::new(draft.measurements.iter().zip(draft.included.iter().copied()),
-            draft.driving, draft.reference_axis);
+        let group = ReferenceGroup::configured(draft.measurements.iter().zip(draft.included.iter().copied()),
+            draft.driving, draft.reference_axis, Some(&draft.file_options));
         let input = group.identification_request(&draft.settings)
             .and_then(|request| modal::prepare(&request.measurements, request.driving_index, &request.settings).ok());
         if let Some(input) = input.filter(|input| matches_python_result(input, &result, rows)) {
@@ -780,15 +1089,16 @@ fn from_python(state:&Value)->Result<Document>{
     result.fingerprint=input.fingerprint.clone();
     suppress_cross_implementation_qualification(&mut result);
     result.diagnostics.push("由 Python 会话的 SI 位移/力 FRF 恢复；原工程换算未重复应用，质量与稳定性需重新识别".into());
-    let lines=state["lines"].as_array().map(|rows|rows.iter().filter_map(|r|{
-        if r[0].as_bool()!=Some(true){return None;}Some([r[1].as_str()?.to_string(),r[2].as_str()?.to_string()])
-    }).collect()).unwrap_or_default();
+    let geometry_points = legacy_geometry(state)?;
+    let (line_rows, lines) = legacy_lines(state, &measurements, &geometry_points);
     let candidate_settings=state.get("candidate_search").and_then(|v|v.get("settings")).map(|v|serde_json::from_value(v.clone())).transpose()?.unwrap_or_default();
     let stale = state["identification"]["stale"].as_bool() == Some(true);
     Ok(Document{included:vec![true;measurements.len()],driving:input.driving_index,settings:input.settings.clone(),
+        identification_controls:python_identification_controls(state),
+        candidate_list:CandidateList::from_python(state),
         preview_views: legacy_preview_views(state)?,local_frequency_hz: legacy_local_frequency(state),
-        geometry_points: legacy_geometry(state)?,
-        candidate_settings,measurements,lines,identified:(!stale).then_some(Identified{input,result}),
+        geometry_points,
+        candidate_settings,measurements,lines,line_rows,identified:(!stale).then_some(Identified{input,result}),
         candidates: legacy_candidates(state),
         warnings:vec![if stale {
             "已从历史结果恢复共同频段；原始 FRF 未嵌入，请重新识别".into()
@@ -854,50 +1164,69 @@ fn from_python_inputs(state:&Value)->Result<Document>{
     if let Some(value)=controls["modal_max_order"].as_f64(){if value.fract()!=0.||value<0.{return Err(invalid());}settings.maximum_order=value as usize;}
     let direction=state["identification"]["direction"].as_u64().unwrap_or(0)as usize;
     if direction>2{return Err(invalid());}
-    let basename=|path:&str|path.rsplit(['\\','/']).next().unwrap_or(path).to_string();
-    let endpoint=|dataset:&Value,key:&str|->(String,f64){
-        let metadata = &dataset["metadata"]["legacy_channels"][key];
-        if let Some(series)=dataset["series"].as_array().and_then(|rows|rows.iter().find(|row| {
-            row["channel_key"] == key || metadata["label"].as_str().is_some_and(|label| {
-                row["channel_key"] == label || row["display_name"] == label
-            })
-        })){
-            return (series["unit"].as_str().unwrap_or("").into(),series["scale"].as_f64().unwrap_or(1.));
-        }
-        (metadata["eu_string"].as_str().unwrap_or("").into(),metadata["euscale_fac"].as_f64().unwrap_or(1.))
-    };
+    let (embedded_sources, file_options) = python_sources::read(datasets, &state["identification"]["files"])?;
+    let embedded_autospectra = python_sources::read_autospectra(datasets)?;
     let points = rows.iter().map(|row| python_point_row(row.as_array().ok_or_else(invalid)?))
         .collect::<Result<Vec<_>>>()?;
+    let sources: Vec<_> = points.iter().map(|point| {
+        let name = &point.file_name;
+        datasets.iter().find(|dataset| dataset["path"].as_str().is_some_and(|path| {
+            file_key(path) == file_key(name)
+        })).or_else(|| datasets.iter().find(|dataset| dataset["path"].as_str().is_some_and(|path| {
+            matches_source(name, path, dataset["name"].as_str().unwrap_or(""))
+        })))
+    }).collect();
     let mut mapped_axes = BTreeMap::new();
-    for point in points.iter().filter(|point| point.enabled && !point.is_geometry_only()) {
-        let axes = mapped_axes.entry(point.file_name.as_str()).or_insert(0u8);
+    for (point, source) in points.iter().zip(&sources).filter(|(point, _)| point.enabled && !point.is_geometry_only()) {
+        let Some(path) = source.and_then(|dataset| dataset["path"].as_str()) else { continue };
+        let axes = mapped_axes.entry(path).or_insert(0u8);
         for (axis, &channel) in point.channels.iter().enumerate() {
             if channel > 0 { *axes |= 1 << axis; }
         }
     }
     let mut warnings = Vec::new();
     let mut measurements=vec![];let mut included=vec![];
-    for point in &points {
-        if point.is_geometry_only() { continue; }
-        let file = point.file_name.as_str();
-        let dataset=datasets.iter().find(|d|d["path"].as_str().map_or(false,|p|basename(p)==file))
-            .ok_or_else(||Error::Invalid(format!("测点映射文件不存在：{file}")))?;
+    let mut geometry_points = Vec::new();
+    let mut point_order = Vec::new();
+    for (mut point, source) in points.into_iter().zip(sources) {
+        if point.point.is_empty() { continue; }
+        if let Some(path) = source.and_then(|dataset| dataset["path"].as_str()) {
+            point_order.push(crate::point_map::order_key(&point.point, path));
+        } else {
+            point_order.push(point.order_key());
+        }
+        if point.is_geometry_only() {
+            geometry_points.push(point);
+            continue;
+        }
+        let Some(dataset) = source else {
+            warnings.push(format!("测点映射文件不存在：{}", point.file_name));
+            geometry_points.push(point);
+            continue;
+        };
         if dataset["continuous_segments"].as_array().map_or(false,|rows|!rows.is_empty()){return Err(Error::Invalid("模态会话必须包含已嵌入的数据".into()));}
         let path=dataset["path"].as_str().ok_or_else(invalid)?;
+        let file = point.file_name.clone();
+        point.file_name = path.into();
         let options=&state["identification"]["files"][path];
         let force_axis = match options["force_axis"].as_str().unwrap_or("") {
             "X" => Some(0),
             "Y" => Some(1),
             "Z" => Some(2),
-            _ => mapped_axes.get(file).and_then(|axes| {
+            _ => mapped_axes.get(path).and_then(|axes| {
                 (axes.count_ones() == 1).then(|| axes.trailing_zeros() as usize)
             }),
         };
         let frf=dataset["frf"].as_object().ok_or_else(invalid)?;
-        let forces:HashSet<_>=frf.keys().filter_map(|key|key.split_once("->").map(|p|p.0)).collect();
-        let force=if let Some(force)=options["force_key"].as_str().filter(|v|!v.is_empty()){force}
-            else if forces.len()==1{forces.iter().next().copied().unwrap()}else{return Err(Error::Invalid(format!("{file}：力参考不唯一，请先在 Python 版中明确力参考")));};
+        let forces: std::collections::BTreeSet<_> = frf.keys().filter_map(|key|key.split_once("->").map(|p|p.0)).collect();
+        let forces: Vec<_> = forces.into_iter().collect();
+        let Some(force) = selected_force(&forces, options["force_key"].as_str()) else {
+            warnings.push(format!("{file}：没有唯一可用的力参考"));
+            geometry_points.push(point);
+            continue;
+        };
         let frequency:Vec<f64>=serde_json::from_value(dataset["frequency_hz"].clone())?;
+        let mut keep_mapping = false;
         for axis in 0..3{
             let number = point.channels[axis];
             if number==0{continue;}
@@ -920,39 +1249,84 @@ fn from_python_inputs(state:&Value)->Result<Document>{
                 .filter(|(f,r)|*f==force&&aliases.contains(*r)).map(|(_,r)|(key,r,values))).collect::<Vec<_>>();
             if matches.is_empty(){
                 warnings.push(format!("{}-{}：未找到对应复数 FRF", point.point, ["X", "Y", "Z"][axis]));
+                keep_mapping = true;
                 continue;
             }
-            if matches.len()!=1{return Err(Error::Invalid("测点对应多个 FRF，无法唯一匹配".into()));}
+            if matches.len() != 1 {
+                warnings.push(format!("{}-{}：测点对应多个 FRF，无法唯一匹配", point.point, ["X", "Y", "Z"][axis]));
+                keep_mapping = true;
+                continue;
+            }
             let (key,response,values)=matches[0];
-            let (response_unit,response_scale)=endpoint(dataset,response);let (force_unit,force_scale)=endpoint(dataset,force);
-            let unit=options["response_unit"].as_str().filter(|v|*v!="按通道单位"&&!v.is_empty()).unwrap_or(&response_unit);
+            let (response_unit,response_scale)=python_sources::endpoint(dataset,response);
+            let (force_unit,force_scale)=python_sources::endpoint(dataset,force);
+            keep_mapping |= crate::point_map::channel_number(response) != Some(number);
             measurements.push(Measurement{
                 label:format!("{}-{} | {file} | {key}",point.point,["X","Y","Z"][axis]),
                 file_name:path.into(),force_key:force.into(),response_key:response.into(),point:point.point.clone(),
                 axis,coordinates:point.coordinates,frequency_hz:frequency.clone(),
-                values:serde_json::from_value(values.clone())?,response_unit:unit.into(),
-                force_unit:options["force_unit"].as_str().filter(|v|*v!="请选择"&&!v.is_empty()).unwrap_or(&force_unit).into(),
-                response_factor:point.factors[axis]*response_scale*options["response_factor"].as_f64().unwrap_or(1.),
-                force_factor:force_scale*options["force_factor"].as_f64().unwrap_or(1.),
+                values:serde_json::from_value(values.clone())?,response_unit,
+                force_unit,
+                response_factor:point.factors[axis] * response_scale,
+                force_factor:force_scale,
                 coherence:dataset["coherence"].get(key).map(|v|serde_json::from_value(v.clone())).transpose()?.unwrap_or_default(),
                 force_axis,mass_warning:amplitude_warning(dataset,force)?,
             });
             included.push(point.enabled);
         }
+        if keep_mapping { geometry_points.push(point); }
     }
     let driver=state["identification"]["driver"].as_str().unwrap_or("");
     let matches_direction = |m: &Measurement| m.axis == direction && m.force_axis.map_or(true, |axis| axis == direction);
-    let driving=measurements.iter().zip(&included).position(|(m, &enabled)| enabled && m.point==driver && matches_direction(m))
+    let driving=measurements.iter().zip(&included).rposition(|(m, &enabled)| enabled && m.point==driver && matches_direction(m))
         .or_else(|| measurements.iter().zip(&included).position(|(m, &enabled)| enabled && matches_direction(m)))
         .or_else(|| included.iter().position(|&enabled| enabled)).unwrap_or(0);
-    let lines=state["lines"].as_array().map(|rows|rows.iter().filter_map(|r|{
-        if r[0].as_bool()!=Some(true){return None;}Some([r[1].as_str()?.to_string(),r[2].as_str()?.to_string()])
-    }).collect()).unwrap_or_default();
+    let (line_rows, lines) = legacy_lines(state, &measurements, &geometry_points);
     let candidate_settings=state.get("candidate_search").and_then(|v|v.get("settings")).map(|v|serde_json::from_value(v.clone())).transpose()?.unwrap_or_default();
     warnings.insert(0, "已恢复 Python 会话复数 FRF 与测点映射".into());
-    Ok(Document{measurements,included,driving,reference_axis:Some(direction),settings,candidate_settings,lines,preview_views:legacy_preview_views(state)?,
-        local_frequency_hz:legacy_local_frequency(state),geometry_points:legacy_geometry(state)?,
+    Ok(Document{measurements,included,driving,reference_axis:Some(direction),settings,candidate_settings,lines,line_rows,preview_views:legacy_preview_views(state)?,
+        identification_controls:python_identification_controls(state),
+        candidate_list:CandidateList::from_python(state),
+        embedded_sources: Arc::new(embedded_sources), embedded_autospectra: Arc::new(embedded_autospectra), file_options,
+        local_frequency_hz:legacy_local_frequency(state),geometry_points,point_order,
         candidates: legacy_candidates(state), warnings,..Default::default()})
+}
+
+fn python_identification_controls(state: &Value) -> Option<IdentificationControls> {
+    let identification = state.get("identification")?.as_object()?;
+    let driver = identification.get("driver").and_then(Value::as_str)
+        .filter(|point| !point.trim().is_empty() && *point != "请选择").map(str::to_owned);
+    Some(IdentificationControls {
+        driver,
+        force_confirmed: identification.get("force_confirm").and_then(Value::as_bool).unwrap_or(false),
+        driver_confirmed: identification.get("driver_confirm").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+fn legacy_lines(state: &Value, measurements: &[Measurement], geometry: &[crate::point_map::Row])
+    -> (Vec<LineRow>, Vec<[String; 2]>)
+{
+    let rows: Vec<_> = state["lines"].as_array().into_iter().flatten().filter_map(|row| {
+        Some(LineRow {
+            enabled: row[0].as_bool()?,
+            endpoints: [row[1].as_str()?.into(), row[2].as_str()?.into()],
+            source: row[3].as_str().unwrap_or("manual").into(),
+        })
+    }).collect();
+    let lines = active_lines(&rows, measurements.iter().map(|row| row.point.as_str())
+        .chain(geometry.iter().map(|row| row.point.as_str())));
+    (rows, lines)
+}
+
+pub fn active_lines<'a>(rows: &[LineRow], points: impl IntoIterator<Item = &'a str>) -> Vec<[String; 2]> {
+    let point_keys: HashSet<_> = points.into_iter().map(|point| point.trim().to_uppercase()).collect();
+    rows.iter().filter(|row| row.enabled).filter_map(|row| {
+        let [left, right] = row.endpoints.each_ref().map(|endpoint| endpoint.trim());
+        let (left_key, right_key) = (left.to_uppercase(), right.to_uppercase());
+        (!left.is_empty() && !right.is_empty() && left_key != right_key
+            && point_keys.contains(&left_key) && point_keys.contains(&right_key))
+            .then(|| [left.to_owned(), right.to_owned()])
+    }).collect()
 }
 
 fn python_point_row(fields: &[Value]) -> Result<crate::point_map::Row> {
@@ -1043,6 +1417,8 @@ fn legacy_preview_views(state: &Value) -> Result<PreviewViews> {
         mode_selected: state["preview_tab"].as_u64() == Some(1),
         playback,
         single_frequency,
+        current_result_row: state["identification"]["selected_result"].as_u64()
+            .filter(|&index| index < 40).map(|index| index as usize),
         ..Default::default()
     })
 }
@@ -1083,6 +1459,9 @@ fn read_single_frequency_preview(mode: &Value, gain: f64) -> Result<SingleFreque
 }
 fn amplitude_warning(dataset:&Value,force:&str)->Result<String>{
     let metadata=&dataset["metadata"];
+    if let Some(warnings)=metadata["native_modal_amplitude_warnings"].as_object(){
+        return Ok(warnings.get(force).and_then(Value::as_str).unwrap_or("").into());
+    }
     if let Some(warning)=metadata["native_modal_amplitude_warning"].as_str().filter(|v|!v.is_empty()){return Ok(warning.into());}
     let index=metadata["legacy_config_state"].get("window_index").unwrap_or(&metadata["legacy_winsel"]);
     let window=metadata["processing_window"].as_str().unwrap_or("").to_lowercase();
@@ -1105,6 +1484,41 @@ fn amplitude_warning(dataset:&Value,force:&str)->Result<String>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn modal_line_table_keeps_drafts_in_native_and_python_session_state() {
+        let geometry = |name: &str, x| crate::point_map::Row {
+            point: name.into(), file_name: String::new(), channels: [0; 3], factors: [1.; 3],
+            coordinates: [x, 0., 0.], enabled: true,
+        };
+        let edge = |a: &str, b: &str| [a.to_owned(), b.to_owned()];
+        let line_rows = vec![
+            LineRow::new(edge("P1", "测点 A"), "manual"),
+            LineRow { enabled: false, endpoints: edge("P1", "P3"), source: "auto".into() },
+            LineRow::new(edge("P3", ""), "manual"),
+        ];
+        let document = Document {
+            lines: vec![edge("P1", "测点 A")],
+            line_rows,
+            geometry_points: vec![geometry("P1", 0.), geometry("测点 A", 1.), geometry("P3", 2.)],
+            ..Default::default()
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("lines.vnamodal");
+        save(&path, &document).unwrap();
+        let reopened = load(&path).unwrap();
+        assert_eq!(reopened.line_rows, document.line_rows);
+        assert_eq!(reopened.lines, document.lines);
+
+        let mut archive = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let root: Value = serde_json::from_reader(archive.by_name("session.json").unwrap()).unwrap();
+        let state = decode(&root["state"], &BTreeMap::new(), 0).unwrap();
+        assert_eq!(state["lines"], json!([[true, "P1", "测点 A", "manual"],
+            [false, "P1", "P3", "auto"], [true, "P3", "", "manual"]]));
+        let (table, active) = legacy_lines(&state, &[], &document.geometry_points);
+        assert_eq!(table, document.line_rows);
+        assert_eq!(active, document.lines);
+    }
+
     #[test]
     fn modal_numpy_reader_bounds_shape_before_allocating_and_keeps_fortran_axes(){
         let header=b"{'descr': '<f8', 'fortran_order': False, 'shape': (18446744073709551615, 2), }\n";
