@@ -62,6 +62,7 @@ impl Fixture {
                     let code = head[1];
                     let mut reply = match code {
                         b'D' => descriptor.to_vec(),
+                        b'V' => vec![b'!', b'V', 7, 2, 0],
                         b'A' => vec![b'!', b'A', 8, payload[0], if bad_type && payload[0] == 2 { 7 } else { 6 }, 1],
                         b'B' => vec![b'!', b'B', 8, payload[0], 0xaa, 0b1111_0000],
                         b'S' if start_ack_lost => continue 'connections,
@@ -195,14 +196,59 @@ fn failed_preflight_writes_no_settings_and_unconfirmed_stop_is_reported() {
 }
 
 #[test]
-fn read_only_probe_only_requests_device_descriptor() {
+fn read_only_probe_reports_firmware_and_selected_channel_configurations() {
     let directory = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(&directory.path().join("unused.json"), false, false, false);
     let runtime = Runtime::with_host_executable(Product::Test, Some(PathBuf::from(env!("CARGO_BIN_EXE_PythonVNATest"))));
-    runtime.request(Request::ProbeNetDaq { device: fixture.endpoint.clone() });
+    let device = format!("{},0.5", fixture.endpoint);
+    runtime.request(Request::ProbeNetDaq { device: device.clone(), channels: vec![4, 1] });
     let state = wait(&runtime, |state| !state.busy && state.status.starts_with("NetDAQ 设备描述"));
-    assert!(state.status.ends_with("0d"));
-    assert_eq!(state.hardware_connection("netdaq", &fixture.endpoint), Some(true));
+    let report = state.netdaq_probe.as_ref().unwrap();
+    assert!(report.descriptor_hex.ends_with("0d"));
+    assert_eq!(report.firmware_hex, "2156070200800d");
+    assert_eq!(report.channels.keys().copied().collect::<Vec<_>>(), [1, 4]);
+    assert_eq!(report.channels[&4].channel_type, 6);
+    assert_eq!(report.channels[&4].config_bytes, 1);
+    assert_eq!(report.channels[&4].current_configuration_hex, "aaf0");
+    assert_eq!(state.hardware_connection("netdaq", &device), Some(true));
     assert_eq!(state.hardware_connection("netdaq", "127.0.0.1:1"), None);
-    assert_eq!(fixture.wait(), vec![(b'D', vec![])]);
+    assert_eq!(fixture.wait(), vec![
+        (b'D', vec![]), (b'V', vec![]),
+        (b'A', vec![4]), (b'B', vec![4]), (b'A', vec![1]), (b'B', vec![1]),
+    ]);
+}
+
+#[test]
+fn cancelling_silent_descriptor_query_releases_the_host_and_allows_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let device = format!("127.0.0.1,{},60003,10", listener.local_addr().unwrap().port());
+    let (ready, waiting) = mpsc::channel();
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut request = [0; 6];
+        stream.read_exact(&mut request).unwrap();
+        assert_eq!(&request[..3], b"!D\x05");
+        ready.send(()).unwrap();
+        match stream.read(&mut request) {
+            Ok(0) => {},
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) => {},
+            other => panic!("Expected cancelled probe to disconnect, got {other:?}"),
+        }
+    });
+    let runtime = Runtime::with_host_executable(Product::Test, Some(PathBuf::from(env!("CARGO_BIN_EXE_PythonVNATest"))));
+    runtime.request(Request::ProbeNetDaq { device, channels: vec![1] });
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    runtime.request(Request::Stop);
+    let cancelled = wait(&runtime, |state| !state.busy && state.device_query_revision == 1);
+    assert_eq!(cancelled.status, "已取消设备查询");
+    assert!(cancelled.netdaq_probe.is_none());
+    peer.join().unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(&directory.path().join("retry.json"), false, false, false);
+    runtime.request(Request::ProbeNetDaq { device: fixture.endpoint.clone(), channels: vec![] });
+    let retried = wait(&runtime, |state| !state.busy && state.device_query_revision == 2);
+    assert!(retried.netdaq_probe.unwrap().channels.is_empty());
+    assert_eq!(fixture.wait(), vec![(b'D', vec![]), (b'V', vec![])]);
 }

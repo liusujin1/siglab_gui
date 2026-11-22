@@ -30,23 +30,3 @@ pub(super) fn preview_grid(frequencies: &[f64]) -> Option<(f64, usize)> {
     let count = (rate / spacing).round_ties_even().clamp(32., 30_000.) as usize;
     Some((rate, count + count % 2))
 }
-
-pub(super) fn interpolation_grid(
-    frequencies: &[f64],
-    step: f64,
-    duration: f64,
-    points: Option<usize>,
-) -> Option<(f64, usize)> {
-    let spacing = median_spacing(frequencies)?;
-    let rate = if let Some(count) = points {
-        (count.checked_sub(1)? as f64 / duration).max(1e-20)
-    } else {
-        step.recip().max(2. * (frequencies.last()? + spacing))
-    };
-    if !rate.is_finite() || rate <= 0. || !duration.is_finite() || duration <= 0. {
-        return None;
-    }
-    let count =
-        points.unwrap_or_else(|| ((rate * duration).floor() + 1.).clamp(2., 30_000.) as usize);
-    (count >= 2).then_some((rate, count))
-}

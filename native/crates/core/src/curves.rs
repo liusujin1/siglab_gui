@@ -103,6 +103,10 @@ pub fn apply_power_profile(source:&RealCurve,control:&RealCurve)->Result<RealCur
     for value in &mut fitted.y{*value=10f64.powf(*value/10.0);}
     Ok(fitted)
 }
+
+pub fn preview_power_profile(source: &RealCurve, control: &RealCurve) -> Option<RealCurve> {
+    apply_power_profile(source, control).ok().filter(|edited| edited.x.len() >= 2)
+}
 pub fn sample_db_points(source:&RealCurve,count:usize,power_values:bool,maximum:Option<usize>,threshold:Option<f64>)->Result<RealCurve>{
     sample_db_points_on_grid(source, count, power_values, &[], maximum, threshold)
 }
@@ -306,12 +310,65 @@ pub struct DerivationOptions{
     pub regularization_floor:f64,
     pub coherence:Option<RealCurve>,
     pub coherence_floor:f64,
+    pub automatic_coherence:bool,
     pub transfer_factor:f64,
     pub input_factor:f64,
     pub frequency_min_hz:Option<f64>,
     pub frequency_max_hz:Option<f64>,
     pub transfer_profile: Option<RealCurve>,
     pub output_quantity: Option<OutputQuantity>,
+    pub allow_dimensionless: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_psd_profile: Option<ResultPsdProfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResultPsdProfile {
+    pub label: String,
+    pub control: RealCurve,
+}
+
+impl ResultPsdProfile {
+    pub fn from_legacy(label: String, frequency: Vec<f64>, db: Vec<f64>) -> Result<Self> {
+        if frequency.len() != db.len() {
+            return Err(Error::Invalid("频率和值的数量不一致。".into()));
+        }
+        let mut rows: Vec<_> = frequency.into_iter().zip(db)
+            .filter(|(f, value)| f.is_finite() && *f > 0. && value.is_finite())
+            .collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if rows.len() < 2 {
+            return Err(Error::Invalid("至少需要 2 个有效控制点。".into()));
+        }
+        if rows.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(Error::Invalid("控制点包含重复频率，请合并后再计算。".into()));
+        }
+        let (x, y) = rows.into_iter().unzip();
+        let profile = Self { label, control: RealCurve { x, y } };
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    pub fn matches_target(&self, target: &str, direction: Direction, gain: f64) -> bool {
+        let destination = match direction {
+            Direction::BaseToTop => "顶部估算",
+            Direction::TopToBase => "地基估算",
+        };
+        let mut label = format!("{target} -> {destination}");
+        if gain.is_finite() && (gain - 1.).abs() > 2e-12 {
+            label.push_str(&format!(" (x{})", units::format_significant(gain, 6)));
+        }
+        self.label == label
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.control.validate()?;
+        if self.label.is_empty() || self.label.len() > 4096
+            || !(2..=4096).contains(&self.control.x.len()) || self.control.x[0] <= 0. {
+            return Err(Error::Invalid("配方的 PSD 控制点或曲线标识无效".into()));
+        }
+        Ok(())
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputQuantity {
@@ -334,12 +391,65 @@ impl OutputQuantity {
 }
 
 impl Default for DerivationOptions{
-    fn default()->Self{Self{direction:Direction::BaseToTop,regularization_floor:0.0,coherence:None,coherence_floor:1e-6,
+    fn default()->Self{Self{direction:Direction::BaseToTop,regularization_floor:0.0,coherence:None,coherence_floor:1e-6,automatic_coherence:false,
         transfer_factor:1.,input_factor:1.,frequency_min_hz:None,frequency_max_hz:None,
-        transfer_profile:None,output_quantity:None}}
+        transfer_profile:None,output_quantity:None,allow_dimensionless:true,result_psd_profile:None}}
+}
+
+#[derive(Clone, Copy)]
+pub enum DerivationScalar {
+    Factor,
+    ReverseFloor,
+}
+
+impl DerivationScalar {
+    pub fn decimals(self) -> usize {
+        match self {
+            Self::Factor => 1,
+            Self::ReverseFloor => 9,
+        }
+    }
+
+    pub fn maximum(self) -> f64 {
+        match self {
+            Self::Factor => 1e12,
+            Self::ReverseFloor => 1e6,
+        }
+    }
+
+    pub fn committed(self, value: f64) -> f64 {
+        if value <= 0.0 {
+            return 0.0;
+        }
+        let value = value.min(self.maximum());
+        let decimals = self.decimals();
+        let midpoint = value * f64::from(1_u32 << (decimals + 1));
+        // Qt rounds exact decimal midpoints up. In binary these are odd multiples of 2^-(n+1).
+        let value_for_rounding = if midpoint % 2.0 == 1.0 {
+            f64::from_bits(value.to_bits() + 1)
+        } else {
+            value
+        };
+        format!("{value_for_rounding:.decimals$}").parse().unwrap_or(value)
+    }
 }
 
 impl DerivationOptions {
+    pub(crate) fn applied_coherence_floor(&self) -> f64 {
+        let value = if self.automatic_coherence { self.regularization_floor } else { self.coherence_floor };
+        value.max(1e-20)
+    }
+
+    pub fn input_unit_warning(&self, unit: &str) -> Result<Option<&'static str>> {
+        if !units::is_dimensionless(unit) {
+            return Ok(None);
+        }
+        if self.allow_dimensionless {
+            return Ok(Some("本次按无量纲数据继续，导出元数据会记录此覆盖。"));
+        }
+        Err(Error::Invalid("待换算数据单位为空或无量纲，请确认后勾选“按无量纲继续”。".into()))
+    }
+
     /// The frequency limits and coherence correction apply to PSD, not measured time.
     pub fn for_measured_time(mut self) -> Self {
         self.frequency_min_hz = None;
@@ -371,6 +481,7 @@ impl DerivationOptions {
             }
         }
         if let Some(quantity) = &self.output_quantity { quantity.conversion()?; }
+        if let Some(profile) = &self.result_psd_profile { profile.validate()?; }
         Ok(())
     }
 
@@ -383,7 +494,7 @@ impl DerivationOptions {
         Ok([start, end])
     }
 
-    fn edited_transfer(&self, transfer: &ComplexCurve) -> Result<Option<ComplexCurve>> {
+    pub(crate) fn edited_transfer(&self, transfer: &ComplexCurve) -> Result<Option<ComplexCurve>> {
         let Some(control) = &self.transfer_profile else { return Ok(None); };
         let mut transfer = transfer.clone();
         transfer.y.iter_mut().for_each(|value| *value *= self.transfer_factor);
@@ -394,40 +505,64 @@ impl DerivationOptions {
 }
 
 pub fn derive_power(psd:&RealCurve,transfer:&ComplexCurve,options:&DerivationOptions)->Result<RealCurve>{
-    derive_power_on_grid(sorted_points(&psd.x, &psd.y, true), transfer, options)?
+    derive_power_on_grid(sorted_points(&psd.x, &psd.y, true), transfer, options, None)?
         .ok_or_else(|| Error::Invalid("No valid PSD derivation overlap".into()))
 }
 
 pub(crate) fn derive_power_if_available(
     psd: &RealCurve, transfer: &ComplexCurve, options: &DerivationOptions,
 ) -> Result<Option<RealCurve>> {
-    derive_power_on_grid(sorted_points(&psd.x, &psd.y, false), transfer, options)
+    derive_power_on_grid(sorted_points(&psd.x, &psd.y, false), transfer, options, None)
 }
 
-fn derive_power_on_grid(
+fn power_band(
+    target: &[f64], transfer: &ComplexCurve, options: &DerivationOptions,
+) -> Result<std::ops::Range<usize>> {
+    let [first, .., last] = target else {
+        return Err(Error::Invalid("待换算数据没有足够的有效频点。".into()));
+    };
+    let low = first.max(transfer.x[0]).max(options.frequency_min_hz.unwrap_or(0.));
+    let high = last.min(transfer.x[transfer.x.len() - 1])
+        .min(options.frequency_max_hz.unwrap_or(f64::INFINITY));
+    if high <= low {
+        return Err(Error::Invalid("传递率与待换算数据没有可用的重叠频段。".into()));
+    }
+    let start = target.partition_point(|&frequency| frequency < low);
+    let end = target.partition_point(|&frequency| frequency <= high);
+    if end - start < 2 {
+        return Err(Error::Invalid("实际计算频段内不足 2 个数据点。".into()));
+    }
+    Ok(start..end)
+}
+
+pub(crate) fn derive_power_on_grid(
     psd: RealCurve, transfer: &ComplexCurve, options: &DerivationOptions,
+    validation_grid: Option<&[f64]>,
 ) -> Result<Option<RealCurve>> {
     transfer.validate()?;
     options.validate()?;
     let coherence=options.coherence.as_ref();
-    if psd.x.len()<2{return Err(Error::Invalid("Invalid source PSD".into()));}
+    let coherence_floor = options.applied_coherence_floor();
     let edited = options.edited_transfer(transfer)?;
     let scale = if edited.is_some() { 1. } else { options.transfer_factor };
     let transfer = edited.as_ref().unwrap_or(transfer);
     let conversion = options.output_quantity.as_ref().map(OutputQuantity::conversion).transpose()?;
-    let [low, high] = options.band(transfer)?;
-    let start = psd.x.partition_point(|&f| f < low);
-    let end = psd.x.partition_point(|&f| f <= high);
-    if end.saturating_sub(start) < 2 {
-        return Err(Error::Invalid("实际计算频段内不足 2 个数据点".into()));
+    if let Some(grid) = validation_grid {
+        power_band(grid, transfer, options)?;
+    }
+    let range = power_band(&psd.x, transfer, options)?;
+    if options.direction == Direction::TopToBase && options.regularization_floor == 0.
+        && transfer.y.iter().any(|value| (*value * scale).norm() <= f64::EPSILON)
+    {
+        return Err(Error::Invalid("反算频段含零或近零传递率，请设置反推下限。".into()));
     }
     let mut result=RealCurve{x:vec![],y:vec![]};
-    for (&f,&value) in psd.x[start..end].iter().zip(&psd.y[start..end]){
+    for (&f,&value) in psd.x[range.clone()].iter().zip(&psd.y[range]){
         if value <= 0. { continue; }
         let magnitude=(transfer.interpolate(f) * scale).norm_sqr();
         let value = value * options.input_factor.powi(2);
         let coh=coherence
-            .map(|curve|interpolate(curve,f,false).clamp(0.0,1.0).max(options.coherence_floor.max(1e-20)));
+            .map(|curve|interpolate(curve,f,false).clamp(0.0,1.0).max(coherence_floor));
         let output=match options.direction{
             Direction::BaseToTop=>value*magnitude/coh.unwrap_or(1.0),
             Direction::TopToBase=>value/magnitude.max(options.regularization_floor.powi(2))*coh.unwrap_or(1.0),

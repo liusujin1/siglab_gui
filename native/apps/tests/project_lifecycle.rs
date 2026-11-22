@@ -24,6 +24,782 @@ fn idle_after(runtime:&Runtime,revision:u64)->Snapshot{
 }
 
 #[test]
+fn workspace_batch_recalculates_the_selected_sources_with_current_window_filter_and_calibration() {
+    use vna_core::workspace::{BatchDerivation, DerivationTarget, PsdResult};
+    use vna_ui::workspace_input::{BatchSettings, DerivationSource};
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("source.csv");
+    let mut csv = String::from("time_s,Base[V],Top[V]\n");
+    for index in 0..2048 {
+        let signal = (index as f64 * 0.13).sin();
+        csv.push_str(&format!("{},{signal},{}\n", index as f64 / 1024., 2. * signal));
+    }
+    std::fs::write(&path, csv).unwrap();
+    let runtime = Runtime::start_three_plot_analysis();
+    let request = |command| {
+        let revision = runtime.snapshot().revision;
+        runtime.request(command);
+        let snapshot = idle_after(&runtime, revision);
+        assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+        snapshot
+    };
+    let loaded = request(Request::Load { path });
+    let (source, _) = loaded.workspace_transfer_choices()[0].clone();
+    let DerivationSource::TimeTransfer(source_input) = source else {
+        panic!("expected a time-domain pair");
+    };
+    let (ready, receipt) = std::sync::mpsc::channel();
+    request(Request::Workspace(WorkspaceRequest::SelectDerivationSource { source, ready }));
+    let (_, transfer) = receipt.try_recv().unwrap();
+    let mut batch = BatchDerivation {
+        targets: vec![DerivationTarget::Dataset { dataset: source_input.dataset, channel: 0 }],
+        transfer,
+        name_template: "{name}".into(),
+        output_unit: "V^2/Hz".into(),
+        trace: TraceKind::Psd,
+        result: PsdResult::Psd,
+        options: Default::default(),
+        coherence_id: None,
+    };
+    let run = |batch, analysis| request(Request::Workspace(WorkspaceRequest::RunBatchWithSettings {
+        batch,
+        settings: BatchSettings { analysis, transfer: Some(source) },
+    }));
+    let first = run(batch.clone(), loaded.datasets[0].options.clone());
+    let before = first.fresh_derivation().unwrap();
+    batch.transfer = before.transfer;
+    let analysis = first.datasets[0].analysis.as_ref().unwrap();
+    let mut options = first.datasets[0].options.clone();
+    options.time_window_seconds = Some([Some(0.25), Some(0.5)]);
+    options.filter.highpass_enabled = true;
+    options.filter.highpass_hz = 80.;
+    let narrowed = run(batch.clone(), options.clone());
+    let after = narrowed.fresh_derivation().unwrap();
+    assert_ne!(after.transfer, before.transfer);
+    assert_eq!(narrowed.fresh_derivation_settings().unwrap().analysis, options);
+    assert!(Arc::ptr_eq(narrowed.datasets[0].analysis.as_ref().unwrap(), analysis));
+    let curve = |snapshot: &Snapshot, id| {
+        snapshot.workspace.curves.iter().find(|curve| curve.id == id).unwrap().clone()
+    };
+    let before_input = curve(&first, before.targets[0]).data.as_real().unwrap();
+    let after_input = curve(&narrowed, after.targets[0]).data.as_real().unwrap();
+    assert!(after_input.x.len() < before_input.x.len());
+    assert!(after_input.y.iter().sum::<f64>() < before_input.y.iter().sum::<f64>());
+
+    let mut calibration = loaded.datasets[0].options.clone();
+    calibration.calibrations = vec![Calibration::default(), Calibration { factor: 1.5, unit: "V".into() }];
+    let changed = request(Request::EditAnalysisChannel {
+        id: source_input.dataset, channel: loaded.datasets[0].dataset.channel_names[1].clone(),
+        alias: String::new(), options: Some(calibration),
+    });
+    assert!(changed.fresh_derivation().is_none());
+    assert_eq!(changed.last_derivation_ids, narrowed.last_derivation_ids);
+    batch.transfer = after.transfer;
+    let updated = run(batch, options);
+    let updated_frf = curve(&updated, updated.fresh_derivation().unwrap().transfer).data.as_complex().unwrap();
+    assert!(updated_frf.y.iter().all(|value| (value.re - 3.).abs() < 1e-8 && value.im.abs() < 1e-8));
+}
+
+#[test]
+fn cancelled_workspace_batch_exports_completed_results_and_reopens_without_source() {
+    use vna_core::workspace::{batch::BatchStep, BatchDerivation, DerivationTarget, PsdResult};
+    use vna_ui::workspace_input::BatchSettings;
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("source.csv");
+    source(&path, 1.);
+    let runtime = Runtime::start_three_plot_analysis();
+    let request = |command| {
+        let revision = runtime.snapshot().revision;
+        runtime.request(command);
+        let snapshot = idle_after(&runtime, revision);
+        assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+        snapshot
+    };
+    let loaded = request(Request::Load { path: path.clone() });
+    let transfer = WorkspaceCurve {
+        id: 0, name: "transfer".into(), trace: TraceKind::Frf, unit: "V/V".into(),
+        data: CurveData::Complex { x: vec![1., 200_000.], y: vec![Some(2.0.into()); 2] },
+        provenance: Provenance::default(), nonpositive_clipped: false,
+    };
+    let long_targets = (0..12).map(|index| WorkspaceCurve {
+        id: 0, name: format!("long target {index}"), trace: TraceKind::Psd, unit: "V^2/Hz".into(),
+        data: CurveData::Real {
+            x: (1..=160_000).map(f64::from).collect(),
+            y: vec![Some(1.); 160_000],
+        },
+        provenance: Provenance::default(), nonpositive_clipped: false,
+    });
+    let ready = request(Request::Workspace(WorkspaceRequest::AddCurves(
+        std::iter::once(transfer).chain(long_targets).collect(),
+    )));
+    let first_target = DerivationTarget::Dataset { dataset: loaded.datasets[0].id, channel: 0 };
+    let targets = std::iter::once(first_target)
+        .chain(ready.workspace.curves.iter().skip(1).map(|curve| DerivationTarget::Curve(curve.id)))
+        .collect::<Vec<_>>();
+    let mut batch = BatchDerivation {
+        targets,
+        transfer: ready.workspace.curves[0].id,
+        name_template: "{name} result".into(),
+        output_unit: "V^2/Hz".into(),
+        trace: TraceKind::Psd,
+        result: PsdResult::Psd,
+        options: Default::default(),
+        coherence_id: None,
+    };
+    let settings = BatchSettings { analysis: loaded.datasets[0].options.clone(), transfer: None };
+    runtime.request(Request::Workspace(WorkspaceRequest::RunBatchWithSettings {
+        batch: batch.clone(), settings: settings.clone(),
+    }));
+    wait(&runtime, |view| view.derivation_report.as_ref().is_some_and(|report|
+        report.rows[0].status == BatchStep::Complete && report.can_cancel()));
+    runtime.request(Request::CancelDerivationBatch);
+    let finished = wait(&runtime, |view| !view.busy
+        && view.derivation_report.as_ref().is_some_and(|report| report.finished));
+    assert!(finished.error.is_none(), "{:?}", finished.error);
+    let report = finished.derivation_report.as_ref().unwrap();
+    let completed = report.rows.iter().take_while(|row| row.status == BatchStep::Complete).count();
+    assert!((1..report.rows.len()).contains(&completed));
+    assert!(report.cancel_requested);
+    assert!(report.rows[completed..].iter().all(|row| row.status == BatchStep::Cancelled));
+    assert_eq!(finished.last_derivation_ids.len(), completed);
+
+    let (ready, prepared) = std::sync::mpsc::channel();
+    request(Request::PrepareDerivationExport {
+        expected: finished.workspace.clone(), mode: PsdResult::Psd,
+        template: "{name}".into(), interpolation: Default::default(), ready,
+    });
+    let prepared = prepared.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(prepared.names().count(), completed);
+    let output = folder.path().join("export");
+    std::fs::create_dir(&output).unwrap();
+    request(Request::ExportDerivation { directory: output.clone(), prepared });
+    assert_eq!(std::fs::read_dir(&output).unwrap().count(), 2 * completed);
+
+    let portable = folder.path().join("cancelled.vnaproject");
+    request(Request::SaveProject { path: portable.clone(), display: Default::default(), modal_draft: None });
+    let undone = request(Request::Workspace(WorkspaceRequest::Execute(Command::Undo)));
+    assert!(undone.fresh_derivation().is_none());
+    std::fs::rename(&path, path.with_extension("offline")).unwrap();
+    let reopened = request(Request::Load { path: portable });
+    assert_eq!(reopened.last_derivation_ids, finished.last_derivation_ids);
+    assert!(!path.exists());
+    batch.targets = vec![first_target];
+    let recalculated = request(Request::Workspace(WorkspaceRequest::RunBatchWithSettings { batch, settings }));
+    let original = finished.workspace.curves.iter()
+        .find(|curve| curve.id == finished.last_derivation_ids[0]).unwrap();
+    let result = recalculated.workspace.curves.iter()
+        .find(|curve| curve.id == recalculated.last_derivation_ids[0]).unwrap();
+    assert_eq!(result.data, original.data);
+}
+
+#[test]
+fn legacy_time_recipe_recalculates_target_with_the_current_analysis_window() {
+    use vna_core::workspace::{BatchDerivation, DerivationTarget};
+    use vna_formats::workspace::{CurveReference, DerivationRecipe};
+    use vna_ui::workspace_input::{BatchSettings, DerivationSource};
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("measured.csv");
+    let mut csv = String::from("time_s,Base[m/s^2],Top[m/s^2]\n");
+    for index in 0..2048 {
+        let signal = ((index * 7919 + 23) % 65537) as f64 / 65537. - 0.5;
+        csv.push_str(&format!("{},{signal},{}\n", index as f64 / 1024., 2. * signal));
+    }
+    std::fs::write(&path, csv).unwrap();
+    let recipe_path = folder.path().join("time-recipe.json");
+    let recipe_json = serde_json::json!({
+        "transfer": {"name": "measured.csv | Ch 1->Ch 2 (time)", "curve_type": "transfer"},
+        "targets": [{"name": "measured.csv+ch1", "unit": "m/s^2", "curve_type": "series"}],
+        "direction": "base_to_top", "transfer_factor": 1., "input_factor": 1.,
+        "regularization_floor": 0., "allow_dimensionless": false, "output_name_template": "{name}_{mode}",
+        "quantity": "Acceleration", "result_mode": "PSD", "coherence_correction": true
+    });
+    std::fs::write(&recipe_path, serde_json::to_vec(&recipe_json).unwrap()).unwrap();
+    let runtime = Runtime::start_three_plot_analysis();
+    let request = |command| {
+        let revision = runtime.snapshot().revision;
+        runtime.request(command);
+        let snapshot = idle_after(&runtime, revision);
+        assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+        snapshot
+    };
+    request(Request::Load { path: path.clone() });
+    let loaded = request(Request::Workspace(WorkspaceRequest::OpenRecipe { path: recipe_path }));
+    let recipe = loaded.restored_derivation_recipe.as_ref().unwrap();
+    let transfer = recipe.transfer.resolve(&loaded.workspace, TraceKind::Frf).unwrap();
+    let target = recipe.resolve_targets(&loaded.workspace).unwrap()[0];
+    let source = loaded.source_for_transfer_curve(
+        loaded.workspace.curves.iter().find(|curve| curve.id == transfer).unwrap(),
+    );
+    assert!(matches!(source, Some(DerivationSource::TimeTransfer(_))));
+    let batch = BatchDerivation {
+        targets: vec![DerivationTarget::Curve(target)],
+        transfer, name_template: recipe.name_template.clone(), output_unit: recipe.output_unit.clone(),
+        trace: recipe.trace, result: recipe.result, options: recipe.options.clone(), coherence_id: None,
+    };
+    let run = |analysis: AnalysisOptions| request(Request::Workspace(WorkspaceRequest::RunBatchWithSettings {
+        batch: batch.clone(), settings: BatchSettings { analysis, transfer: source },
+    }));
+    let curve = |snapshot: &Snapshot, id| {
+        snapshot.workspace.curves.iter().find(|curve| curve.id == id).unwrap().clone()
+    };
+    let input = |snapshot: &Snapshot| {
+        curve(snapshot, snapshot.fresh_derivation().unwrap().targets[0]).data.as_real().unwrap()
+    };
+    let full = run(loaded.datasets[0].options.clone());
+    let mut windowed = loaded.datasets[0].options.clone();
+    windowed.time_window_seconds = Some([Some(0.25), Some(0.5)]);
+    windowed.filter.highpass_enabled = true;
+    windowed.filter.highpass_hz = 80.;
+    let filtered = run(windowed.clone());
+    let full_input = input(&full);
+    let filtered_input = input(&filtered);
+    assert!(filtered_input.x.len() < full_input.x.len());
+    assert!(filtered_input.y.iter().sum::<f64>() < full_input.y.iter().sum::<f64>());
+    assert_eq!(filtered.fresh_derivation_targets(), Some(batch.targets.as_slice()));
+    let calculated = filtered.fresh_derivation().unwrap();
+    let prepared = curve(&filtered, calculated.targets[0]);
+    assert_eq!(prepared.provenance.metadata["python_series_label"], "measured.csv+ch1");
+    let result = curve(&filtered, filtered.last_derivation_ids[0]);
+    assert!(result.name.starts_with("measured.csv+ch1_PSD"));
+    assert_eq!(result.provenance.metadata["derivation"]["coherence_source"], "welch");
+    let result_psd = result.data.as_real().unwrap();
+    for (frequency, derived) in result_psd.x.iter().zip(&result_psd.y) {
+        let index = filtered_input.x.binary_search_by(|value| value.total_cmp(frequency)).unwrap();
+        assert!((derived / filtered_input.y[index] - 4.).abs() < 1e-8);
+    }
+    // Python AnalysisWorkbench on the same samples: rectangular periodogram, Welch FRF and
+    // coherence, first for the full duration and then with an inclusive window and 80 Hz high-pass.
+    let check_reference = |psd: &vna_core::ground::RealCurve, bins, frequency: f64, expected: f64| {
+        assert_eq!(psd.x.len(), bins);
+        let index = psd.x.iter().position(|value| (value - frequency).abs() < 1e-10).unwrap();
+        assert!((psd.y[index] - expected).abs() < 1e-10 + expected.abs() * 1e-6);
+    };
+    let full_psd = curve(&full, full.last_derivation_ids[0]).data.as_real().unwrap();
+    check_reference(&full_psd, 1024, 96., 7.697638541048956e-6);
+    check_reference(&result_psd, 116, 96.68669527896995, 7.031107180040744e-6);
+    check_reference(&result_psd, 116, 250.50643776824035, 0.0015348540681711304);
+
+    let (ready, received) = std::sync::mpsc::channel();
+    request(Request::PrepareDerivationExport {
+        expected: filtered.workspace.clone(), mode: recipe.result, template: "{name}".into(),
+        interpolation: Default::default(), ready,
+    });
+    let export = received.try_recv().unwrap();
+    let stem = export.names().next().unwrap();
+    request(Request::ExportDerivation { directory: folder.path().to_path_buf(), prepared: export });
+    let exported: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(folder.path().join(format!("{stem}.json"))).unwrap(),
+    ).unwrap();
+    assert_eq!(exported["recipe"]["targets"][0]["name"], "measured.csv+ch1");
+    assert_eq!(exported["recipe"]["transfer"]["name"], "measured.csv | Ch 1->Ch 2 (time)");
+    let exported_csv = std::fs::read(folder.path().join(format!("{stem}.csv"))).unwrap();
+    assert!(exported_csv.starts_with(b"\xEF\xBB\xBF# python_vna_plot_export=1\n# plot_kind=psd\n"));
+    let mut reader = csv::ReaderBuilder::new().comment(Some(b'#')).from_reader(&exported_csv[3..]);
+    let rows = reader.records().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(rows.len(), result_psd.x.len());
+    for ((row, expected_x), expected_y) in rows.iter().zip(&result_psd.x).zip(&result_psd.y) {
+        let x = row[0].parse::<f64>().unwrap();
+        let y = row[1].parse::<f64>().unwrap();
+        assert!((x - expected_x).abs() <= 1e-13 * expected_x.abs());
+        assert!((y - expected_y).abs() <= 1e-16 + expected_y.abs() * 1e-13);
+    }
+    let exported_recipe = folder.path().join("exported-recipe.json");
+    std::fs::write(&exported_recipe, serde_json::to_vec(&exported["recipe"]).unwrap()).unwrap();
+    let reimported = request(Request::Workspace(WorkspaceRequest::OpenRecipe { path: exported_recipe }));
+    assert_eq!(reimported.restored_derivation_recipe.as_ref().unwrap().resolve_targets(&reimported.workspace).unwrap().len(), 1);
+
+    let manual = request(Request::Workspace(WorkspaceRequest::Execute(Command::Add {
+        curve: WorkspaceCurve {
+            id: 0, name: "Manual coherence".into(), trace: TraceKind::Coherence, unit: String::new(),
+            data: CurveData::Real { x: vec![1., 512.], y: vec![Some(0.5); 2] },
+            provenance: Provenance::default(), nonpositive_clipped: false,
+        },
+    })));
+    let coherence = manual.workspace.curves.last().unwrap();
+    let native_recipe = DerivationRecipe {
+        targets: vec![CurveReference::from_curve(&prepared)],
+        transfer: CurveReference::from_curve(&curve(&filtered, calculated.transfer)),
+        coherence: Some(CurveReference::from_curve(coherence)),
+        ..recipe.as_ref().clone()
+    };
+    let native_recipe_path = folder.path().join("recalculated.json");
+    native_recipe.save(&native_recipe_path).unwrap();
+    let restored = request(Request::Workspace(WorkspaceRequest::OpenRecipe { path: native_recipe_path }));
+    let restored = restored.restored_derivation_recipe.as_ref().unwrap();
+    let project = folder.path().join("recalculated.vnaproject");
+    request(Request::SaveProject { path: project.clone(), display: Default::default(), modal_draft: None });
+    std::fs::rename(&path, path.with_extension("moved")).unwrap();
+    let reopened = request(Request::Load { path: project });
+    let target = restored.resolve_targets(&reopened.workspace).unwrap()[0];
+    let transfer = restored.transfer.resolve(&reopened.workspace, TraceKind::Frf).unwrap();
+    let coherence_id = restored.coherence.as_ref().unwrap()
+        .resolve(&reopened.workspace, TraceKind::Coherence).unwrap();
+    let manual = request(Request::Workspace(WorkspaceRequest::RunBatchWithSettings {
+        batch: BatchDerivation {
+            targets: vec![DerivationTarget::Curve(target)], transfer, coherence_id: Some(coherence_id),
+            ..batch
+        },
+        settings: BatchSettings { analysis: windowed, transfer: source },
+    }));
+    let manual = curve(&manual, manual.last_derivation_ids[0]);
+    assert_eq!(manual.provenance.metadata["derivation"]["coherence_source"], "workspace_curve");
+    let manual = manual.data.as_real().unwrap();
+    assert_eq!(manual.x, result_psd.x);
+    for (explicit, automatic) in manual.y.iter().zip(result_psd.y) {
+        assert!((explicit / automatic - 2.).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn workspace_input_uses_the_selected_file_and_survives_export_and_project_reopen() {
+    use vna_core::workspace::{BatchDerivation, DerivationTarget, PsdResult};
+    use vna_ui::workspace_input::DerivationSource;
+
+    let folder = tempfile::tempdir().unwrap();
+    let files: Vec<_> = ["第一批", "第二批"].into_iter().zip([1., 3.]).map(|(batch, gain)| {
+        let directory = folder.path().join(batch);
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("楼板.csv");
+        let mut csv = String::from("time_s,Base[V],Top[V]\n");
+        for index in 0..2048 {
+            let time = index as f64 / 1024.;
+            let signal = gain * (index as f64 * 0.13).sin();
+            csv.push_str(&format!("{time},{signal},{}\n", 2. * signal));
+        }
+        std::fs::write(&path, csv).unwrap();
+        path
+    }).collect();
+    let runtime = Runtime::start_three_plot_analysis();
+    let request = |request| {
+        let previous = runtime.snapshot().revision;
+        runtime.request(request);
+        let state = idle_after(&runtime, previous);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        state
+    };
+    let loaded = request(Request::LoadMany { paths: files.clone() });
+    assert!(loaded.workspace.curves.is_empty());
+    let choices = loaded.workspace_input_choices(TraceKind::Psd);
+    assert_eq!(
+        choices.iter().map(|choice| choice.label.as_str()).collect::<Vec<_>>(),
+        ["楼板.csv+ch1", "楼板.csv+ch2", "楼板.csv+ch1#2", "楼板.csv+ch2#2"],
+    );
+    let select = |source| {
+        let (ready, receipt) = std::sync::mpsc::channel();
+        let state = request(Request::Workspace(WorkspaceRequest::SelectDerivationSource { source, ready }));
+        let (revision, id) = receipt.try_recv().unwrap();
+        assert!(state.revision >= revision);
+        (state, id)
+    };
+    let transfers = loaded.workspace_time_transfer_choices();
+    assert_eq!(transfers.len(), 2);
+    assert_eq!(transfers[1].source.dataset, choices[2].source.dataset);
+    assert_eq!(transfers[1].label, "楼板.csv | Ch 1->Ch 2 (time)");
+    let (with_transfer, transfer) = select(DerivationSource::TimeTransfer(transfers[1].source));
+    let frf = with_transfer.workspace.curves.iter().find(|curve| curve.id == transfer).unwrap();
+    assert_eq!(frf.provenance.source_files[0], files[1].to_string_lossy());
+    let spectrum = frf.data.as_complex().unwrap();
+    assert!(spectrum.x.len() > 2);
+    assert!(spectrum.y.iter().all(|value| (value.re - 2.).abs() < 1e-10 && value.im.abs() < 1e-10));
+    assert_eq!(with_transfer.workspace.curves.len(), 1);
+    let batch = BatchDerivation {
+        targets: [choices[2].source, choices[0].source].map(|source| {
+            DerivationTarget::Dataset { dataset: source.dataset, channel: source.channel }
+        }).to_vec(),
+        transfer,
+        name_template: "{name} 换算".into(),
+        output_unit: "V^2/Hz".into(),
+        trace: TraceKind::Psd,
+        result: PsdResult::Psd,
+        options: Default::default(),
+        coherence_id: None,
+    };
+    let result = request(Request::Workspace(WorkspaceRequest::RunBatch(batch.clone())));
+    assert_eq!(result.last_derivation_ids.len(), 2);
+    let report = result.derivation_report.as_ref().unwrap();
+    assert_eq!(report.rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(),
+        ["楼板.csv+ch1#2", "楼板.csv+ch1"]);
+    let input = batch.targets[0].resolve_for_trace(&result.workspace.curves, TraceKind::Psd).unwrap();
+    let input_curve = result.workspace.curves.iter().find(|curve| curve.id == input).unwrap();
+    assert_eq!(input_curve.provenance.source_files[0], files[1].to_string_lossy());
+    let result_id = *result.last_derivation_ids.first()
+        .unwrap_or_else(|| panic!("{}: {:?}", result.status, result.derivation_report.as_ref()
+            .map(|report| report.rows.iter().map(|row| &row.status).collect::<Vec<_>>())));
+    let result_curve = result.workspace.curves.iter().find(|curve| curve.id == result_id).unwrap();
+    let source = input_curve.data.as_real().unwrap();
+    let converted = result_curve.data.as_real().unwrap();
+    assert!(converted.x.len() > 2);
+    for (&frequency, &power) in converted.x.iter().zip(&converted.y) {
+        let index = source.x.binary_search_by(|point| point.total_cmp(&frequency)).unwrap();
+        assert!((power - 4. * source.y[index]).abs() < 1e-10);
+    }
+    let (ready, receipt) = std::sync::mpsc::channel();
+    request(Request::PrepareDerivationExport {
+        expected: result.workspace.clone(),
+        mode: PsdResult::Psd,
+        template: "{name}".into(),
+        interpolation: Default::default(),
+        ready,
+    });
+    let prepared = receipt.try_recv().unwrap();
+    let file_names: Vec<_> = prepared.names().map(|name| format!("{name}.csv")).collect();
+    assert_eq!(file_names.len(), 2);
+    request(Request::ExportDerivation { directory: folder.path().to_path_buf(), prepared });
+    for file_name in file_names {
+        assert!(folder.path().join(file_name).is_file());
+    }
+    let undone = request(Request::Workspace(WorkspaceRequest::Execute(Command::Undo)));
+    assert_eq!(undone.workspace.curves.len(), 1);
+    let restored = request(Request::Workspace(WorkspaceRequest::Execute(Command::Redo)));
+    assert_eq!(restored.workspace.curves.len(), result.workspace.curves.len());
+    let result = request(Request::Workspace(WorkspaceRequest::RunBatch(batch.clone())));
+    assert_eq!(result.workspace.curves.iter().filter(|curve|
+        curve.provenance.metadata.contains_key("workspace_dataset_input")).count(), 2);
+    let ids = result.last_derivation_ids.clone();
+    let result_id = ids[0];
+    let latest_result_curve = result.workspace.curves.iter().find(|curve| curve.id == result_id).unwrap();
+
+    let project = folder.path().join("换算.vnaproject");
+    request(Request::SaveProject { path: project.clone(), display: Default::default(), modal_draft: None });
+    for path in files {
+        std::fs::remove_file(path).unwrap();
+    }
+    let reopened = request(Request::Load { path: project });
+    assert_eq!(reopened.last_derivation_ids, ids);
+    assert_eq!(reopened.workspace.curves.iter().find(|curve| curve.id == input).unwrap().data, input_curve.data);
+    assert_eq!(reopened.workspace.curves.iter().find(|curve| curve.id == result_id).unwrap().data, latest_result_curve.data);
+
+    let mut partial = batch;
+    partial.targets[1] = DerivationTarget::Dataset { dataset: u64::MAX, channel: 0 };
+    let partial = request(Request::Workspace(WorkspaceRequest::RunBatch(partial)));
+    assert_eq!(partial.last_derivation_ids.len(), 1);
+    let report = partial.derivation_report.as_ref().unwrap();
+    assert_eq!(report.rows[1].status, vna_core::workspace::batch::BatchStep::Failed(
+        "所选通道已关闭或没有此类型的数据".into(),
+    ));
+    let (ready, receipt) = std::sync::mpsc::channel();
+    request(Request::PrepareDerivationExport {
+        expected: partial.workspace.clone(),
+        mode: PsdResult::Psd,
+        template: "{name}".into(),
+        interpolation: Default::default(),
+        ready,
+    });
+    assert_eq!(receipt.try_recv().unwrap().names().count(), 1);
+}
+
+#[test]
+fn workspace_transfer_selector_reads_archived_frf_and_both_psd_ratio_directions() {
+    use vna_ui::workspace_input::DerivationSource;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::env::set_var("VNA_FORMATS_DLL", root.join("../target/format-bridge/Release/vna_formats.dll"));
+    let runtime = Runtime::start_three_plot_analysis();
+    runtime.request(Request::Load { path: root.join("../../dsa/vna/sample.vna") });
+    let loaded = idle_after(&runtime, 0);
+    assert!(loaded.error.is_none(), "{:?}", loaded.error);
+    let choices = loaded.workspace_transfer_choices();
+    let (stored, label) = choices.iter().find(|(source, _)| {
+        matches!(source, DerivationSource::StoredTransfer { .. })
+    }).expect("sample.vna has an archived transfer");
+    assert!(label.starts_with("sample | Ch "));
+    let DerivationSource::StoredTransfer { id, .. } = *stored else { unreachable!() };
+    let original = loaded.workspace.curves.iter().find(|curve| curve.id == id).unwrap();
+    let select = |source| {
+        let (ready, receipt) = std::sync::mpsc::channel();
+        let previous = runtime.snapshot().revision;
+        runtime.request(Request::Workspace(WorkspaceRequest::SelectDerivationSource { source, ready }));
+        let current = idle_after(&runtime, previous);
+        assert!(current.error.is_none(), "{:?}", current.error);
+        let (_, id) = receipt.try_recv().unwrap();
+        current.workspace.curves.iter().find(|curve| curve.id == id).unwrap().clone()
+    };
+    let archived = select(*stored);
+    assert_eq!(archived.name, *label);
+    assert_eq!(archived.data, original.data);
+    assert_eq!(archived.has_transfer_phase(), original.has_transfer_phase());
+    let ratio = choices.iter().find_map(|(source, _)| match *source {
+        DerivationSource::PsdRatio { base, response } => Some((base, response)),
+        _ => None,
+    }).expect("sample.vna has at least two stored autospectra");
+    let forward = select(DerivationSource::PsdRatio { base: ratio.0, response: ratio.1 });
+    let reverse = select(DerivationSource::PsdRatio { base: ratio.1, response: ratio.0 });
+    assert!(forward.psd_ratio_units().is_some() && !forward.has_transfer_phase());
+    assert!(reverse.psd_ratio_units().is_some() && !reverse.has_transfer_phase());
+    let forward = forward.data.as_complex().unwrap();
+    let reverse = reverse.data.as_complex().unwrap();
+    assert_eq!(forward.x, reverse.x);
+    assert!(forward.x.len() > 2);
+    for (forward, reverse) in forward.y.iter().zip(reverse.y) {
+        assert!((*forward * reverse - 1.).norm() < 1e-10);
+    }
+}
+
+#[test]
+fn legacy_archived_recipe_restores_calculation_and_regularization_warning() {
+    use vna_core::workspace::{batch::BatchStep, BatchDerivation, DerivationTarget, PsdResult};
+    use vna_ui::workspace_input::BatchSettings;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::env::set_var("VNA_FORMATS_DLL", root.join("../target/format-bridge/Release/vna_formats.dll"));
+    let folder = tempfile::tempdir().unwrap();
+    let sample = folder.path().join("sample.vna");
+    std::fs::copy(root.join("../../dsa/vna/sample.vna"), &sample).unwrap();
+    let runtime = Runtime::start_three_plot_analysis();
+    let request = |request| {
+        let revision = runtime.snapshot().revision;
+        runtime.request(request);
+        let view = idle_after(&runtime, revision);
+        assert!(view.error.is_none(), "{:?}", view.error);
+        view
+    };
+    let loaded = request(Request::Load { path: sample.clone() });
+    let label = "sample | Ch 1->Ch 2 (ai0->ai1)";
+    let recipe = serde_json::json!({
+        "transfer": {"name": label},
+        "targets": [{"name": "sample+ch2", "unit": "Gs", "curve_type": "series"}],
+        "direction": "top_to_base", "transfer_factor": 1.24, "input_factor": 2.125,
+        "frequency_min_hz": 25.000014, "frequency_max_hz": 3999.9247,
+        "regularization_floor": 1.0000000007, "quantity": "Acceleration", "result_mode": "PSD",
+        "coherence_correction": true, "allow_dimensionless": false,
+        "output_name_template": "{name}_{mode}"
+    });
+    let path = folder.path().join("旧配方.json");
+    std::fs::write(&path, serde_json::to_vec(&recipe).unwrap()).unwrap();
+    let imported = request(Request::Workspace(WorkspaceRequest::OpenRecipe { path }));
+    let recipe = imported.restored_derivation_recipe.as_ref().unwrap();
+    let options = &recipe.options;
+    assert_eq!((options.transfer_factor, options.input_factor), (1.2, 2.1));
+    assert_eq!((options.frequency_min_hz, options.frequency_max_hz), (Some(25.), Some(3999.92)));
+    assert_eq!(options.regularization_floor, 1.000000001);
+    let transfer_id = recipe.transfer.resolve(&imported.workspace, TraceKind::Frf).unwrap();
+    let transfer = imported.workspace.curves.iter().find(|curve| curve.id == transfer_id).unwrap();
+    let source = loaded.workspace_transfer_choices().into_iter()
+        .find_map(|(source, name)| (name == label).then_some(source)).unwrap();
+    assert_eq!(imported.source_for_transfer_curve(transfer), Some(source));
+    assert!(transfer.has_transfer_phase());
+    let batch = BatchDerivation {
+        targets: recipe.resolve_targets(&imported.workspace).unwrap().into_iter()
+            .map(DerivationTarget::Curve).collect(),
+        transfer: transfer_id, name_template: recipe.name_template.clone(),
+        output_unit: recipe.output_unit.clone(), trace: recipe.trace, result: recipe.result,
+        coherence_id: None, options: options.clone(),
+    };
+    let calculate = |batch| request(Request::Workspace(WorkspaceRequest::RunBatchWithSettings {
+        batch,
+        settings: BatchSettings { analysis: loaded.datasets[0].options.clone(), transfer: Some(source) },
+    }));
+    let computed = calculate(batch.clone());
+    let warning = "近零传递率将按反推下限进行正则化。";
+    assert_eq!(computed.derivation_report.as_ref().unwrap().rows[0].status, BatchStep::Warning(warning.into()));
+    let result_id = computed.last_derivation_ids[0];
+    let result = computed.workspace.curves.iter().find(|curve| curve.id == result_id).unwrap();
+    assert_eq!(result.provenance.metadata["derivation"]["coherence_source"], "archived");
+    let psd = result.data.as_real().unwrap();
+    assert_eq!(psd.x.len(), 159);
+    assert_eq!((psd.x[0], psd.x[158]), (25., 3975.));
+    // Python 3.2.41, AnalysisWorkbench load recipe and calculate on the same archived pair.
+    for (index, expected) in [
+        (0, 5.100105292983585e-10), (16, 1.7423220347921383e-7),
+        (78, 2.1057435034751603e-7), (158, 1.5665132980553608e-7),
+    ] {
+        assert!((psd.y[index] - expected).abs() <= expected * 1e-6 + 1e-13,
+            "{} Hz: {} != {expected}", psd.x[index], psd.y[index]);
+    }
+
+    let (ready, receipt) = std::sync::mpsc::channel();
+    request(Request::PrepareDerivationExport {
+        expected: computed.workspace.clone(), mode: PsdResult::Psd, template: "{name}".into(),
+        interpolation: Default::default(), ready,
+    });
+    let prepared = receipt.try_recv().unwrap();
+    let exported = folder.path().join(format!("{}.json", prepared.names().next().unwrap()));
+    request(Request::ExportDerivation { directory: folder.path().to_path_buf(), prepared });
+    let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(exported).unwrap()).unwrap();
+    assert!(metadata["validation"]["issues"].as_array().unwrap().iter().any(|issue| issue["message"] == warning));
+
+    let project = folder.path().join("存档反算.vnaproject");
+    request(Request::SaveProject { path: project.clone(), display: Default::default(), modal_draft: None });
+    std::fs::remove_file(sample).unwrap();
+    let reopened = request(Request::Load { path: project });
+    assert_eq!(reopened.last_derivation_ids, [result_id]);
+    let result = reopened.workspace.curves.iter().find(|curve| curve.id == result_id).unwrap();
+    assert_eq!(result.data.as_real().unwrap(), psd);
+
+    let mut rejected = batch;
+    rejected.options.frequency_min_hz = Some(55_000.);
+    rejected.options.frequency_max_hz = None;
+    let failed = calculate(rejected);
+    assert!(Arc::ptr_eq(&reopened.workspace, &failed.workspace));
+    assert_eq!(failed.last_derivation_ids, [result_id]);
+    assert!(failed.fresh_derivation().is_none());
+    assert_eq!(failed.derivation_report.as_ref().unwrap().rows[0].status,
+        BatchStep::Failed("传递率与待换算数据没有可用的重叠频段。".into()));
+}
+
+#[test]
+fn workspace_batch_corrects_only_with_the_selected_transfer_pair() {
+    use num_complex::Complex64;
+    use vna_core::{
+        curves::{DerivationOptions, Direction},
+        workspace::{BatchDerivation, DerivationTarget, PsdResult},
+        Frame, SessionConfig,
+    };
+    use vna_ui::workspace_input::{BatchSettings, DerivationSource};
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::env::set_var("VNA_FORMATS_DLL", root.join("../target/format-bridge/Release/vna_formats.dll"));
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("相干修正.vna");
+    let mut session = SessionConfig::default();
+    session.ai_channels.truncate(3);
+    for channel in &mut session.ai_channels {
+        channel.enabled = true;
+        channel.engineering_unit = "V".into();
+    }
+    session.acquisition.sample_rate = 1024.;
+    session.acquisition.frame_size = 4096;
+    let samples: Vec<_> = (0..4096).map(|i| ((i * 7919 + 23) % 65537) as f64 / 65537. - 0.5).collect();
+    let partial_response = samples.iter().enumerate().map(|(i, value)| {
+        let i = i as u64;
+        let noise = ((313 * i * i + 17 * i + 77) % 65521) as f64 / 65521. - 0.5;
+        0.45 * value + noise
+    }).collect();
+    let frame = Frame {
+        sample_rate: 1024.,
+        channel_names: session.ai_channels.iter().map(|channel| channel.name.clone()).collect(),
+        volts: vec![samples.clone(), samples.iter().map(|x| 2. * x).collect(), partial_response],
+        frame_index: 0,
+        start_unix_ns: 0,
+        metadata: Default::default(),
+    };
+    let mut measurement = vna_core::dsp::Processor::new(session.clone(), true).unwrap().process(&frame).unwrap();
+    let bins = measurement.frequencies.len();
+    measurement.frf = vec![vec![Complex64::new(4., 3.); bins]; 3];
+    measurement.coherence = vec![vec![1.; bins], vec![0.25; bins]];
+    vna_formats::legacy_vna::write(&path, &session, &frame, Some(&measurement)).unwrap();
+
+    let runtime = Runtime::start_three_plot_analysis();
+    let request = |command| {
+        let revision = runtime.snapshot().revision;
+        runtime.request(command);
+        let snapshot = idle_after(&runtime, revision);
+        assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+        snapshot
+    };
+    let loaded = request(Request::Load { path: path.clone() });
+    let entry = &loaded.datasets[0];
+    let find_source = |response| {
+        loaded.workspace_transfer_choices().into_iter().find_map(|(source, label)| {
+            (matches!(source, DerivationSource::StoredTransfer { .. })
+                && label.starts_with(&format!("相干修正 | Ch 1->Ch {response} "))).then_some(source)
+        }).expect("stored transfer for the requested reference/response pair")
+    };
+    let derive = |source, direction, automatic_coherence, analysis: &AnalysisOptions| {
+        let DerivationSource::StoredTransfer { dataset, .. } = source else {
+            panic!("expected a stored transfer");
+        };
+        let (ready, receipt) = std::sync::mpsc::channel();
+        request(Request::Workspace(WorkspaceRequest::SelectDerivationSource { source, ready }));
+        let (_, transfer) = receipt.try_recv().unwrap();
+        request(Request::Workspace(WorkspaceRequest::RunBatchWithSettings {
+            batch: BatchDerivation {
+                targets: vec![DerivationTarget::Dataset { dataset, channel: 0 }],
+                transfer, name_template: "{name}".into(), output_unit: "V^2/Hz".into(),
+                trace: TraceKind::Psd, result: PsdResult::Psd,
+                options: DerivationOptions { direction, automatic_coherence, ..Default::default() },
+                coherence_id: None,
+            },
+            settings: BatchSettings { analysis: analysis.clone(), transfer: Some(source) },
+        }))
+    };
+    let result = |snapshot: &Snapshot| {
+        let id = snapshot.last_derivation_ids[0];
+        let curve = snapshot.workspace.curves.iter().find(|curve| curve.id == id).unwrap();
+        let provenance = curve.provenance.metadata["derivation"].clone();
+        (curve.data.as_real().unwrap(), provenance)
+    };
+    let mut analysis = entry.options.clone();
+    analysis.block_size = 256;
+    analysis.filter = vna_core::filter::FilterConfig { order: 2, highpass_hz: 70., ..Default::default() };
+    let compare = |direction, scale: f64| {
+        let source = find_source(2);
+        let (plain, disabled) = result(&derive(source, direction, false, &analysis));
+        assert_eq!(disabled["coherence_correction"], false);
+        let (corrected, provenance) = result(&derive(source, direction, true, &analysis));
+        assert_eq!(provenance["coherence_source"], "archived");
+        assert_eq!(corrected.x, plain.x);
+        assert!(plain.x.len() > 10);
+        for (corrected, plain) in corrected.y.iter().zip(plain.y) {
+            assert!((corrected / plain - scale).abs() < 1e-10);
+        }
+    };
+    compare(Direction::BaseToTop, 4.);
+    compare(Direction::TopToBase, 0.25);
+    let source = find_source(3);
+    let check_welch = |analysis: &AnalysisOptions, expected: [f64; 3]| {
+        let (plain, _) = result(&derive(source, Direction::BaseToTop, false, analysis));
+        let fallback = derive(source, Direction::BaseToTop, true, analysis);
+        let (corrected, provenance) = result(&fallback);
+        assert_eq!(provenance["coherence_source"], "welch");
+        assert_eq!(corrected.x, plain.x);
+        for (frequency, expected) in [24., 64., 144.].into_iter().zip(expected) {
+            let index = plain.x.iter().position(|value| *value == frequency).unwrap();
+            let actual = plain.y[index] / corrected.y[index];
+            assert!((actual - expected).abs() < 1e-10, "{frequency} Hz: {actual} != {expected}");
+        }
+        fallback
+    };
+    // Python AnalysisWorkbench Welch reference: full, windowed, then high-pass filtered.
+    check_welch(&analysis, [0.0538429374748535, 0.014062034280166844, 0.11545027635461126]);
+    analysis.time_window_seconds = Some([Some(0.5), Some(2.5)]);
+    check_welch(&analysis, [0.1054111037824762, 0.11093099712551845, 0.09658973331371035]);
+    analysis.filter.highpass_enabled = true;
+    let fallback = check_welch(&analysis, [0.1774378430628816, 0.010583586024841458, 0.09417298762204054]);
+    let (corrected, provenance) = result(&fallback);
+
+    let (ready, receipt) = std::sync::mpsc::channel();
+    request(Request::PrepareDerivationExport {
+        expected: fallback.workspace.clone(), mode: PsdResult::Psd, template: "{name}".into(),
+        interpolation: Default::default(), ready,
+    });
+    let prepared = receipt.try_recv().unwrap();
+    let exported = folder.path().join(format!("{}.json", prepared.names().next().unwrap()));
+    request(Request::ExportDerivation { directory: folder.path().to_path_buf(), prepared });
+    let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(exported).unwrap()).unwrap();
+    assert_eq!(metadata["coherence_sources"], serde_json::json!(["welch"]));
+
+    let project = folder.path().join("相干修正.vnaproject");
+    request(Request::SaveProject { path: project.clone(), display: Default::default(), modal_draft: None });
+    std::fs::rename(&path, path.with_extension("moved")).unwrap();
+    let reopened = request(Request::Load { path: project });
+    let id = fallback.last_derivation_ids[0];
+    let restored = reopened.workspace.curves.iter().find(|curve| curve.id == id).unwrap();
+    assert_eq!(restored.data.as_real().unwrap(), corrected);
+    assert_eq!(restored.provenance.metadata["derivation"], provenance);
+    assert_eq!(result(&derive(source, Direction::BaseToTop, true, &analysis)), (corrected, provenance));
+
+    let spectra_path = folder.path().join("spectra-only.vna");
+    vna_formats::legacy_vna::write_archived_spectra(
+        &spectra_path, &entry.session, None, entry.recorded_vna.as_deref().unwrap(),
+    ).unwrap();
+    let spectra = request(Request::Load { path: spectra_path });
+    let stored = spectra.workspace_transfer_choices().into_iter().find_map(|(source, label)| {
+        label.starts_with("spectra-only | Ch 1->Ch 3 ").then_some(source)
+    }).unwrap();
+    let spectrum_options = &spectra.datasets.iter()
+        .find(|entry| entry.source.ends_with("spectra-only.vna")).unwrap().options;
+    let (plain, _) = result(&derive(stored, Direction::BaseToTop, false, spectrum_options));
+    let (uncorrected, provenance) = result(&derive(stored, Direction::BaseToTop, true, spectrum_options));
+    assert_eq!(uncorrected, plain);
+    assert_eq!(provenance["coherence_correction"], false);
+    assert!(provenance["coherence_source"].is_null());
+}
+
+#[test]
 fn modal_session_replaces_only_previous_shared_sources_and_failed_import_is_atomic() {
     use vna_formats::modal::{Autospectrum, Document};
     let folder = tempfile::tempdir().unwrap();
@@ -147,6 +923,7 @@ fn mixed_vna_workspace_preserves_measured_phase_when_switching_from_psd_to_time(
         assert!(plot.issue.is_none(), "{:?}", plot.issue);
         assert_eq!(plot.visible, state.last_derivation_ids);
         assert_eq!(plot.sources.len(), 1);
+        assert!(plot.time_psd.is_empty());
         let result = &plot.document.curves[0];
         let source = &plot.document.curves[1];
         assert_eq!(result.trace, TraceKind::Time);
@@ -229,13 +1006,201 @@ fn mixed_vna_workspace_preserves_measured_phase_when_switching_from_psd_to_time(
     let fallback = Runtime::start(vna_ui::Product::Analysis);
     let load = request(&fallback, Request::Load { path: spectrum_only });
     let manual = request(&fallback, Request::Workspace(WorkspaceRequest::AddCurves(vec![controlled_transfer])));
-    let state = derive(&fallback, archived_psd(&load), manual.workspace.curves.last().unwrap().id,
-        PsdResult::Psd, output_unit);
-    let plotted = preview(&fallback, &state);
-    let plot = plotted.workspace_result_plot.as_ref().unwrap();
-    assert!(plot.issue.is_none(), "{:?}", plot.issue);
-    assert!(plot.document.curves.iter().all(|curve| curve.provenance.metadata["synthetic"] == true));
-    assert_eq!(plot.document.curves.len(), 2);
+    for mode in [PsdResult::Psd, PsdResult::ApproximateTime] {
+        let state = derive(&fallback, archived_psd(&load), manual.workspace.curves.last().unwrap().id,
+            mode, output_unit.clone());
+        let plotted = preview(&fallback, &state);
+        let plot = plotted.workspace_result_plot.as_ref().unwrap();
+        assert!(plot.issue.is_none(), "{:?}", plot.issue);
+        assert!(plot.document.curves.iter().all(|curve| curve.provenance.metadata["synthetic"] == true));
+        assert_eq!(plot.document.curves.len(), 2);
+        let result = &plot.time_psd[&plot.visible[0]].spectrum;
+        let source = &plot.time_psd[&plot.sources[0]].spectrum;
+        assert_eq!(result.x, source.x);
+        for (&result, &source) in result.y.iter().zip(&source.y) {
+            assert!((result - 4. * source).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn legacy_vc_recipe_retains_third_octave_time_sources_after_project_reopen() {
+    use vna_core::{
+        ground::Quantity,
+        resample::PlotGrid,
+        vc::Level,
+        workspace::{BatchDerivation, DerivationTarget, PsdResult},
+    };
+    use vna_ui::{mimo_display::MimoDisplay, workspace_display::Options};
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("VC 换算.json");
+    let project = folder.path().join("VC 换算.vnaproject");
+    let recipe = serde_json::json!({
+        "transfer": {"name": "手工传递率 | 控制点(dB)", "curve_type": "transfer", "unit": "",
+            "frequency_min_hz": 1., "frequency_max_hz": 100., "point_count": 512},
+        "targets": [{"name": "VC C", "unit": "m/s^2", "curve_type": "vc_reference"}],
+        "direction": "base_to_top", "transfer_factor": 1., "input_factor": 1.5,
+        "frequency_min_hz": 10., "frequency_max_hz": 40., "regularization_floor": 0.,
+        "quantity": "Acceleration", "result_mode": "近似时域", "allow_dimensionless": true,
+        "coherence_correction": false, "output_name_template": "{name}_{mode}",
+        "curve_edits": {"mode": "transfer", "identity": ["manual_transfer"],
+            "frequency_hz": [1., 100.], "values_db": [6.020599913279624, 6.020599913279624]}
+    });
+    std::fs::write(&path, serde_json::to_vec(&recipe).unwrap()).unwrap();
+    let request = |runtime: &Runtime, request| {
+        let revision = runtime.snapshot().revision;
+        runtime.request(request);
+        let state = idle_after(runtime, revision);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        state
+    };
+    let runtime = Runtime::start(vna_ui::Product::Analysis);
+    let loaded = request(&runtime, Request::Workspace(WorkspaceRequest::OpenRecipe { path }));
+    let recipe = loaded.restored_derivation_recipe.as_ref().unwrap();
+    assert_eq!(recipe.result, PsdResult::ApproximateTime);
+    let portable_recipe = folder.path().join("native VC recipe.json");
+    recipe.save(&portable_recipe).unwrap();
+    let portable_runtime = Runtime::start(vna_ui::Product::Analysis);
+    let transfer = recipe.transfer.resolve(&loaded.workspace, TraceKind::Frf).unwrap();
+    let transfer = loaded.workspace.curves.iter().find(|curve| curve.id == transfer).unwrap().clone();
+    request(&portable_runtime, Request::Workspace(WorkspaceRequest::AddCurves(vec![transfer])));
+    let portable = request(&portable_runtime, Request::Workspace(WorkspaceRequest::OpenRecipe { path: portable_recipe }));
+    let restored_recipe = portable.restored_derivation_recipe.as_ref().unwrap();
+    let target = restored_recipe.resolve_targets(&portable.workspace).unwrap()[0];
+    assert_eq!(portable.workspace.curves.iter().find(|curve| curve.id == target).unwrap().vc_reference_level(), Some(Level::C));
+    let calculated = request(&runtime, Request::Workspace(WorkspaceRequest::RunBatch(BatchDerivation {
+        targets: recipe.resolve_targets(&loaded.workspace).unwrap().into_iter().map(DerivationTarget::Curve).collect(),
+        transfer: recipe.transfer.resolve(&loaded.workspace, TraceKind::Frf).unwrap(),
+        name_template: recipe.name_template.clone(), output_unit: recipe.output_unit.clone(),
+        trace: recipe.trace, result: recipe.result, options: recipe.options.clone(), coherence_id: None,
+    })));
+    let result_id = calculated.last_derivation_ids[0];
+    let preview = |runtime: &Runtime, state: &Snapshot| {
+        let options = Options::with_display(PsdResult::ApproximateTime, true, MimoDisplay {
+            quantity: Quantity::Velocity, highpass: Some(12.),
+        });
+        request(runtime, Request::PreviewWorkspaceResult {
+            expected: Arc::clone(&state.workspace), ids: vec![result_id], options,
+        }).workspace_result_plot.unwrap()
+    };
+    let first = preview(&runtime, &calculated);
+    request(&runtime, Request::SaveProject { path: project.clone(), display: Default::default(), modal_draft: None });
+    let reopened = Runtime::start(vna_ui::Product::Analysis);
+    let reloaded = request(&reopened, Request::Load { path: project });
+    let restored = preview(&reopened, &reloaded);
+    assert_eq!(restored.visible, [result_id]);
+    assert_eq!(restored.sources.len(), 1);
+    let result = &restored.time_psd[&result_id];
+    let source = &restored.time_psd[&restored.sources[0]];
+    assert_eq!(result.vc_level, Some(Level::C));
+    assert_eq!(source.vc_level, Some(Level::C));
+    assert_eq!(result.spectrum, first.time_psd[&result_id].spectrum);
+    assert_eq!(source.spectrum, first.time_psd[&first.sources[0]].spectrum);
+    assert_eq!(result.spectrum.x, source.spectrum.x);
+    assert!((12. ..=40.).contains(&result.spectrum.x[0]));
+    for (&result, &source) in result.spectrum.y.iter().zip(&source.spectrum.y) {
+        assert!((result / source - 4.).abs() < 1e-12);
+    }
+    assert!(restored.document.curves.iter().all(|curve| curve.unit == "um/s"));
+    let grid = PlotGrid::TimePoints { count: 4001, duration_s: 20. };
+    let result = result.resynthesize("result", grid).unwrap().unwrap();
+    let source = source.resynthesize("source", grid).unwrap().unwrap();
+    assert_eq!(result.x.len(), 4001);
+    assert_eq!(result.x[4000], 20.);
+    let energy = |curve: &vna_core::ground::RealCurve| curve.y.iter().map(|value| value * value).sum::<f64>();
+    assert!(energy(&source) > 0.);
+    assert!((energy(&result) / energy(&source) - 4.).abs() < 1e-12);
+}
+
+#[test]
+fn python_psd_recipe_restores_display_edit_without_changing_batch_export() {
+    use vna_core::{ground::RealCurve, workspace::{BatchDerivation, DerivationTarget, PsdResult}};
+    use vna_ui::workspace_display::Options;
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("旧版 PSD 编辑.json");
+    let runtime = Runtime::start(vna_ui::Product::Analysis);
+    let request = |request| {
+        let revision = runtime.snapshot().revision;
+        runtime.request(request);
+        let state = idle_after(&runtime, revision);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        state
+    };
+    let input = |name: &str| WorkspaceCurve {
+        id: 0, name: name.into(), trace: TraceKind::Psd, unit: "N^2/Hz".into(),
+        data: CurveData::real(RealCurve { x: vec![10., 20., 35., 50., 100.], y: vec![1.; 5] }),
+        provenance: Default::default(), nonpositive_clipped: false,
+    };
+    request(Request::Workspace(WorkspaceRequest::AddCurves(vec![input("载荷 A"), input("载荷 B")])));
+    let payload = serde_json::json!({
+        "transfer": {"name": "手工传递率 | 控制点(dB)", "curve_type": "transfer"},
+        "targets": [{"name": "载荷 A", "unit": "N"}, {"name": "载荷 B", "unit": "N"}],
+        "direction": "base_to_top", "transfer_factor": 1., "input_factor": 2.,
+        "regularization_floor": 0., "quantity": "Force", "result_mode": "PSD",
+        "coherence_correction": false, "allow_dimensionless": true,
+        "output_name_template": "{name}_{mode}",
+        "interpolation": {"frequency_resolution_hz": 0.125, "time_resolution_s": 0.002, "time_kind": "not_applicable"},
+        "curve_edits": {"mode": "psd", "identity": "载荷 A -> 顶部估算 (x2)",
+            "frequency_hz": [50., 10., 35.], "values_db": [10., 10., 10.]}
+    });
+    std::fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+    let restored = request(Request::Workspace(WorkspaceRequest::OpenRecipe { path }));
+    let recipe = restored.restored_derivation_recipe.as_ref().unwrap();
+    let portable = folder.path().join("native.json");
+    recipe.save(&portable).unwrap();
+    let recipe = vna_formats::workspace::DerivationRecipe::open(&portable, &restored.workspace).unwrap();
+    assert_eq!(recipe.interpolation.frequency_resolution_hz, Some(0.125));
+    assert_eq!(recipe.interpolation.time_resolution_s, Some(0.002));
+    let calculated = request(Request::Workspace(WorkspaceRequest::RunBatch(BatchDerivation {
+        targets: recipe.resolve_targets(&restored.workspace).unwrap().into_iter().map(DerivationTarget::Curve).collect(),
+        transfer: recipe.transfer.resolve(&restored.workspace, TraceKind::Frf).unwrap(),
+        name_template: recipe.name_template, output_unit: recipe.output_unit,
+        trace: recipe.trace, result: recipe.result, options: recipe.options, coherence_id: None,
+    })));
+    let ids = calculated.last_derivation_ids.clone();
+    assert_eq!(ids.len(), 2);
+    let data = |state: &Snapshot, id| state.workspace.curves.iter().find(|curve| curve.id == id)
+        .unwrap().data.as_real().unwrap();
+    let first = data(&calculated, ids[0]);
+    let second = data(&calculated, ids[1]);
+    assert_eq!(first, second);
+    let preview = |state: &Snapshot| request(Request::PreviewWorkspaceResult {
+        expected: state.workspace.clone(), ids: ids.clone(),
+        options: Options { mode: PsdResult::Psd, show_sources: false, display: None },
+    }).workspace_result_plot.unwrap();
+    let plot = preview(&calculated);
+    assert_eq!(plot.visible, ids);
+    let edited = plot.document.curves[0].data.as_real().unwrap();
+    assert!(edited.x.iter().all(|frequency| (10. ..=50.).contains(frequency)));
+    assert!(edited.y.iter().all(|value| (*value - 10.).abs() < 1e-12));
+    assert!(edited.x.len() < first.x.len());
+    assert_eq!(plot.document.curves[1].data.as_real().unwrap(), second);
+
+    let (ready, receiver) = std::sync::mpsc::channel();
+    request(Request::PrepareDerivationExport {
+        expected: calculated.workspace.clone(), mode: PsdResult::Psd, template: "{name}".into(),
+        interpolation: recipe.interpolation, ready,
+    });
+    let prepared = receiver.try_recv().unwrap();
+    let csv = folder.path().join(format!("{}.csv", prepared.names().next().unwrap()));
+    request(Request::ExportDerivation { directory: folder.path().to_path_buf(), prepared });
+    let exported = vna_formats::external_import::load(&csv, &Default::default(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(exported.curves[0].data.as_real().unwrap(), first);
+    let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(csv.with_extension("json")).unwrap()).unwrap();
+    assert_eq!(metadata["recipe"]["curve_edits"]["identity"], "载荷 A -> 顶部估算 (x2)");
+    assert_eq!(metadata["recipe"]["curve_edits"]["frequency_hz"], serde_json::json!([10., 35., 50.]));
+    assert_eq!(metadata["recipe"]["interpolation"], payload["interpolation"]);
+
+    let project = folder.path().join("edited.vnaproject");
+    request(Request::SaveProject { path: project.clone(), display: Default::default(), modal_draft: None });
+    let reopened = request(Request::Load { path: project });
+    assert_eq!(preview(&reopened).document.curves[0].data.as_real().unwrap(), edited);
+    let cleared = request(Request::Workspace(WorkspaceRequest::Execute(Command::ResetDbProfile { id: ids[0] })));
+    assert_eq!(preview(&cleared).document.curves[0].data.as_real().unwrap(), first);
+    let undone = request(Request::Workspace(WorkspaceRequest::Execute(Command::Undo)));
+    assert_eq!(preview(&undone).document.curves[0].data.as_real().unwrap(), edited);
 }
 
 #[test]
@@ -596,7 +1561,11 @@ fn analysis_seconds_reloads_an_uncached_recording_window_without_replacing_the_d
     use vna_core::{Frame, RecordingFormat, SessionConfig};
     use vna_formats::recording::RecordingWriter;
 
-    for (format, expected) in [(RecordingFormat::Binary, 14..20), (RecordingFormat::Text, 15..19)] {
+    for (format, mixed, expected) in [
+        (RecordingFormat::Binary, false, 14..20),
+        (RecordingFormat::Text, false, 15..19),
+        (RecordingFormat::Text, true, 15..20),
+    ] {
         let folder = tempfile::tempdir().unwrap();
         let directory = folder.path().join("区间验证");
         let project = folder.path().join("区间.vnaproject");
@@ -615,11 +1584,28 @@ fn analysis_seconds_reloads_an_uncached_recording_window_without_replacing_the_d
             }).unwrap();
         }
         writer.finish(None).unwrap();
+        if mixed {
+            let manifest = directory.join("manifest.json");
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+            let segment = &mut document["segments"][1];
+            segment["path"] = serde_json::json!("segment_mixed.BIN");
+            segment.as_object_mut().unwrap().remove("storage_format");
+            let data = (16..32).flat_map(|sample| (sample as f64).to_le_bytes()).collect::<Vec<_>>();
+            std::fs::write(directory.join("segment_mixed.BIN"), data).unwrap();
+            std::fs::write(manifest, serde_json::to_vec(&document).unwrap()).unwrap();
+        }
         let run = Runtime::start(vna_ui::Product::Analysis);
         run.request(Request::LoadRecordingRange { path: directory.clone(), start: 0, end: 12 });
         let loaded = idle_after(&run, 0);
         let id = loaded.active_dataset.unwrap();
         assert_eq!(loaded.dataset.as_ref().unwrap().values[0].len(), 12);
+        if format == RecordingFormat::Text && !mixed {
+            let dataset = loaded.dataset.as_ref().unwrap();
+            assert_eq!(vna_formats::recording::sample_range_from_seconds(
+                dataset, [Some(0.25 / 128.), Some(63.1 / 128.)],
+            ).unwrap(), 0..64);
+        }
         run.request(Request::EditAnalysisChannel {
             id, channel: "ai0".into(), alias: "传感器".into(), options: None,
         });
@@ -638,6 +1624,9 @@ fn analysis_seconds_reloads_an_uncached_recording_window_without_replacing_the_d
             let analysis = state.analysis.as_ref().unwrap();
             assert_eq!(analysis.options.time_window_seconds, options.time_window_seconds);
             assert_eq!(dataset.values[0], expected.clone().map(|sample| sample as f64).collect::<Vec<_>>());
+            if mixed {
+                assert_eq!(dataset.metadata["recording_binary_spans"], serde_json::json!([[16, 32]]));
+            }
             assert_eq!(analysis.time_axis, expected.clone().map(|sample| sample as f64 / 128.).collect::<Vec<_>>());
             assert_eq!(analysis.options.calibrations[0].factor, 2.);
         };
@@ -654,11 +1643,17 @@ fn analysis_seconds_reloads_an_uncached_recording_window_without_replacing_the_d
         let opened = idle_after(&restored, 0);
         assert_window(&opened);
         let mut cached = options.clone();
-        cached.time_window_seconds = Some([Some(0.125), Some(0.1328125)]);
+        let expected_cached = if mixed {
+            cached.time_window_seconds = Some([Some(16.125 / 128.), Some(17.2 / 128.)]);
+            vec![16. / 128., 17. / 128., 18. / 128.]
+        } else {
+            cached.time_window_seconds = Some([Some(0.125), Some(0.1328125)]);
+            vec![0.125, 0.1328125]
+        };
         restored.request(Request::AnalyzeSelection { jobs: vec![(id, cached)] });
         let narrowed = idle_after(&restored, opened.revision);
         assert!(narrowed.error.is_none(), "{:?}", narrowed.error);
-        assert_eq!(narrowed.analysis.as_ref().unwrap().time_axis, [0.125, 0.1328125]);
+        assert_eq!(narrowed.analysis.as_ref().unwrap().time_axis, expected_cached);
         assert!(Arc::ptr_eq(narrowed.dataset.as_ref().unwrap(), opened.dataset.as_ref().unwrap()));
         let mut unavailable = options.clone();
         unavailable.time_window_seconds = Some([Some(0.3), Some(0.4)]);
@@ -1299,6 +2294,7 @@ fn legacy_manual_and_psd_ratio_recipes_rebind_open_datasets_and_derive() {
         "frequency_min_hz": 10., "frequency_max_hz": 80., "regularization_floor": 0.,
         "quantity": "Acceleration", "result_mode": "PSD", "coherence_correction": true,
         "allow_dimensionless": true, "output_name_template": "{name}_{mode}",
+        "interpolation": {"frequency_resolution_hz": 2.5, "time_resolution_s": 0.025},
         "curve_edits": {"mode": "transfer", "identity": ["manual_transfer"],
             "frequency_hz": [10., 80.], "values_db": [6.020599913279624, 6.020599913279624]}
     });
@@ -1311,6 +2307,8 @@ fn legacy_manual_and_psd_ratio_recipes_rebind_open_datasets_and_derive() {
     let derive = |loaded: &Snapshot| {
         assert!(loaded.error.is_none(), "{:?}", loaded.error);
         let recipe = loaded.restored_derivation_recipe.as_ref().unwrap();
+        assert_eq!(recipe.interpolation.frequency_resolution_hz, Some(2.5));
+        assert_eq!(recipe.interpolation.time_resolution_s, Some(0.025));
         let transfer = recipe.transfer.resolve(&loaded.workspace, TraceKind::Frf).unwrap();
         let targets = recipe.resolve_targets(&loaded.workspace).unwrap();
         assert_eq!(targets.len(), 1);
@@ -1438,7 +2436,7 @@ fn embedded_project_restores_datasets_processing_notes_logs_and_view_without_sou
         analysis_scale:2.5,
         dark:true,views:[vna_formats::project::PlotView{x:Some([0.5,2.]),y:Some([-40.,20.]),cursor:Some(16.),
             annotations:vec![vna_formats::project::Annotation{name:"一阶".into(),x:16.,y:4.,
-                curve_key:Some("ch_1".into()),label_offset:Some([25., -12.])}],
+                curve_key:Some("ch_1".into()),label_offset:Some([25., -12.]),..Default::default()}],
             removed_curves:["ch_0".into()].into_iter().collect(),
             tracking:false,log_axes:[true,false],x_unit:vna_core::traces::XAxisUnit::Rpm,..Default::default()},Default::default()],
         ..Default::default()

@@ -164,12 +164,12 @@ fn dataset(row: &Value, path: &Path, cancel: &AtomicBool) -> Result<Option<Analy
     let time = array(&row["time_s"])?;
     let rate = row["sample_rate"]
         .as_f64()
-        .filter(|rate| *rate > 0.)
+        .filter(|rate| *rate >= 0.)
         .ok_or_else(super::invalid)?;
     let slot_for = |key: &str| slots.get(key).or_else(|| aliases.get(key)).copied();
     let mut labels = BTreeSet::new();
     let mut sample_count = None;
-    let uniform_time = time.first().map_or(true, |origin| {
+    let uniform_time = rate > 0. && time.first().map_or(true, |origin| {
         time.iter().enumerate().all(|(index, value)| {
             (value - (origin + index as f64 / rate)).abs() <= 1e-6 / rate
         })
@@ -352,7 +352,7 @@ fn dataset(row: &Value, path: &Path, cancel: &AtomicBool) -> Result<Option<Analy
         SOURCE_HEADER.into(),
         json!({
             "series": series, "spectrum_keys": spectrum_keys, "metadata": row["metadata"],
-            "rbw_hz": row["rbw_hz"], "wincor": row["wincor"],
+            "sample_rate": rate, "rbw_hz": row["rbw_hz"], "wincor": row["wincor"],
             "notes_fallback": string(row, "notes_fallback"),
             "empty_time": row["time_s"].as_array().is_some_and(Vec::is_empty),
             "empty_frequency": row["frequency_hz"].as_array().is_some_and(Vec::is_empty),

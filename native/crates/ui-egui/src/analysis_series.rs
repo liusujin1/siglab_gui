@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::Path;
 use vna_formats::project::AnalysisChannelKey as Key;
 use vna_ui::{plot_data::ArchivedGains, runtime::DatasetEntry};
 
@@ -13,13 +14,7 @@ pub(crate) struct Row {
 pub(crate) fn rows(entries: &[DatasetEntry]) -> Vec<Row> {
     let mut used = HashSet::new();
     entries.iter().flat_map(|entry| {
-        let file_name = entry.source.file_name().and_then(|name| name.to_str())
-            .unwrap_or(&entry.dataset.title);
-        let file_name = if entry.source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vna")) {
-            entry.source.file_stem().and_then(|name| name.to_str()).unwrap_or(file_name)
-        } else {
-            file_name
-        };
+        let file_name = display_file_name(&entry.source, &entry.dataset.title);
         let condition = entry.readme.as_ref().and_then(|readme| readme.condition.as_deref())
             .unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
         let condition = if condition.chars().count() > 40 {
@@ -45,6 +40,15 @@ pub(crate) fn rows(entries: &[DatasetEntry]) -> Vec<Row> {
         }
         rows
     }).collect()
+}
+
+pub(crate) fn display_file_name<'a>(path: &'a Path, fallback: &'a str) -> &'a str {
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or(fallback);
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vna")) {
+        path.file_stem().and_then(|stem| stem.to_str()).unwrap_or(name)
+    } else {
+        name
+    }
 }
 
 pub(crate) fn factor_label(base: &str, factor: f64) -> String {

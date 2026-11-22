@@ -1,5 +1,6 @@
+use super::result_selection::{Navigation, Selection};
 use crate::theme::Palette;
-use egui::{Align2, FontId, Pos2, Rect, ScrollArea, Sense, Ui, Vec2};
+use egui::{Align2, Event, EventFilter, FontId, Key, Pos2, Rect, ScrollArea, Sense, Ui, Vec2};
 use vna_core::{modal::Mode, units::format_significant as significant};
 
 const HEADERS: [(&str, f32); 7] = [
@@ -13,24 +14,97 @@ const HEADERS: [(&str, f32); 7] = [
 ];
 const ROW_HEIGHT: f32 = 23.;
 
-pub(super) fn render(ui: &mut Ui, modes: &[Mode], selected: &[usize], p: Palette) -> Option<usize> {
-    let mut clicked = None;
+pub(super) fn render(
+    ui: &mut Ui,
+    modes: &[Mode],
+    selection: &mut Selection,
+    p: Palette,
+) -> Option<usize> {
     let width = HEADERS.iter().map(|(_, width)| width).sum::<f32>();
     ScrollArea::both()
         .id_source("modal_result_scroll")
         .max_height(210.)
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.;
-            let (header, _) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), Sense::hover());
+        .show_viewport(ui, |ui, viewport| {
+            let (table, response) = ui.allocate_exact_size(
+                Vec2::new(width, (modes.len() + 1) as f32 * ROW_HEIGHT),
+                Sense::click(),
+            );
+            if response.is_pointer_button_down_on() && !response.has_focus() {
+                response.request_focus();
+            }
+            let previous = selection.current;
+            let mut preview_row = None;
+            if response.clicked() {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let row = ((pos.y - table.top()) / ROW_HEIGHT) as usize;
+                    if let Some(index) = row.checked_sub(1).filter(|&index| index < modes.len()) {
+                        let column = column_at(table, pos.x);
+                        let mods = ui.input(|input| input.modifiers);
+                        if selection.click(index, column, mods.ctrl, mods.shift) {
+                            preview_row = Some(index);
+                        }
+                    }
+                }
+            }
+            if response.has_focus() {
+                ui.memory_mut(|memory| {
+                    memory.set_focus_lock_filter(
+                        response.id,
+                        EventFilter {
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            ..Default::default()
+                        },
+                    )
+                });
+                let page = ((viewport.height() / ROW_HEIGHT) as usize)
+                    .saturating_sub(1)
+                    .max(1);
+                ui.input_mut(|input| {
+                    input.events.retain(|event| {
+                        let Event::Key {
+                            key,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } = event
+                        else {
+                            return true;
+                        };
+                        let Some(action) = navigation(*key, modifiers.ctrl) else {
+                            return true;
+                        };
+                        if modifiers.alt {
+                            return true;
+                        }
+                        if selection.key(
+                            action,
+                            modes.len(),
+                            HEADERS.len(),
+                            page,
+                            modifiers.ctrl,
+                            modifiers.shift,
+                        ) {
+                            preview_row = selection.current.map(|(row, _)| row);
+                        }
+                        false
+                    });
+                });
+            }
+            let header = row_rect(table, 0);
             ui.painter().rect_filled(header, 0., p.cell_bg);
             cells(ui, header, HEADERS.map(|(label, _)| label), p);
+            let hovered = response.hover_pos();
             for (index, mode) in modes.iter().enumerate() {
-                let (rect, response) =
-                    ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), Sense::click());
-                let fill = if selected.contains(&index) {
+                let rect = row_rect(table, index + 1);
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+                let pos = hovered.filter(|&pos| rect.contains(pos));
+                let fill = if selection.selected.binary_search(&index).is_ok() {
                     p.accent_soft
-                } else if response.hovered() || index % 2 == 1 {
+                } else if pos.is_some() || index % 2 == 1 {
                     p.panel_bg
                 } else {
                     p.card_bg
@@ -38,21 +112,69 @@ pub(super) fn render(ui: &mut Ui, modes: &[Mode], selected: &[usize], p: Palette
                 ui.painter().rect_filled(rect, 0., fill);
                 let values = row_values(index, mode);
                 cells(ui, rect, values.each_ref().map(String::as_str), p);
-                if let Some(pos) = response.hover_pos() {
-                    let mut end = rect.left();
-                    if let Some((column, _)) = HEADERS.iter().enumerate().find(|(_, (_, width))| {
-                        end += width;
-                        pos.x < end
-                    }) {
-                        response.clone().on_hover_text(&values[column]);
-                    }
-                }
-                if response.clicked() {
-                    clicked = Some(index);
+                if let Some(pos) = pos {
+                    response
+                        .clone()
+                        .on_hover_text(&values[column_at(table, pos.x)]);
                 }
             }
-        });
-    clicked
+            if let Some((row, column)) = selection.current {
+                let rect = row_rect(table, row + 1);
+                let left = rect.left()
+                    + HEADERS[..column]
+                        .iter()
+                        .map(|(_, width)| width)
+                        .sum::<f32>();
+                let cell = Rect::from_min_size(
+                    Pos2::new(left, rect.top()),
+                    Vec2::new(HEADERS[column].1, ROW_HEIGHT),
+                );
+                if response.has_focus() {
+                    ui.painter()
+                        .rect_stroke(cell.shrink(1.), 0., egui::Stroke::new(1., p.text));
+                }
+                if previous != selection.current && !ui.clip_rect().contains_rect(cell) {
+                    ui.scroll_to_rect(cell, None);
+                }
+            }
+            preview_row
+        })
+        .inner
+}
+
+fn row_rect(table: Rect, row: usize) -> Rect {
+    let top = table.top() + row as f32 * ROW_HEIGHT;
+    Rect::from_min_size(
+        Pos2::new(table.left(), top),
+        Vec2::new(table.width(), ROW_HEIGHT),
+    )
+}
+
+fn column_at(table: Rect, x: f32) -> usize {
+    let mut end = table.left();
+    HEADERS
+        .iter()
+        .position(|(_, width)| {
+            end += width;
+            x < end
+        })
+        .unwrap_or(HEADERS.len() - 1)
+}
+
+fn navigation(key: Key, control: bool) -> Option<Navigation> {
+    Some(match key {
+        Key::ArrowUp => Navigation::Up,
+        Key::ArrowDown => Navigation::Down,
+        Key::ArrowLeft => Navigation::Left,
+        Key::ArrowRight => Navigation::Right,
+        Key::Home => Navigation::Home,
+        Key::End => Navigation::End,
+        Key::PageUp => Navigation::PageUp,
+        Key::PageDown => Navigation::PageDown,
+        Key::Space => Navigation::Space,
+        Key::A if control => Navigation::All,
+        _ => return None,
+    })
 }
 
 fn cells(ui: &Ui, row: Rect, values: [&str; 7], p: Palette) {

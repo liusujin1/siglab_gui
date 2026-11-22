@@ -11,9 +11,7 @@ use vna_ui::{host_logs, runtime::{PlotSlot, Request, Runtime, Snapshot}};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ToolsTab {
     TableImport,
-    RecordingRange,
     LogGroups,
-    LogRouting,
 }
 
 const LOG_START_INPUT: &str = "host-log-sample-start";
@@ -47,10 +45,6 @@ pub struct ToolsViewState {
     pub import_opts: ImportOptions,
     sdm_source: Option<Weak<Imported>>,
     sdm_draft: Option<Sampling>,
-    // Recording range
-    pub rec_path: Option<PathBuf>,
-    pub rec_start: u64,
-    pub rec_end: u64,
     // Log groups
     pub selected_log_key: String,
     pub log_opts: logs::Options,
@@ -83,9 +77,6 @@ impl Default for ToolsViewState {
             import_opts: ImportOptions::default(),
             sdm_source: None,
             sdm_draft: None,
-            rec_path: None,
-            rec_start: 0,
-            rec_end: 262_144,
             selected_log_key: String::new(),
             log_opts: logs::Options::default(),
             log_panel: PlotPanelState::host_log(),
@@ -340,13 +331,15 @@ fn sync_log_plot(state: &mut ToolsViewState, snapshot: &Snapshot) {
         state.log_panel.cleared = false;
         state.log_panel.reset_curve_view();
         state.log_panel.log_subplots = state.plot_mode_subplot;
-        state.log_panel.labels.title = snapshot.log_page.as_ref().map(|plot| {
+        if let Some(plot) = &snapshot.log_page {
             let source = match plot.files.as_slice() {
                 [name] => name.clone(),
                 files => format!("{} 个文件", files.len()),
             };
-            format!("日志 / 传感器 - {source}")
-        });
+            state.log_panel.labels.title = Some(format!("日志 / 传感器 - {source}"));
+        } else if state.rendered_log.is_some() {
+            state.log_panel.labels.title = Some(String::new());
+        }
         state.rendered_log = current;
         state.log_revision = state.log_revision.wrapping_add(1);
     }
@@ -379,7 +372,7 @@ pub fn render_tools_page(
 
     let total_w = ui.available_width();
 
-    if total_w >= 540.0 {
+    ui.scope(|ui| {
         let max_controls = (total_w - 234.).clamp(260., 520.);
         let left_w = state.vibration_controls_width.clamp(260., max_controls);
         let log_before = (state.tab, state.selected_log_key.clone(), state.log_opts.clone(), state.plot_mode_subplot);
@@ -389,8 +382,9 @@ pub fn render_tools_page(
         ui.horizontal_top(|ui| {
             // Left column: 1. 数据 / 2. 分析设置 / 3. 操作 (matches py_vi_p3.png)
             ui.allocate_ui_with_layout(egui::vec2(left_w, col_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                const ACTIONS_HEIGHT: f32 = 110.;
                 egui::ScrollArea::vertical().id_source("vib_left_scroll")
-                    .max_height((col_h - 90.).max(160.)).auto_shrink([false, false]).show(ui, |ui| {
+                    .max_height((col_h - ACTIONS_HEIGHT).max(160.)).auto_shrink([false, false]).show(ui, |ui| {
                     theme::group_label_above(ui, "1. 数据", p);
                     theme::group_box_frame(p).show(ui, |ui| {
                         ui.columns(3, |cols| {
@@ -435,6 +429,7 @@ pub fn render_tools_page(
                                 close_host_files(state, &files, &frequency_files, runtime);
                                 files.clear();
                                 state.frequency.clear();
+                                state.log_panel.labels.title = Some(String::new());
                                 state.log_ranges.clear();
                                 state.log_labels.clear();
                                 state.log_channels.replace(Vec::new());
@@ -616,18 +611,9 @@ pub fn render_tools_page(
                         state.tab = ToolsTab::TableImport;
                         state.import_path = None;
                     }
-                    let log_tab = theme::tab_button(ui, state.tab != ToolsTab::TableImport, "日志 / 传感器", p);
-                    if log_tab.clicked() {
+                    if theme::tab_button(ui, state.tab == ToolsTab::LogGroups, "日志 / 传感器", p).clicked() {
                         state.tab = ToolsTab::LogGroups;
                     }
-                    log_tab.context_menu(|ui| {
-                        for (page, name) in [(ToolsTab::LogRouting, "投送到主图"), (ToolsTab::RecordingRange, "连续记录区间")] {
-                            if ui.button(name).clicked() {
-                                state.tab = page;
-                                ui.close_menu();
-                            }
-                        }
-                    });
                 });
                 ui.add_space(2.0);
                 let plot_h = (ui.available_height() - 28.0).clamp(220.0, 680.0);
@@ -655,7 +641,7 @@ pub fn render_tools_page(
                                 }
                             }
                             state.frequency.panel.retheme_foundation(p.dark);
-                            state.frequency.panel.render_workspace_plot(ui, p, plot_h, status_toast);
+                            state.frequency.panel.render_diagnostic_plot(ui, p, plot_h, status_toast);
                         }
                     }
                     ToolsTab::LogGroups => {
@@ -663,8 +649,6 @@ pub fn render_tools_page(
                         let view = log_display_snapshot(snapshot, state.log_revision);
                         state.log_panel.render_log_page_plot(ui, &view, p, plot_h, status_toast);
                     }
-                    ToolsTab::LogRouting => render_log_groups(ui, state, snapshot, runtime, p, status_toast),
-                    ToolsTab::RecordingRange => render_recording_range(ui, state, snapshot, runtime, p, status_toast),
                 }
             });
         });
@@ -680,23 +664,7 @@ pub fn render_tools_page(
         if !state.log_range_edited {
             request_log_plot(state, snapshot, &files, runtime, plot_clicked);
         }
-    } else {
-        theme::card_frame(p).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                theme::section_title(ui, "上位机数据分析工具", None, p);
-                ui.separator();
-                ui.selectable_value(&mut state.tab, ToolsTab::TableImport, "频响/表格");
-                ui.selectable_value(&mut state.tab, ToolsTab::LogGroups, "日志/传感器");
-                ui.selectable_value(&mut state.tab, ToolsTab::RecordingRange, "连续记录");
-            });
-        });
-        ui.add_space(6.0);
-        match state.tab {
-            ToolsTab::TableImport => render_table_import(ui, state, snapshot, runtime, p, status_toast),
-            ToolsTab::RecordingRange => render_recording_range(ui, state, snapshot, runtime, p, status_toast),
-            ToolsTab::LogGroups | ToolsTab::LogRouting => render_log_groups(ui, state, snapshot, runtime, p, status_toast),
-        }
-    }
+    });
 }
 
 fn render_table_import(
@@ -929,208 +897,16 @@ fn render_sdm_sampling(ui: &mut egui::Ui, state: &mut ToolsViewState, snapshot: 
     });
 }
 
-fn render_recording_range(
-    ui: &mut egui::Ui,
-    state: &mut ToolsViewState,
-    snapshot: &Snapshot,
-    runtime: &Runtime,
-    p: Palette,
-    status_toast: &mut Option<String>,
-) {
-    theme::card_frame(p).show(ui, |ui| {
-        theme::section_title(ui, "连续记录任意区间定位与全量流式导出", Some("支持二进制、普通 DAT、ZIP/gzip 与 DASP 目录"), p);
-        ui.add_space(8.0);
-
-        if state.rec_path.is_none() {
-            if let Some(ds) = snapshot.datasets.iter().find(|d| Some(d.id) == snapshot.active_dataset) {
-                state.rec_path = Some(ds.source.clone());
-            }
-        }
-
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("选择记录目录…").clicked() {
-                if let Some(dir) = dialogs::pick_folder("选择连续记录目录") {
-                    state.rec_path = Some(dir);
-                }
-            }
-            if ui.button("选择单个记录分段…").clicked() {
-                if let Some(file) = dialogs::open_file("选择连续记录文件", &[("记录文件 (*.bin;*.dat;*.zip;*.gz;*.json;*.par;*.sts)", "*.bin;*.dat;*.zip;*.gz;*.json;*.par;*.sts")]) {
-                    state.rec_path = Some(file);
-                }
-            }
-            if let Some(rp) = &state.rec_path {
-                ui.label(egui::RichText::new(rp.display().to_string()).color(p.accent));
-            }
-        });
-
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("起始样本索引:");
-            ui.add(egui::DragValue::new(&mut state.rec_start).speed(1024.0));
-            ui.label("结束样本索引:");
-            ui.add(egui::DragValue::new(&mut state.rec_end).speed(1024.0));
-            if let Some(path) = state.rec_path.clone() {
-                if theme::primary_button(ui, "载入所选区间", p).clicked() {
-                    let end = state.rec_end.max(state.rec_start + 64);
-                    runtime.request(Request::LoadRecordingRange {
-                        path: path.clone(),
-                        start: state.rec_start,
-                        end,
-                    });
-                    *status_toast = Some(format!("正在定位并读取区间 [{}..{}]", state.rec_start, end));
-                }
-                if ui.button("流式导出完整原始 CSV").clicked() {
-                    if let Some(target) = dialogs::save_file("流式导出完整连续记录 CSV", "recording_full.csv", "csv", dialogs::CSV_FILTERS) {
-                        runtime.request(Request::ExportRecording { source: path, target });
-                        *status_toast = Some("已启动后台流式 CSV 导出…".into());
-                    }
-                }
-            }
-        });
-    });
-}
-
-fn render_log_groups(
-    ui: &mut egui::Ui,
-    state: &mut ToolsViewState,
-    snapshot: &Snapshot,
-    runtime: &Runtime,
-    p: Palette,
-    status_toast: &mut Option<String>,
-) {
-    theme::card_frame(p).show(ui, |ui| {
-        theme::section_title(ui, "传感器 / SN / HAC 日志分组与绘图", None, p);
-        ui.add_space(6.0);
-        if snapshot.workspace.log_sources.is_empty() {
-            ui.label(egui::RichText::new("当前工作区尚未加载带分组的传感器/SN 日志文件。请先打开或通过表格向导以「传感器日志」导入。").color(p.muted_text));
-            return;
-        }
-        if state.selected_log_key.is_empty() || !snapshot.workspace.log_sources.contains_key(&state.selected_log_key) {
-            if let Some(first) = snapshot.workspace.log_sources.keys().next() {
-                state.selected_log_key = first.clone();
-                state.log_opts = log_defaults(&snapshot.workspace.log_sources[first]);
-            }
-        }
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label("日志数据源:");
-            let selected_name = snapshot.workspace.log_sources.get(&state.selected_log_key)
-                .map_or("", |source| source.file_name.as_str());
-            egui::ComboBox::from_id_source("log_src_combo")
-                .selected_text(selected_name)
-                .show_ui(ui, |ui| {
-                    for (key, src) in &snapshot.workspace.log_sources {
-                        if ui.selectable_value(&mut state.selected_log_key, key.clone(), &src.file_name).changed() {
-                            state.log_opts = log_defaults(src);
-                        }
-                    }
-                });
-            for (plot, label) in [(&snapshot.log_upper, "读取上图设置"), (&snapshot.log_lower, "读取下图设置")] {
-                if let Some(plot) = plot {
-                    if ui.button(label).clicked() {
-                        state.selected_log_key.clone_from(&plot.source);
-                        state.log_opts = plot.options.clone();
-                    }
-                }
-            }
-        });
-
-        let Some(source) = snapshot.workspace.log_sources.get(&state.selected_log_key) else { return };
-        if state.log_opts.group >= source.groups.len() {
-            state.log_opts = log_defaults(source);
-        }
-        if let Some(current) = source.groups.get(state.log_opts.group) {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("通道分组:");
-                egui::ComboBox::from_id_source("log_grp_combo")
-                    .selected_text(&current.name)
-                    .show_ui(ui, |ui| {
-                        for (idx, g) in source.groups.iter().enumerate() {
-                            if ui.selectable_value(&mut state.log_opts.group, idx, &g.name).changed() {
-                                state.log_opts.channels.clone_from(&g.indices);
-                            }
-                        }
-                    });
-            });
-        }
-
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!("样本范围 (1..={}):", source.rows));
-            ui.add(egui::DragValue::new(&mut state.log_opts.start).clamp_range(1..=source.rows.max(1)).prefix("起 "));
-            let mut end_val = state.log_opts.end.unwrap_or(source.rows);
-            if ui.add(egui::DragValue::new(&mut end_val).clamp_range(1..=source.rows.max(1)).prefix("止 ")).changed() {
-                state.log_opts.end = Some(end_val);
-            }
-            ui.checkbox(&mut state.log_opts.demean, "去均值 (Demean)");
-        });
-
-        if let Some(group) = source.groups.get(state.log_opts.group) {
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui.small_button("全选本组").clicked() {
-                    state.log_opts.channels = group.indices.clone();
-                }
-                if ui.small_button("清空选择").clicked() {
-                    state.log_opts.channels.clear();
-                }
-            });
-            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (&col_idx, label) in group.indices.iter().zip(&group.labels) {
-                        let mut sel = state.log_opts.channels.contains(&col_idx);
-                        if ui.checkbox(&mut sel, label).changed() {
-                            if sel {
-                                state.log_opts.channels.push(col_idx);
-                            } else {
-                                state.log_opts.channels.retain(|&v| v != col_idx);
-                            }
-                        }
-                    }
-                });
-            });
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.add_enabled_ui(!snapshot.busy && !state.log_opts.channels.is_empty(), |ui| {
-                    if theme::primary_button(ui, "投送到上图", p).clicked() {
-                        runtime.request(Request::PlotLog {
-                            source: state.selected_log_key.clone(),
-                            options: state.log_opts.clone(),
-                            slot: PlotSlot::Upper,
-                        });
-                        *status_toast = Some("已投送日志分组曲线到「振动与频谱」上图".into());
-                    }
-                    if ui.button("投送到下图").clicked() {
-                        runtime.request(Request::PlotLog {
-                            source: state.selected_log_key.clone(),
-                            options: state.log_opts.clone(),
-                            slot: PlotSlot::Lower,
-                        });
-                        *status_toast = Some("已投送日志分组曲线到「振动与频谱」下图".into());
-                    }
-                    if ui.button("投送图窗 3").clicked() {
-                        runtime.request(Request::PlotLog {
-                            source: state.selected_log_key.clone(),
-                            options: state.log_opts.clone(),
-                            slot: PlotSlot::Third,
-                        });
-                    }
-                });
-            });
-        }
-    });
-}
-
-fn log_defaults(source: &logs::Source) -> logs::Options {
-    logs::Options { channels: source.groups.first().map_or_else(Vec::new, |group| group.indices.clone()), ..Default::default() }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     fn point(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        rendered_label(output, label).unwrap_or_else(|| panic!("missing button {label}"))
+    }
+
+    fn rendered_label(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
         fn text_position(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
             match shape {
                 egui::Shape::Text(text) if text.galley.text() == label =>
@@ -1140,7 +916,56 @@ mod tests {
             }
         }
         output.shapes.iter().find_map(|shape| text_position(&shape.shape, label))
-            .unwrap_or_else(|| panic!("missing button {label}"))
+    }
+
+    #[test]
+    fn host_page_keeps_the_original_two_tabs_in_a_narrow_window() {
+        let runtime = Runtime::start(vna_ui::Product::Analysis);
+        let snapshot = Snapshot::default();
+        for width in [500., 960.] {
+            let ctx = egui::Context::default();
+            let mut state = ToolsViewState::default();
+            let mut frame = |events| {
+                ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.))),
+                    events, ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_tools_page(ui, &mut state, &snapshot, &runtime, Palette::of(false), &mut None);
+                    });
+                })
+            };
+            let initial = frame(vec![]);
+            let frequency = point(&initial, "频响分析");
+            let log = point(&initial, "日志 / 传感器");
+            assert!(frequency.x < log.x && log.x < width);
+            point(&initial, "频率响应");
+            point(&initial, "加载文件");
+            point(&initial, "导出当前数据");
+            assert!(point(&initial, "去均值:关").y + 12. < 600.);
+            frame(vec![egui::Event::PointerMoved(log)]);
+            for pressed in [true, false] {
+                frame(vec![egui::Event::PointerButton {
+                    pos: log, button: egui::PointerButton::Secondary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            let after = frame(vec![]);
+            assert!(rendered_label(&after, "投送到主图").is_none());
+            assert!(rendered_label(&after, "连续记录区间").is_none());
+            for pressed in [true, false] {
+                frame(vec![egui::Event::PointerButton {
+                    pos: log, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            let selected = frame(vec![]);
+            assert!(rendered_label(&selected, "频率响应").is_none());
+            assert!(rendered_label(&selected, "Time").is_none());
+            drop(frame);
+            assert!(state.tab == ToolsTab::LogGroups);
+            assert_eq!(state.log_panel.labels.title.as_deref(), Some("日志 / 传感器"));
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@ use crate::Backend;
 use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, HashSet, VecDeque}, ffi::{c_char, c_void},
     mem::ManuallyDrop, sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
-use vna_core::{library::Library, protocol::Device, Error, Frame, Result, SessionConfig};
+use vna_core::{library::Library, protocol::{ChannelProbe, Device, UsbProbe}, Error, Frame, Result, SessionConfig};
 use windows_sys::Win32::{Foundation::{CloseHandle, WAIT_OBJECT_0},
     System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject}};
 
@@ -14,6 +14,9 @@ const SETTLE_SAMPLES: f64 = 128.0;
 const SETTLE_MARGIN_SECONDS: f64 = 0.005;
 const ADC_MIN: i32 = -8388608;
 const ADC_MAX: i32 = 8388607;
+
+#[path = "usb_dasp.rs"]
+pub mod dasp;
 
 #[derive(Default)]
 struct StartupZeros {
@@ -37,6 +40,8 @@ struct Input {
     name: String,
     mode: String,
     full_scale_v: f64,
+    mode_byte: u8,
+    fixed_mode: bool,
 }
 
 impl Input {
@@ -195,40 +200,102 @@ pub struct Usb {
     profile_digest: String, device_identity: String,
     startup_zeros: Option<StartupZeros>, settled_seconds: f64,
 }
+pub fn read_profile(path: &std::path::Path) -> Result<(Vec<u8>, serde_json::Value)> {
+    use std::io::Read;
+    const LIMIT: u64 = 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    let profile = validate_profile(&bytes)?;
+    Ok((bytes, profile))
+}
+
+fn validate_profile(bytes: &[u8]) -> Result<serde_json::Value> {
+    const LIMIT: usize = 1024 * 1024;
+    if bytes.len() > LIMIT {
+        return Err(Error::Invalid("USB 配置超过 1 MiB".into()));
+    }
+    let profile: serde_json::Value =
+        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))?;
+    if profile["schema_version"] != 1 || profile["transport"] != "usb"
+        || (profile["verified"] != true && profile["qualification"] != "dasp_parameters") {
+        return Err(Error::Invalid("USB 需要已核实的设备配置或 DASP 兼容配置".into()));
+    }
+    if profile["descriptor_hex"] != QUALIFIED_DESCRIPTOR || profile["firmware_hex"] != QUALIFIED_FIRMWARE {
+        return Err(Error::Invalid("USB 配置中的设备描述或固件不受支持".into()));
+    }
+    let declared = profile["qualification"] == "dasp_parameters";
+    if declared && profile["verified"] != false {
+        return Err(Error::Invalid("DASP 声明不能标为已经独立验证".into()));
+    }
+    let channels = profile["channels"].as_array().filter(|channels| channels.len() == 4)
+        .ok_or_else(|| Error::Invalid("USB 配置必须描述四个通道".into()))?;
+    for (index, channel) in channels.iter().enumerate() {
+        let options = channel["options"].as_array().filter(|options| !options.is_empty())
+            .ok_or_else(|| Error::Invalid(format!("USB 通道 {} 缺少输入模式", index + 1)))?;
+        let fixed = channel["input_mode"] == "device_fixed_unknown"
+            && channel["mode_control"].is_null() && options.len() == 1;
+        if declared && !fixed && (channel["mode_control"] != "usb2404_coupling"
+            || channel["iepe_supply"] != "device_fixed"
+            || !(channel["iepe_current_ma"].is_null() || channel["iepe_current_ma"].as_f64() == Some(0.))
+            || options.len() != 2 || options[0]["coupling"] == options[1]["coupling"]) {
+            return Err(Error::Invalid(format!("DASP 通道 {} 的可写模式未核实", index + 1)));
+        }
+        if channel["wire_number"] != index || channel["channel_type"] != 0 || options.iter().any(|option| {
+            let valid_mode = if fixed {
+                option["coupling"] == "dc" && option["configuration_hex"].as_str()
+                    .and_then(|code| unhex(code).ok()).is_some_and(|bytes| bytes.len() == 1)
+            } else {
+                matches!((option["coupling"].as_str(), option["configuration_hex"].as_str()),
+                    (Some("dc"), Some("00")) | (Some("bias"), Some("01")))
+            };
+            !valid_mode
+                || !option["volts_per_count"].as_f64().is_some_and(|scale| scale > 0.)
+                || !option["full_scale_v"].as_f64().is_some_and(|range| range > 0.)
+                || (declared && (option["full_scale_v"].as_f64() != Some(10.)
+                    || option["zero_count"].as_f64() != Some(0.)
+                    || !option["volts_per_count"].as_f64().is_some_and(|scale| {
+                        let nominal = 20. / 16_777_216.;
+                        (scale - nominal).abs() <= nominal * 1e-12
+                    })))
+        }) {
+            return Err(Error::Invalid(format!("USB 通道 {} 的模式、量程或标定无效", index + 1)));
+        }
+    }
+    Ok(profile)
+}
+
 impl Usb {
     pub fn new(profile: &str) -> Result<Self> {
-        let profile_bytes = std::fs::read(profile)?;
-        let profile: serde_json::Value = serde_json::from_slice(&profile_bytes)?;
-        if profile["transport"] != "usb" ||
-            (profile["verified"] != true && profile["qualification"] != "dasp_parameters") {
-            return Err(Error::Invalid("USB needs an explicitly verified or DASP compatibility profile".into()));
-        }
-        if profile["descriptor_hex"] != QUALIFIED_DESCRIPTOR || profile["firmware_hex"] != QUALIFIED_FIRMWARE {
-            return Err(Error::Invalid("Unsupported USB profile descriptor/firmware".into()));
-        }
+        let (profile_bytes, profile) = read_profile(std::path::Path::new(profile))?;
+        Self::open_driver(profile, format!("{:x}", Sha256::digest(profile_bytes)))
+    }
+    fn open_driver(profile: serde_json::Value, profile_digest: String) -> Result<Self> {
         Ok(Self { api: ManuallyDrop::new(Api::load()?), buffer: ManuallyDrop::new(vec![0;512]),
             handle: std::ptr::null_mut(), context: std::ptr::null_mut(), pending: false, running: false,
             uncertain: false, claimed: false, profile, session: SessionConfig::default(), stream_channels: 4,
             rate: 0.0, fifo: VecDeque::new(), index: 0, samples: 0, started_ns: 0, lease: 0, selected: vec![],
-            profile_digest: format!("{:x}", Sha256::digest(&profile_bytes)), device_identity: String::new(),
+            profile_digest, device_identity: String::new(),
             startup_zeros: None, settled_seconds: 0.0 })
     }
     fn exchange(&mut self, command: u8, payload: &[u8], ack: bool) -> Result<Vec<u8>> {
+        self.exchange_with_timeout(command, payload, ack, 2000)
+    }
+    fn exchange_with_timeout(&mut self, command: u8, payload: &[u8], ack: bool, timeout_ms: i32) -> Result<Vec<u8>> {
         if self.handle.is_null() { return Err(Error::Backend("USB is not open".into())); }
         if command == 0x53 { self.uncertain = true; }
         let mut request = request(command, payload)?;
-        let count = unsafe { (self.api.write)(self.handle, 0x08, request.as_mut_ptr() as _, request.len() as i32, 2000) };
+        let count = unsafe { (self.api.write)(self.handle, 0x08, request.as_mut_ptr() as _, request.len() as i32, timeout_ms) };
         checked(count, "command write")?;
         if count as usize != request.len() { return Err(Error::Backend("Partial USB command write".into())); }
         let mut response = [0u8; 128];
-        let count = unsafe { (self.api.read)(self.handle, 0x86, response.as_mut_ptr() as _, response.len() as i32, 2000) };
+        let count = unsafe { (self.api.read)(self.handle, 0x86, response.as_mut_ptr() as _, response.len() as i32, timeout_ms) };
         let count = checked(count, "command read")? as usize;
         if count > response.len() { return Err(Error::Backend("USB response exceeds buffer".into())); }
         reply(&response[..count], command, ack)?;
         if command == 0x50 { self.uncertain = false; self.running = false; }
         Ok(response[..count].to_vec())
     }
-    fn connect(&mut self, index: usize) -> Result<()> {
+    fn open_device(&mut self, index: usize) -> Result<()> {
         let name: Vec<u16> = "Local\\PythonVNA.Native.USB2404".encode_utf16().chain(Some(0)).collect();
         self.lease = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if self.lease == 0 || unsafe { WaitForSingleObject(self.lease, 0) } != WAIT_OBJECT_0 {
@@ -257,6 +324,10 @@ impl Usb {
         let mut data = [0u8; 4096];
         let n = checked(unsafe { (self.api.descriptor)(self.handle, 2, 0, data.as_mut_ptr() as _, data.len() as i32) }, "configuration descriptor")? as usize;
         validate_endpoints(data.get(..n).ok_or_else(|| Error::Backend("Invalid USB descriptor length".into()))?)?;
+        Ok(())
+    }
+    fn connect(&mut self, index: usize) -> Result<()> {
+        self.open_device(index)?;
         let descriptor = self.exchange(0x44, &[], false)?;
         let firmware = self.exchange(0x56, &[], false)?;
         if hex(&descriptor) != QUALIFIED_DESCRIPTOR || hex(&firmware) != QUALIFIED_FIRMWARE {
@@ -309,10 +380,10 @@ impl Backend for Usb {
             let index: usize = physical.trim_start_matches("ai").parse().map_err(|_| Error::Invalid("Invalid USB physical channel".into()))?;
             let settings = channels.get(index).ok_or_else(|| Error::Invalid("USB channel is outside profile".into()))?;
             if settings["wire_number"].as_u64() != Some(index as u64) { return Err(Error::Invalid("USB stream order mismatch".into())); }
-            let desired = match channel.coupling.as_str() { "bias" => "01", "dc" => "00",
-                _ => return Err(Error::Invalid("USB2404 requires explicit DC or IEPE/Bias coupling".into())) };
-            let option = settings["options"].as_array().and_then(|options| options.iter().find(|o| o["configuration_hex"] == desired))
+            let option = settings["options"].as_array().and_then(|options| options.iter().find(|o| o["coupling"] == channel.coupling))
                 .ok_or_else(|| Error::Invalid("USB mode is absent from qualified profile".into()))?;
+            let mode_byte = option["configuration_hex"].as_str().and_then(|code| u8::from_str_radix(code, 16).ok())
+                .ok_or_else(|| Error::Invalid("USB 模式配置字节无效".into()))?;
             let volts_per_count = option["volts_per_count"].as_f64().filter(|value| *value > 0.0)
                 .ok_or_else(|| Error::Invalid("Missing or invalid USB voltage scale".into()))?;
             let full_scale_v = option["full_scale_v"].as_f64().filter(|value| *value > 0.0)
@@ -320,6 +391,7 @@ impl Backend for Usb {
             self.selected.push(Input {
                 index, volts_per_count, full_scale_v, mode: channel.coupling.clone(),
                 zero_count: option["zero_count"].as_f64().unwrap_or(0.0), name: channel.name.clone(),
+                mode_byte, fixed_mode: settings["input_mode"] == "device_fixed_unknown",
             });
         }
         Ok(rate)
@@ -332,26 +404,23 @@ impl Backend for Usb {
         if self.running || self.uncertain { return Err(Error::Backend("USB state is not confirmed stopped".into())); }
         // Validate every channel before changing any electrical setting.
         let mut modes = vec![];
-        let channels = self.session.ai_channels.clone();
-        for channel in channels.iter().filter(|c| c.enabled) {
+        let configured: Vec<_> = self.selected.iter()
+            .map(|input| (input.index as u8, input.mode_byte, input.fixed_mode)).collect();
+        for (index, desired, fixed) in configured {
             if stop.load(Ordering::Acquire) { return Ok(false); }
-            let index: u8 = channel.physical_name.rsplit('/').next().unwrap_or(&channel.name)
-                .trim_start_matches("ai").parse().map_err(|_| Error::Invalid("Invalid USB physical channel".into()))?;
             let descriptor = self.exchange(0x41, &[index], false)?;
             if descriptor.len() != 8 || descriptor[3] != index || descriptor[4..6] != [0, 1] {
                 return Err(Error::Backend("USB channel type/length differs from qualification".into()));
             }
             let current = self.exchange(0x42, &[index], false)?;
             if current.len() != 7 || current[3] != index { return Err(Error::Backend("Invalid USB channel configuration reply".into())); }
-            modes.push((index, u8::from(channel.coupling == "bias"), current[4]));
+            if needs_mode_change(index, desired, current[4], fixed)? { modes.push((index, desired)); }
         }
-        for (channel, desired, current) in modes {
+        for (channel, desired) in modes {
             if stop.load(Ordering::Acquire) { return Ok(false); }
-            if current != desired {
-                self.exchange(0x43, &[channel, desired], true)?;
-                let back = self.exchange(0x42, &[channel], false)?;
-                if back.len() != 7 || back[4] != desired { return Err(Error::Backend("USB mode readback mismatch".into())); }
-            }
+            self.exchange(0x43, &[channel, desired], true)?;
+            let back = self.exchange(0x42, &[channel], false)?;
+            if back.len() != 7 || back[3] != channel || back[4] != desired { return Err(Error::Backend("USB mode readback mismatch".into())); }
         }
         let (divisor, _) = divisor(&unhex(QUALIFIED_DESCRIPTOR)?, self.session.acquisition.sample_rate)?;
         let mut payload = unhex(self.profile["init_ad_payload_hex"].as_str().unwrap_or(""))?;
@@ -463,6 +532,65 @@ impl Drop for Usb {
     }
 }
 
+fn needs_mode_change(channel: u8, desired: u8, current: u8, fixed: bool) -> Result<bool> {
+    if fixed && current != desired {
+        return Err(Error::Backend(format!("USB 通道 {channel} 的只读电气配置已变化，请重新探测")));
+    }
+    Ok(current != desired)
+}
+
+pub fn probe(index: u8, channels: &[u8], timeout_ms: u16, stop: &AtomicBool) -> Result<Option<UsbProbe>> {
+    if index >= 16 || !(100..=10_000).contains(&timeout_ms)
+        || channels.len() > 4 || channels.iter().any(|channel| *channel >= 4)
+        || channels.iter().copied().collect::<HashSet<_>>().len() != channels.len() {
+        return Err(Error::Invalid("USB 设备序号、查询通道或超时无效".into()));
+    }
+    if stop.load(Ordering::Acquire) { return Ok(None); }
+    let mut usb = Usb::open_driver(serde_json::Value::Null, String::new())?;
+    usb.open_device(usize::from(index))?;
+    read_probe(index, channels, |command, argument| {
+        if stop.load(Ordering::Acquire) { return Ok(None); }
+        usb.exchange_with_timeout(command, argument, false, i32::from(timeout_ms)).map(Some)
+    })
+}
+
+fn read_probe(
+    index: u8, channels: &[u8],
+    mut read: impl FnMut(u8, &[u8]) -> Result<Option<Vec<u8>>>,
+) -> Result<Option<UsbProbe>> {
+    let Some(descriptor) = read(0x44, &[])? else { return Ok(None); };
+    if descriptor.len() != 33 || descriptor[3] != 0 || descriptor[5] != 24 || descriptor[7] != 4
+        || !(1..=4).contains(&descriptor[6]) || channels.iter().any(|channel| *channel >= descriptor[6]) {
+        return Err(Error::Backend("USB 描述或查询通道超出支持范围".into()));
+    }
+    let part = |start| i32::from_be_bytes([descriptor[start], descriptor[start + 1], descriptor[start + 2], descriptor[start + 3]]);
+    if part(8) <= 0 || part(12) >= part(16) || part(20) != ADC_MIN || part(24) != ADC_MAX {
+        return Err(Error::Backend("USB 描述中的 ADC 或电压范围无效".into()));
+    }
+    let Some(firmware) = read(0x56, &[])? else { return Ok(None); };
+    if firmware.len() != 7 {
+        return Err(Error::Backend("USB 固件响应长度无效".into()));
+    }
+    let mut report = UsbProbe {
+        index, descriptor_hex: hex(&descriptor), firmware_hex: hex(&firmware), channels: BTreeMap::new(),
+    };
+    for &channel in channels {
+        let Some(descriptor) = read(0x41, &[channel])? else { return Ok(None); };
+        if descriptor.len() != 8 || descriptor[3] != channel || !(1..=122).contains(&descriptor[5]) {
+            return Err(Error::Backend(format!("USB 通道 {channel} 描述无效")));
+        }
+        let Some(configuration) = read(0x42, &[channel])? else { return Ok(None); };
+        if configuration.len() != usize::from(descriptor[5]) + 6 || configuration[3] != channel {
+            return Err(Error::Backend(format!("USB 通道 {channel} 当前配置长度或通道号不匹配")));
+        }
+        report.channels.insert(channel, ChannelProbe {
+            channel_type: descriptor[4], config_bytes: descriptor[5],
+            current_configuration_hex: hex(&configuration[4..configuration.len() - 2]),
+        });
+    }
+    Ok(Some(report))
+}
+
 fn validate_endpoints(data: &[u8]) -> Result<()> {
     if data.len() < 9 || data[1] != 2 || u16::from_le_bytes([data[2],data[3]]) as usize != data.len() {
         return Err(Error::Backend("Invalid USB configuration descriptor".into()));
@@ -504,6 +632,37 @@ mod tests {
         assert_eq!(divisor(&descriptor, 1000.0).unwrap(), (64,1000.0));
         assert!(divisor(&descriptor, f64::NAN).is_err());
         assert!(reply(&[0x21,b'S',b'O',b'K',0,13], b'S', true).is_err());
+    }
+    #[test]
+    fn usb_probe_reads_descriptor_firmware_and_selected_channels_only() {
+        let mut commands = Vec::new();
+        let report = read_probe(2, &[3, 0], |command, payload| {
+            commands.push((command, payload.to_vec()));
+            Ok(Some(match command {
+                0x44 => unhex(QUALIFIED_DESCRIPTOR)?,
+                0x56 => unhex(QUALIFIED_FIRMWARE)?,
+                0x41 => vec![0x21, command, 8, payload[0], 0, 1, 0, 13],
+                0x42 => vec![0x21, command, 7, payload[0], if payload[0] == 3 { 7 } else { 1 }, 0, 13],
+                _ => panic!("Unexpected USB probe command"),
+            }))
+        }).unwrap().unwrap();
+        assert_eq!(commands, [(0x44, vec![]), (0x56, vec![]), (0x41, vec![3]), (0x42, vec![3]),
+            (0x41, vec![0]), (0x42, vec![0])]);
+        assert_eq!(report.index, 2);
+        assert_eq!(report.channels[&3].current_configuration_hex, "07");
+        assert_eq!(report.channels[&0].current_configuration_hex, "01");
+    }
+    #[test]
+    fn usb_probe_cancel_discards_partial_report_and_fixed_mode_cannot_be_changed() {
+        let report = read_probe(0, &[0], |command, _| match command {
+            0x44 => unhex(QUALIFIED_DESCRIPTOR).map(Some),
+            0x56 => Ok(None),
+            _ => panic!("Cancelled probe sent another command"),
+        }).unwrap();
+        assert!(report.is_none());
+        assert!(!needs_mode_change(0, 7, 7, true).unwrap());
+        assert!(needs_mode_change(0, 7, 0, true).is_err());
+        assert!(needs_mode_change(0, 1, 0, false).unwrap());
     }
     #[test]
     fn inactive_wire_channel_ends_the_zero_prefix_and_real_later_zeros_are_preserved() {

@@ -1,6 +1,11 @@
+mod acquisition_plot_split;
 mod acquisition_setup;
 mod acquisition_view;
+mod channel_hardware;
 mod analysis_main_controls;
+mod analysis_data_manager;
+#[path = "modal_result_selection.rs"]
+mod table_selection;
 mod analysis_series;
 mod batch_targets;
 mod channel_range;
@@ -8,6 +13,8 @@ mod analysis_view;
 mod app;
 mod curve_edit_history;
 mod dialogs;
+mod device_choice;
+mod device_dialog;
 mod foundation_channels;
 mod foundation_view;
 mod host_log_selection;
@@ -21,11 +28,18 @@ mod modal_line_table;
 mod plot;
 mod theme;
 mod tray;
+mod close_flow;
 mod tools_view;
 mod trace_data;
 mod trace_plot_rules;
 mod trace_view;
 mod workbench_coherence;
+mod window_title;
+mod workspace_operation_view;
+mod workspace_parameters;
+mod workspace_target_selection;
+mod workspace_slot_picker;
+mod workspace_slot_selection;
 mod workspace_view;
 
 use std::sync::Arc;
@@ -82,8 +96,8 @@ fn brand_icon(product: Product) -> egui::IconData {
 pub fn run(startup: Options) -> Result<()> {
     let entered = std::time::Instant::now();
     let title = match startup.product {
-        Product::Analysis => "VIanalysis · Rust egui",
-        Product::Test => "PythonVNATest · Rust egui",
+        Product::Analysis => window_title::ANALYSIS,
+        Product::Test => window_title::TEST,
     };
     let size = startup.window_size.map_or([1380.0, 840.0], |(width, height)| {
         [width as f32, height as f32]
@@ -98,7 +112,10 @@ pub fn run(startup: Options) -> Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        title,
+        match startup.product {
+            Product::Analysis => "VIanalysis",
+            Product::Test => "PythonVNATest",
+        },
         options,
         Box::new(move |cc| Box::new(app::VnaEguiApp::new(cc, startup, entered))),
     )

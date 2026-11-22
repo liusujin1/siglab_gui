@@ -1,4 +1,4 @@
-use crate::{foundation_channels::parse_channels, plot::PlotPanelState, theme::Palette};
+use crate::{foundation_channels::parse_channels, plot::{AnalysisPlotMode, PlotPanelState}, theme::Palette};
 use std::sync::{Arc, Weak};
 use vna_core::{analysis::AnalysisResult, traces::TraceKind, vc, workspace::Document, Dataset};
 use vna_ui::{
@@ -202,13 +202,15 @@ impl State {
         }
     }
 
-    pub fn interaction_mode(&self) -> (bool, bool) {
-        self.plots[0].interaction_mode()
+    pub(crate) fn share_analysis_interaction(&mut self, mode: &AnalysisPlotMode) {
+        for plot in &mut self.plots {
+            plot.share_analysis_interaction(mode);
+        }
     }
 
-    pub fn set_interaction_mode(&mut self, mode: (bool, bool)) {
+    pub(crate) fn close_plot_windows(&mut self) {
         for plot in &mut self.plots {
-            plot.set_interaction_mode(mode);
+            plot.close_detached();
         }
     }
 
@@ -332,6 +334,27 @@ impl State {
         for ((slot, _, _, _), plot) in PLOTS.into_iter().zip(&mut self.plots) {
             plot.render_detached(ctx, slot, p, toast);
         }
+    }
+
+    pub(crate) fn export_active_plot(
+        &mut self, target: crate::plot::AnalysisPlotTarget, dark: bool, status: &mut Option<String>,
+    ) -> bool {
+        use crate::plot::AnalysisPlotTarget::{Detached, Panel};
+        for ((slot, _, _, _), plot) in PLOTS.into_iter().zip(&mut self.plots) {
+            match target {
+                Panel(id) if id == plot.id => {
+                    if plot.foundation_has_data() {
+                        plot.export_csv(&Snapshot::default(), slot, &[], dark, status);
+                    } else {
+                        *status = Some("当前图窗没有可导出的可见曲线".into());
+                    }
+                    return true;
+                }
+                Detached(viewport) if plot.export_detached_analysis(viewport, slot, dark, status) => return true,
+                _ => {}
+            }
+        }
+        false
     }
 }
 
@@ -542,12 +565,7 @@ pub fn render(
     }
     let plot_height = ((ui.available_height() - 100.) / 3.).clamp(82., 290.);
     let empty = Snapshot::default();
-    let mut updated_mode = None;
     for ((slot, _, _, _), plot) in PLOTS.into_iter().zip(&mut state.plots) {
-        if let Some(mode) = updated_mode {
-            plot.set_interaction_mode(mode);
-        }
-        let before = plot.interaction_mode();
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let ready = plot.foundation_has_data();
@@ -555,20 +573,16 @@ pub fn render(
                     .add_enabled(ready, egui::Button::new("导出数据"))
                     .clicked()
                 {
+                    plot.choose_for_analysis();
                     plot.export_csv(&empty, slot, &[], p.dark, toast);
                 }
                 if ui.add_enabled(ready, egui::Button::new("图窗")).clicked() {
+                    plot.choose_for_analysis();
                     plot.open_workspace_window(p.dark);
                 }
             });
         });
         plot.render_workspace_plot(ui, p, plot_height, toast);
-        if before != plot.interaction_mode() {
-            updated_mode = Some(plot.interaction_mode());
-        }
-    }
-    if let Some(mode) = updated_mode {
-        state.set_interaction_mode(mode);
     }
 }
 

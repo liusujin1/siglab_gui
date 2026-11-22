@@ -4,6 +4,10 @@ use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "mimo_joint_preview.rs"]
+mod joint_preview;
+pub use joint_preview::synthesize_joint_preview;
+
 type Matrix = DMatrix<Complex64>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MatrixSpectrum {

@@ -1,4 +1,4 @@
-use crate::{runtime::Snapshot, workspace_display};
+use crate::{runtime::Snapshot, workspace_display, workspace_input::BatchSettings};
 use serde_json::{json, Value};
 use std::{
     path::Path,
@@ -8,12 +8,14 @@ use std::{
     },
 };
 use vna_core::{
-    analysis::AnalysisResult,
-    curves::Direction,
+    analysis::{AnalysisOptions, AnalysisResult},
     ground::Quantity,
+    resample::InterpolationDefaults,
     traces::TraceKind,
     units::{self, Kind},
-    workspace::{BatchDerivation, CurveData, Document, PsdResult, WorkspaceCurve},
+    workspace::{
+        BatchDerivation, CurveData, DerivationTarget, Document, PsdResult, WorkspaceCurve,
+    },
     Dataset, Error, Result,
 };
 use vna_formats::processing_export::{self, mode_name};
@@ -21,25 +23,40 @@ use vna_formats::processing_export::{self, mode_name};
 pub(crate) struct CalculatedBatch {
     source: Weak<Document>,
     batch: BatchDerivation,
-    datasets: Vec<(u64, Weak<Dataset>, Option<Weak<AnalysisResult>>)>,
+    selected: Option<Vec<DerivationTarget>>,
+    settings: Option<BatchSettings>,
+    datasets: Vec<CalculatedSource>,
+}
+
+struct CalculatedSource {
+    id: u64,
+    dataset: Weak<Dataset>,
+    analysis: Option<Weak<AnalysisResult>>,
+    options: AnalysisOptions,
 }
 
 impl CalculatedBatch {
-    pub(crate) fn new(snapshot: &Snapshot, batch: BatchDerivation) -> Self {
+    pub(crate) fn new(
+        snapshot: &Snapshot,
+        batch: BatchDerivation,
+        selected: Option<Vec<DerivationTarget>>,
+        settings: Option<BatchSettings>,
+    ) -> Self {
         let datasets = snapshot
             .datasets
             .iter()
-            .map(|entry| {
-                (
-                    entry.id,
-                    Arc::downgrade(&entry.dataset),
-                    entry.analysis.as_ref().map(Arc::downgrade),
-                )
+            .map(|entry| CalculatedSource {
+                id: entry.id,
+                dataset: Arc::downgrade(&entry.dataset),
+                analysis: entry.analysis.as_ref().map(Arc::downgrade),
+                options: entry.options.clone(),
             })
             .collect();
         Self {
             source: Arc::downgrade(&snapshot.workspace),
             batch,
+            selected,
+            settings,
             datasets,
         }
     }
@@ -48,10 +65,11 @@ impl CalculatedBatch {
         let current = self.source.ptr_eq(&Arc::downgrade(&snapshot.workspace))
             && self.datasets.len() == snapshot.datasets.len()
             && self.datasets.iter().zip(&snapshot.datasets).all(
-                |((id, dataset, analysis), entry)| {
-                    *id == entry.id
-                        && dataset.ptr_eq(&Arc::downgrade(&entry.dataset))
-                        && match (analysis, &entry.analysis) {
+                |(source, entry)| {
+                    source.id == entry.id
+                        && source.dataset.ptr_eq(&Arc::downgrade(&entry.dataset))
+                        && source.options == entry.options
+                        && match (&source.analysis, &entry.analysis) {
                             (Some(before), Some(after)) => before.ptr_eq(&Arc::downgrade(after)),
                             (None, None) => true,
                             _ => false,
@@ -60,6 +78,14 @@ impl CalculatedBatch {
             );
         current.then_some(&self.batch)
     }
+
+    pub(crate) fn selected(&self) -> Option<&[DerivationTarget]> {
+        self.selected.as_deref()
+    }
+
+    pub(crate) fn settings(&self) -> Option<&BatchSettings> {
+        self.settings.as_ref()
+    }
 }
 
 pub struct Prepared {
@@ -67,6 +93,7 @@ pub struct Prepared {
     curves: Vec<WorkspaceCurve>,
     mode: PsdResult,
     template: String,
+    interpolation: InterpolationDefaults,
     metadata: Value,
 }
 
@@ -75,6 +102,7 @@ impl Prepared {
         snapshot: &Snapshot,
         mode: PsdResult,
         template: String,
+        interpolation: InterpolationDefaults,
         cancel: &AtomicBool,
     ) -> Result<Option<Self>> {
         let batch = snapshot.fresh_derivation().ok_or_else(stale)?;
@@ -90,6 +118,7 @@ impl Prepared {
             snapshot.last_derivation_ids.clone(),
             options,
             cancel,
+            false,
         ) else {
             return Ok(None);
         };
@@ -118,7 +147,14 @@ impl Prepared {
                 curve.name.clone_from(&original.name);
             }
         }
-        let metadata = metadata(batch, &snapshot.workspace, mode, &template, &curves)?;
+        let metadata = metadata(
+            batch,
+            &snapshot.workspace,
+            mode,
+            &template,
+            &curves,
+            interpolation,
+        )?;
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
@@ -127,12 +163,22 @@ impl Prepared {
             curves,
             mode,
             template,
+            interpolation,
             metadata,
         }))
     }
 
-    pub fn matches(&self, document: &Arc<Document>, mode: PsdResult, template: &str) -> bool {
-        Arc::ptr_eq(&self.source, document) && self.mode == mode && self.template == template
+    pub fn matches(
+        &self,
+        document: &Arc<Document>,
+        mode: PsdResult,
+        template: &str,
+        interpolation: InterpolationDefaults,
+    ) -> bool {
+        Arc::ptr_eq(&self.source, document)
+            && self.mode == mode
+            && self.template == template
+            && self.interpolation == interpolation
     }
 
     pub fn names(&self) -> impl ExactSizeIterator<Item = String> + '_ {
@@ -173,6 +219,7 @@ fn metadata(
     mode: PsdResult,
     template: &str,
     curves: &[WorkspaceCurve],
+    interpolation: InterpolationDefaults,
 ) -> Result<Value> {
     let lookup = |id| {
         document
@@ -196,13 +243,14 @@ fn metadata(
     let mut issues = Vec::new();
     let mut has_validation_grid = true;
     let options = &batch.options;
+    let regularizes = transfer.regularizes_transfer(options)?;
     let frequency_range = range.map(|(low, high)| {
         (
             low.max(options.frequency_min_hz.unwrap_or(low)),
             high.min(options.frequency_max_hz.unwrap_or(high)),
         )
     });
-    for id in &batch.targets {
+    for id in batch.targets.iter().filter(|&&id| id != 0) {
         let target = lookup(*id)?;
         let unit = if target.trace == TraceKind::Psd {
             units::density_base(&target.unit).unwrap_or_else(|| target.unit.clone())
@@ -216,10 +264,25 @@ fn metadata(
             let axis = target.data.axis();
             let positive = axis.partition_point(|&f| f <= 0.);
             low = axis.get(positive).map(|f| f.max(lo));
-            high = axis.last().map(|f| f.min(hi));
-            count = axis
-                .partition_point(|&f| f <= hi)
-                .saturating_sub(axis.partition_point(|&f| f < lo || f <= 0.));
+            high = axis[positive..].last().map(|f| f.min(hi));
+            if let (Some(low), Some(high)) = (low, high) {
+                if high > low {
+                    count = axis.partition_point(|&f| f <= high)
+                        - axis.partition_point(|&f| f < low);
+                }
+            }
+            let issue = match (low, high, count) {
+                (Some(low), Some(high), _) if high > low && count >= 2 => None,
+                (Some(low), Some(high), _) if high > low => Some((
+                    "too_few_overlap_points", "实际计算频段内不足 2 个数据点。",
+                )),
+                _ => Some((
+                    "no_frequency_overlap", "传递率与待换算数据没有可用的重叠频段。",
+                )),
+            };
+            if let Some((code, message)) = issue {
+                issues.push(json!({"severity": "error", "field": "frequency_range", "code": code, "message": message}));
+            }
             valid += count;
             discarded += axis.len() - count;
         } else {
@@ -231,12 +294,7 @@ fn metadata(
         if let Some(high) = high {
             upper = Some(upper.map_or(high, |value| value.max(high)));
         }
-        if options.direction == Direction::TopToBase
-            && transfer_data
-                .y
-                .iter()
-                .any(|value| value.norm() <= options.regularization_floor.max(f64::EPSILON))
-        {
+        if regularizes {
             issues.push(warning(
                 "regularization",
                 "near_zero_transfer",
@@ -257,25 +315,43 @@ fn metadata(
                 "传递率有效频段之外默认按零处理。",
             ));
         }
-        if matches!(
-            units::canonical(&unit).as_str(),
-            "" | "1" | "-" | "none" | "无量纲"
-        ) {
-            issues.push(warning(
-                "unit",
-                "dimensionless_override",
-                "本次按无量纲数据继续，导出元数据会记录此覆盖。",
-            ));
+        match options.input_unit_warning(&unit) {
+            Ok(Some(message)) => issues.push(warning("unit", "dimensionless_override", message)),
+            Ok(None) => {}
+            Err(error) => issues.push(json!({
+                "severity": "error", "field": "unit",
+                "code": "unit_confirmation_required", "message": error.to_string(),
+            })),
         }
+        let vc = target.vc_reference_level();
+        let name = vc.map(|level| level.name())
+            .or_else(|| target.provenance.metadata.get("python_series_label").and_then(Value::as_str))
+            .unwrap_or(&target.name);
         targets.push(json!({
-            "name": target.name, "curve_type": "series", "unit": unit,
+            "name": name,
+            "curve_type": if vc.is_some() { "vc_reference" } else { "series" },
+            "unit": unit,
             "sample_rate_hz": target.provenance.metadata.get("sample_rate_hz"),
             "frequency_min_hz": low, "frequency_max_hz": high, "point_count": count,
         }));
     }
+    let transfer_label = transfer.provenance.metadata.get("source_transfer_label")
+        .and_then(Value::as_str).unwrap_or(&transfer.name);
     let control = transfer
         .db_control_points()
         .or_else(|| options.transfer_profile.clone());
+    let curve_edits = if let Some(profile) = &options.result_psd_profile {
+        json!({
+            "mode": "psd", "identity": profile.label,
+            "frequency_hz": profile.control.x, "values_db": profile.control.y,
+        })
+    } else {
+        json!({
+            "mode": "transfer", "identity": transfer_label,
+            "frequency_hz": control.as_ref().map_or(&[][..], |points| points.x.as_slice()),
+            "values_db": control.as_ref().map_or(&[][..], |points| points.y.as_slice()),
+        })
+    };
     let mut seeds = Vec::new();
     for curve in curves {
         if let Some(seed) = curve.provenance.metadata.get("seed") {
@@ -290,7 +366,7 @@ fn metadata(
     });
     let recipe = json!({
         "transfer": {
-            "name": transfer.name, "curve_type": "transfer", "unit": "",
+            "name": transfer_label, "curve_type": "transfer", "unit": "",
             "sample_rate_hz": null, "frequency_min_hz": range.map(|(low, _)| low),
             "frequency_max_hz": range.map(|(_, high)| high), "point_count": transfer_data.x.len(),
         },
@@ -298,21 +374,28 @@ fn metadata(
         "input_factor": options.input_factor, "frequency_min_hz": options.frequency_min_hz,
         "frequency_max_hz": options.frequency_max_hz, "regularization_floor": options.regularization_floor,
         "quantity": quantity_name(batch),
-        "result_mode": mode_name(batch.result), "coherence_correction": batch.coherence_id.is_some(),
-        "allow_dimensionless": true, "output_name_template": template, "interpolation": {},
-        "curve_edits": {
-            "mode": "transfer", "identity": transfer.name,
-            "frequency_hz": control.as_ref().map_or(&[][..], |points| points.x.as_slice()),
-            "values_db": control.as_ref().map_or(&[][..], |points| points.y.as_slice()),
+        "result_mode": mode_name(batch.result), "coherence_correction":
+            options.automatic_coherence || batch.coherence_id.is_some(),
+        "allow_dimensionless": options.allow_dimensionless, "output_name_template": template,
+        "interpolation": {
+            "frequency_resolution_hz": interpolation.step(false),
+            "time_resolution_s": interpolation.step(true),
+            "time_kind": if batch.result == PsdResult::ApproximateTime {
+                "statistical_approximation"
+            } else { "not_applicable" },
         },
+        "curve_edits": curve_edits,
     });
+    let coherence_sources: std::collections::BTreeSet<_> = curves.iter().filter_map(|curve| {
+        curve.provenance.metadata.get("derivation")?.get("coherence_source")?.as_str()
+    }).collect();
     Ok(json!({
         "format": "vianalysis_processing_metadata_v1", "recipe": recipe,
         "validation": if has_validation_grid { json!({
             "effective_frequency_min_hz": lower, "effective_frequency_max_hz": upper,
             "valid_points": valid, "discarded_points": discarded, "issues": issues,
         }) } else { json!({}) },
-        "statistical_time": statistical,
+        "statistical_time": statistical, "coherence_sources": coherence_sources,
     }))
 }
 

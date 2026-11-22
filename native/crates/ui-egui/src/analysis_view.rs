@@ -5,52 +5,13 @@ use vna_core::{
 };
 use vna_formats::external_import::{apply_ide_factors, is_ide_trace, IDE_SUFFIXES};
 use vna_ui::runtime::{Request, Runtime, Snapshot};
+use vna_ui::workspace_input::sample_at_time;
+pub(crate) use vna_ui::workspace_input::options_for_selected_source;
 
 #[derive(Default)]
 pub struct TimeWindowEdit {
     fields: [String; 2],
     displayed: [Option<f64>; 2],
-}
-
-fn sample_at_time(count: usize, origin: f64, rate: f64, time: f64, inclusive_end: bool) -> usize {
-    let (mut left, mut right) = (0, count);
-    while left < right {
-        let mid = left + (right - left) / 2;
-        let sample_time = origin + mid as f64 / rate;
-        let before = if inclusive_end { sample_time <= time } else { sample_time < time };
-        if before { left = mid + 1; } else { right = mid; }
-    }
-    left
-}
-
-pub(crate) fn options_for_selected_source(
-    draft: &AnalysisOptions, reference: &Dataset, target: &vna_ui::runtime::DatasetEntry,
-    is_active: bool,
-) -> AnalysisOptions {
-    let mut options = draft.clone();
-    if !is_active {
-        options.calibrations.clone_from(&target.options.calibrations);
-        options.reference_channel = target.options.reference_channel;
-    }
-    let dataset = &target.dataset;
-    if let Some([start, end]) = options.time_window_seconds {
-        if !dataset.metadata.contains_key("recording_source") {
-            let count = dataset.values[0].len();
-            let sample = |time, after| sample_at_time(count, dataset.time_origin_seconds(), dataset.sample_rate, time, after);
-            options.sample_start = start.map_or(0, |time| sample(time, false));
-            options.sample_end = end.map(|time| sample(time, true));
-        }
-        return options;
-    }
-    let map = |index: usize, inclusive_end| {
-        let time = reference.time_origin_seconds() + index as f64 / reference.sample_rate;
-        sample_at_time(dataset.values[0].len(), dataset.time_origin_seconds(), dataset.sample_rate, time, inclusive_end)
-    };
-    if !std::ptr::eq(reference, dataset.as_ref()) {
-        if options.sample_start > 0 { options.sample_start = map(options.sample_start, false); }
-        options.sample_end = options.sample_end.map(|end| map(end.saturating_sub(1), true));
-    }
-    options
 }
 
 impl TimeWindowEdit {

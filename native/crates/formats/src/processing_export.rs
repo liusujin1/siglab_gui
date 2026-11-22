@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use vna_core::{
+    traces::XAxisUnit,
     workspace::{CurveData, PsdResult, WorkspaceCurve},
     Error, Result,
 };
@@ -11,6 +12,57 @@ use vna_core::{
 #[path = "processing_export_names.rs"]
 mod names;
 pub use names::{header, stem};
+
+pub struct PlotCurve<'a> {
+    pub label: &'a str,
+    pub x: &'a [f64],
+    pub y: &'a [f64],
+}
+
+pub fn write_paired_plot<'a>(
+    mut output: impl Write,
+    title: &str,
+    kind: &str,
+    bom: bool,
+    x_unit: XAxisUnit,
+    curves: impl IntoIterator<Item = PlotCurve<'a>>,
+) -> Result<()> {
+    use vna_core::units::format_significant;
+
+    let mut columns: Vec<_> = curves.into_iter().filter_map(|curve| {
+        let mut points = curve.x.iter().copied().zip(curve.y.iter().copied())
+            .filter(|(x, y)| x.is_finite() && y.is_finite()).peekable();
+        points.peek()?;
+        Some((header(curve.label), points))
+    }).collect();
+    if columns.is_empty() {
+        return Err(Error::Invalid("当前图窗没有可导出的可见曲线".into()));
+    }
+    if bom {
+        output.write_all(b"\xEF\xBB\xBF")?;
+    }
+    let title = title.replace(['\r', '\n'], " ");
+    writeln!(output, "# python_vna_plot_export=1\n# plot_kind={kind}\n# title={title}")?;
+    let mut writer = csv::WriterBuilder::new().terminator(csv::Terminator::Any(b'\n')).from_writer(output);
+    writer.write_record(columns.iter().flat_map(|(label, _)| [format!("{label}_x"), format!("{label}_y")]))
+        .map_err(crate::format_error)?;
+    let mut row = csv::StringRecord::new();
+    while columns.iter_mut().any(|(_, points)| points.peek().is_some()) {
+        row.clear();
+        for (_, points) in &mut columns {
+            if let Some((x, y)) = points.next() {
+                row.push_field(&format_significant(x_unit.canonical(x), 17));
+                row.push_field(&format_significant(y, 17));
+            } else {
+                row.push_field("");
+                row.push_field("");
+            }
+        }
+        writer.write_record(&row).map_err(crate::format_error)?;
+    }
+    writer.flush()?;
+    Ok(())
+}
 
 pub fn mode_name(mode: PsdResult) -> &'static str {
     match mode {

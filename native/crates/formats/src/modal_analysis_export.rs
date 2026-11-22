@@ -157,7 +157,8 @@ pub(super) fn dataset(
     let readme = source.readme;
     let (time, frequency) = source.recorded.modal_axes();
     let fields = json!({
-        "id": id, "name": data.title, "sample_rate": data.sample_rate,
+        "id": id, "name": data.title,
+        "sample_rate": header["sample_rate"].as_f64().unwrap_or(data.sample_rate),
         "readme_text": readme.map_or("", |readme| readme.text.as_str()),
         "condition_number": readme.and_then(|readme| readme.number.as_deref()),
         "condition_text": readme.and_then(|readme| readme.condition.as_deref()).unwrap_or(""),

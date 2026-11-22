@@ -5,14 +5,15 @@ use crate::{
     analysis_series::{self, Selection},
     analysis_view::{self, ChannelEdit, IdeCalibrationDraft, TimeWindowEdit},
     dialogs,
+    device_dialog,
     foundation_view,
     mimo_view::{self, MimoViewState},
     modal_view::{self, ModalViewState},
-    plot::{self, PlotPanelState},
+    plot::{self, AnalysisPlotMode, PlotPanelState},
     theme::{self, Palette},
     tools_view::{self, ToolsViewState},
     tray::Tray,
-    workspace_view::{self, WorkspaceViewState},
+    workspace_view::{self, BatchProgress, WorkspaceViewState},
 };
 use egui::{Color32, Margin, Rounding, Stroke, Vec2};
 use std::{collections::HashSet, path::PathBuf, sync::Arc, time::{Duration, Instant}};
@@ -28,6 +29,38 @@ use vna_ui::{
     runtime::{LogPlot, MimoRequest, Mode, PlotSlot, Request, Runtime, Snapshot, WorkspaceRequest},
     Options, Product,
 };
+
+struct AnalysisReadme<'a> {
+    name: &'a str,
+    details: Option<&'a vna_formats::text::ConditionReadme>,
+    notes: &'a str,
+}
+
+impl AnalysisReadme<'_> {
+    fn has_preview(&self) -> bool {
+        !self.notes.is_empty() || self.details.is_some_and(|details| {
+            !details.text.is_empty() || details.condition.as_ref().is_some_and(|value| !value.is_empty())
+        })
+    }
+
+    fn summary(&self) -> String {
+        let number = self.details.and_then(|details| details.number.as_deref()).unwrap_or("--");
+        let path = self.details.and_then(|details| details.path.as_deref());
+        let condition = self.details.and_then(|details| details.condition.as_deref())
+            .filter(|value| !value.is_empty()).unwrap_or(if path.is_some() {
+                "readme.txt 中未匹配到当前编号"
+            } else {
+                "未找到 readme.txt"
+            });
+        let path = path.map_or_else(|| "未找到".into(), |path| path.to_string_lossy());
+        format!("文件: {}\n编号: {number}\n工况: {condition}\nreadme: {path}", self.name)
+    }
+
+    fn text(&self) -> &str {
+        self.details.map(|details| details.text.as_str()).filter(|text| !text.is_empty())
+            .unwrap_or(self.notes)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NavPage {
@@ -72,6 +105,12 @@ fn third_analysis_plot() -> PlotPanelState {
     plot
 }
 
+fn lower_analysis_plot() -> PlotPanelState {
+    let mut plot = PlotPanelState::new("lower_plot", "下图", TraceKind::Psd);
+    plot.log_x = true;
+    plot
+}
+
 fn open_path(product: Product, path: PathBuf) -> (Request, NavPage) {
     let extension = path.extension().and_then(|value| value.to_str());
     if extension.is_some_and(|extension| extension.eq_ignore_ascii_case("vnamodal")) {
@@ -97,7 +136,7 @@ pub struct VnaEguiApp {
     show_analysis_advanced: bool,
     show_readme_panel: bool,
     test_selected_channel: usize,
-    show_device_dialog: bool,
+    device_dialog: Option<device_dialog::Draft>,
     acquisition_setup: Option<SetupDialog>,
     quality_dialog: Option<QualityDialog>,
     channel_edit: ChannelEdit,
@@ -105,7 +144,10 @@ pub struct VnaEguiApp {
     analysis_scale: f64,
     analysis_selection: Selection,
     analysis_hold_plots: bool,
+    analysis_plot_mode: AnalysisPlotMode,
+    processing_plot_mode: AnalysisPlotMode,
     single_plot: bool,
+    acquisition_plot_split: f32,
     link_x_axes: bool,
     show_inspector: bool,
     upper: PlotPanelState,
@@ -116,21 +158,25 @@ pub struct VnaEguiApp {
     // Offline processing draft
     analysis_opts: AnalysisOptions,
     time_window_edit: TimeWindowEdit,
+    workspace_analysis_opts: AnalysisOptions,
+    workspace_time_window_edit: TimeWindowEdit,
     analysis_redraw: Option<AnalysisRedraw>,
     ide_calibration: IdeCalibrationDraft,
     last_analysis_ptr: usize,
     // Acquisition controls draft (PythonVNATest mode)
     backend_index: usize,
     device_text: String,
+    device_detection: Option<crate::device_choice::Detection>,
+    channel_hardware: crate::channel_hardware::HardwareControls,
     replay_path: Option<PathBuf>,
-    netdaq_profile: Option<PathBuf>,
     session_draft: SessionConfig,
     last_session_rev: u64,
     last_default_ptr: usize,
     project_display: Option<Arc<vna_formats::project::Display>>,
     workspace_plots: [Vec<u64>; 3],
     notes_draft: String,
-    readme_editor: Option<(PathBuf, vna_formats::text::ReadmeEditor, String)>,
+    condition_readme: Option<(PathBuf, vna_formats::text::ReadmeEditor, String)>,
+    condition_notes_edited: bool,
     // Subpage states
     modal_state: ModalViewState,
     workspace_state: WorkspaceViewState,
@@ -141,6 +187,7 @@ pub struct VnaEguiApp {
     acq_state: AcquisitionViewState,
     // Toast / UX feedback
     status_toast: Option<String>,
+    batch_progress: BatchProgress,
     dismissed_error: Option<String>,
     startup_default_pending: bool,
     report: Option<PathBuf>,
@@ -151,6 +198,7 @@ pub struct VnaEguiApp {
     closing: bool,
     close_prompt: bool,
     tray: Option<Tray>,
+    window_title: String,
     content_rect: egui::Rect,
 }
 
@@ -179,6 +227,7 @@ impl VnaEguiApp {
         };
         let mut startup_default_pending = false;
         let mut page = NavPage::MainPlots;
+        let replay_path = startup.startup_acquisition.as_ref().and_then(|startup| startup.replay.clone());
         if let Some(acquisition) = startup.startup_acquisition {
             runtime.request(Request::Start {
                 session: acquisition.session,
@@ -224,9 +273,11 @@ impl VnaEguiApp {
             analysis_proc_open: true,
             show_analysis_advanced: false,
             time_window_edit: TimeWindowEdit::default(),
+            workspace_analysis_opts: AnalysisOptions::workbench_defaults(),
+            workspace_time_window_edit: TimeWindowEdit::default(),
             show_readme_panel: false,
             test_selected_channel: 0,
-            show_device_dialog: false,
+            device_dialog: None,
             acquisition_setup: None,
             quality_dialog: None,
             channel_edit: ChannelEdit::default(),
@@ -234,14 +285,17 @@ impl VnaEguiApp {
             analysis_scale: 1.,
             analysis_selection: Selection::default(),
             analysis_hold_plots: false,
+            analysis_plot_mode: AnalysisPlotMode::default(),
+            processing_plot_mode: AnalysisPlotMode::default(),
             single_plot: false,
+            acquisition_plot_split: 0.5,
             link_x_axes: false,
             show_inspector: true,
             upper: PlotPanelState::new("upper_plot", "上图", TraceKind::Time),
             lower: if product == Product::Test {
                 PlotPanelState::new_acquisition("lower_plot", "下图", TraceKind::Frf)
             } else {
-                PlotPanelState::new("lower_plot", "下图", TraceKind::Psd)
+                lower_analysis_plot()
             },
             third: third_analysis_plot(),
             visible_channels: vec![true; 64],
@@ -254,17 +308,23 @@ impl VnaEguiApp {
             analysis_redraw: None,
             ide_calibration: IdeCalibrationDraft::default(),
             last_analysis_ptr: 0,
-            backend_index: 0,
+            backend_index: if replay_path.is_some() {
+                BACKENDS.iter().position(|&(backend, _)| backend == "replay").unwrap_or_default()
+            } else {
+                usize::from(startup_default_pending)
+            },
             device_text: String::new(),
-            replay_path: None,
-            netdaq_profile: None,
+            device_detection: None,
+            channel_hardware: Default::default(),
+            replay_path,
             session_draft: SessionConfig::default(),
             last_session_rev: u64::MAX,
             last_default_ptr: 0,
             project_display: None,
             workspace_plots: Default::default(),
             notes_draft: String::new(),
-            readme_editor: None,
+            condition_readme: None,
+            condition_notes_edited: false,
             modal_state: ModalViewState::default(),
             workspace_state: WorkspaceViewState::default(),
             mimo_state: {
@@ -279,6 +339,7 @@ impl VnaEguiApp {
             foundation_state: foundation_view::State::default(),
             acq_state: AcquisitionViewState::default(),
             status_toast: None,
+            batch_progress: BatchProgress::default(),
             dismissed_error: None,
             startup_default_pending,
             report: startup.report,
@@ -289,13 +350,18 @@ impl VnaEguiApp {
             closing: false,
             close_prompt: false,
             tray: None,
+            window_title: String::new(),
             content_rect: egui::Rect::NOTHING,
         };
+        if product == Product::Analysis {
+            app.bind_analysis_plot_interaction();
+        }
         app.sync_analysis_psd_source();
         app
     }
 
     fn sync_snapshot(&mut self) {
+        let previous_revision = self.snapshot.revision;
         let mut previous_session = self.snapshot.session.clone();
         let previous_dataset = self.snapshot.dataset.clone();
         let previous_import = self.snapshot.imported.clone();
@@ -308,6 +374,8 @@ impl VnaEguiApp {
             Vec::new()
         };
         let previous_notes = std::mem::take(&mut self.snapshot.notes);
+        let previous_source = self.snapshot.source_path.clone();
+        let previous_readme = self.snapshot.readme.clone();
         self.snapshot = self.runtime.snapshot();
         let imported_modal = self.snapshot.modal_document.as_ref().is_some_and(|current| {
             !previous_modal.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, current))
@@ -377,6 +445,9 @@ impl VnaEguiApp {
         if restored_project {
             self.analysis_redraw = None;
         }
+        let deleted_sources = self.snapshot.analysis_delete_revision > previous_revision;
+        let active_source_removed = deleted_sources && new_source
+            && self.snapshot.active_dataset.is_none() && self.snapshot.active_table.is_none();
         if self.product == Product::Analysis && !restored_project {
             let keep_channel = |key: &AnalysisChannelKey| self.snapshot.datasets.iter().any(|entry| {
                 entry.id == key.dataset && entry.archived_channels().contains(&key.channel)
@@ -394,6 +465,7 @@ impl VnaEguiApp {
                         || old.analysis.as_ref().map(Arc::as_ptr) != new.analysis.as_ref().map(Arc::as_ptr)
                         || old.options.calibrations != new.options.calibrations
                         || old.session.ai_channels != new.session.ai_channels,
+                    (Some(_), None) if deleted_sources => false,
                     _ => true,
                 }
             }));
@@ -402,17 +474,26 @@ impl VnaEguiApp {
             });
             let current_logs = PlotSlot::ALL.map(|slot| self.snapshot.plot_log(slot));
             let workspace_plots = PlotSlot::ALL.map(|slot| self.snapshot.plot_curves(slot));
+            let active_source_changed = new_analysis || (!active_source_removed
+                && (new_source || previous_session.ai_channels != self.snapshot.session.ai_channels));
             let changed = std::array::from_fn(|slot| {
                 let new_log = current_logs[slot].is_some_and(|current| {
                     !previous_logs[slot].as_ref().is_some_and(|previous| Arc::ptr_eq(previous, current))
                 });
-                let active_source_changed = new_source || new_analysis
-                    || previous_session.ai_channels != self.snapshot.session.ai_channels;
                 (if old_keys.is_some() { explicit_sources_changed } else { active_source_changed })
                     || new_log || workspace_plots[slot] != &self.workspace_plots[slot]
             });
+            let plotted_source_removed = old_keys.as_deref().zip(surviving.as_deref())
+                .is_some_and(|(old, new)| old.len() != new.len());
+            if deleted_sources && (active_source_removed || plotted_source_removed) {
+                for (slot, panel) in [&mut self.upper, &mut self.lower, &mut self.third].into_iter().enumerate() {
+                    if !changed[slot] {
+                        panel.retain_displayed_after_source_delete();
+                    }
+                }
+            }
             self.prepare_replot(changed, previous_logs.each_ref().map(Option::is_some));
-            if !imported_modal && (new_source || new_analysis || explicit_sources_changed)
+            if !imported_modal && ((!active_source_removed && new_source) || new_analysis || explicit_sources_changed)
                 && !self.snapshot.datasets.is_empty()
             {
                 self.foundation_state.request_redraw();
@@ -435,6 +516,7 @@ impl VnaEguiApp {
                 self.modal_state.restore_project(self.snapshot.project_modal_draft.as_deref(), &self.snapshot);
                 self.foundation_state.restore(self.snapshot.foundation_report.as_deref());
                 self.workspace_state = WorkspaceViewState::default();
+                self.bind_analysis_plot_interaction();
                 self.ide_calibration = IdeCalibrationDraft::default();
                 self.project_display = Some(display);
             }
@@ -472,7 +554,7 @@ impl VnaEguiApp {
         if !restored_project {
             for ((panel, previous), current) in [&mut self.upper, &mut self.lower, &mut self.third].into_iter()
                 .zip(previous_logs).zip(PlotSlot::ALL.map(|slot| self.snapshot.plot_log(slot))) {
-                if new_source {
+                if new_source && !active_source_removed {
                     panel.cleared = false;
                 }
                 sync_log_plot(panel, previous.as_deref(), current.map(Arc::as_ref));
@@ -480,6 +562,19 @@ impl VnaEguiApp {
         }
         if self.snapshot.notes != previous_notes || new_source {
             self.notes_draft = self.snapshot.notes.clone();
+            self.condition_notes_edited = false;
+        }
+        let readme_changed = match (&previous_readme, &self.snapshot.readme) {
+            (Some(previous), Some(current)) => !Arc::ptr_eq(previous, current),
+            (None, None) => false,
+            _ => true,
+        };
+        if self.product == Product::Test && (previous_source != self.snapshot.source_path || readme_changed || new_source) {
+            self.condition_readme = None;
+            self.condition_notes_edited = false;
+            if self.test_left_mode == TestLeftMode::Condition {
+                self.refresh_condition_readme();
+            }
         }
         if self.product == Product::Analysis {
             self.modal_state.sync_from_snapshot(&self.snapshot);
@@ -523,6 +618,10 @@ impl VnaEguiApp {
         }
         if self.product == Product::Analysis && restore_hold && display.analysis_third.is_none() {
             self.third = third_analysis_plot();
+            self.third.share_analysis_interaction(&self.analysis_plot_mode);
+        }
+        if self.product == Product::Analysis && restore_hold {
+            self.analysis_plot_mode.restore_tracking(display.views[0].tracking);
         }
         let third = display.analysis_third.as_ref().filter(|_| self.product == Product::Analysis)
             .map(|(trace, view)| (&mut self.third, *trace, view, &[][..]));
@@ -555,7 +654,11 @@ impl VnaEguiApp {
             panel.overlays = overlays.to_vec();
             panel.show_overlays = view.overlays_visible.unwrap_or(display.overlays.enabled);
             panel.restore_styles(view, self.dark);
-            panel.tracking = view.tracking;
+            if self.product == Product::Analysis {
+                panel.sync_analysis_interaction();
+            } else {
+                panel.tracking = view.tracking;
+            }
             panel.appearance = view.appearance;
             panel.labels.clone_from(&view.labels);
             panel.restore_cursor(view.cursor);
@@ -565,7 +668,7 @@ impl VnaEguiApp {
             panel.annotations.clone_from(&view.annotations);
             panel.restore_ranges([view.x, view.y]);
             panel.cleared = view.cleared;
-            panel.interpolation = view.interpolation;
+            panel.restore_interpolation(view);
             let levels = display.vc_levels_for_plot(view);
             for (enabled, level) in panel.show_vc.iter_mut().zip(vna_core::vc::LEVELS) {
                 *enabled = levels.contains(&level);
@@ -637,17 +740,24 @@ impl VnaEguiApp {
                 .filter_map(|(level, enabled)| enabled.then_some(level)).collect());
             panel.save_styles(view);
             [view.x, view.y] = panel.ranges();
-            view.tracking = panel.tracking;
+            view.tracking = if self.product == Product::Analysis {
+                self.analysis_plot_mode.tracking()
+            } else {
+                panel.tracking
+            };
             view.appearance = panel.appearance;
             view.labels.clone_from(&panel.labels);
-            view.cursor = panel.cursor;
+            view.cursor = panel.cursor_for_project();
             view.annotations.clone_from(&panel.annotations);
             view.cleared = panel.cleared;
-            view.interpolation = panel.interpolation;
+            panel.save_interpolation(view);
             view.held_curves.clone_from(&panel.held_curves);
-            view.markers = [panel.marker_a, panel.marker_b].map(|marker| marker.map(|[x, y]| {
-                vna_formats::project::Annotation { x: panel.axis_unit().canonical(x), y, ..Default::default() }
-            }));
+            view.markers = [panel.marker_a, panel.marker_b].map(|marker| {
+                let [x, y] = marker?;
+                (x.is_finite() && y.is_finite()).then(|| vna_formats::project::Annotation {
+                    x: panel.axis_unit().canonical(x), y, ..Default::default()
+                })
+            });
         }
         display.vc_levels = vna_core::vc::LEVELS.into_iter().zip(self.upper.show_vc.iter().zip(&self.lower.show_vc))
             .filter_map(|(level, (&upper, &lower))| (upper || lower).then_some(level)).collect();
@@ -713,8 +823,18 @@ impl VnaEguiApp {
             });
             LegacyDisplay { panels, single: self.single_plot }
         });
-        let notes = (self.product == Product::Test && self.notes_draft != self.snapshot.notes)
+        let notes = (self.product == Product::Test && (self.condition_notes_edited
+            || self.condition_readme.is_none() && self.notes_draft != self.snapshot.notes))
             .then(|| self.notes_draft.clone());
+        if let Some((_, editor, text)) = &self.condition_readme {
+            if self.product == Product::Test && vna_display.is_some() {
+                self.runtime.request(Request::SaveTestWithReadme {
+                    path, vna_display, notes, fallback_notes: self.notes_draft.clone(),
+                    editor: editor.clone(), text: text.clone(),
+                });
+                return;
+            }
+        }
         self.runtime.request(Request::Save { path, vna_display, notes });
     }
 
@@ -974,9 +1094,20 @@ impl VnaEguiApp {
                                 }, &mut self.status_toast);
                                 ui.close_menu();
                             }
-                            if ui.button("设备连接...").clicked() {
-                                self.show_device_dialog = true;
+                            if ui.add_enabled(!busy, egui::Button::new("设备连接...")).clicked() {
+                                self.open_device_dialog(ctx);
                                 ui.close_menu();
+                            }
+                            if let Some(detection) = &mut self.device_detection {
+                                if ui.checkbox(&mut detection.enabled, "自动识别采集设备").changed() {
+                                    detection.last_applied = self.snapshot.detected_hardware.clone();
+                                    detection.hardware_present = None;
+                                    detection.next_probe = Instant::now();
+                                    if let Err(error) = detection.save() {
+                                        self.status_toast = Some(format!("自动识别设置无法保存：{error}"));
+                                    }
+                                    ui.close_menu();
+                                }
                             }
                             if ui.add_enabled(!busy, egui::Button::new("导入 DASP 通道参数...")).clicked() {
                                 self.acq_state.choose_dasp(&self.session_draft, &mut self.status_toast);
@@ -1169,6 +1300,9 @@ impl VnaEguiApp {
                                 }
                                 ui.close_menu();
                             }
+                            if self.page == NavPage::Workspace {
+                                workspace_view::render_workspace_file_menu(ui, &self.snapshot, &self.runtime);
+                            }
                             if ui.add_enabled(self.snapshot.dataset.is_some(), egui::Button::new("导出测量…")).clicked() {
                                 let filters = if self.snapshot.analysis.is_none() {
                                     &dialogs::SAVE_MEASUREMENT_FILTERS[..1]
@@ -1242,6 +1376,7 @@ impl VnaEguiApp {
 
     fn render_test_toolbar(&mut self, ui: &mut egui::Ui, p: Palette) {
         let busy = self.snapshot.running || self.snapshot.busy;
+        let can_start = !busy && self.can_start_with_device();
         theme::group_box_frame(p)
             .inner_margin(Margin::symmetric(8.0, 5.0))
             .show(ui, |ui| {
@@ -1260,6 +1395,9 @@ impl VnaEguiApp {
                         self.show_inspector = !cond_active;
                         self.test_left_mode = TestLeftMode::Condition;
                         self.page = NavPage::MainPlots;
+                        if self.show_inspector {
+                            self.refresh_condition_readme();
+                        }
                     }
                     ui.label(egui::RichText::new("|").color(p.border));
                     // Group 2: 打开 | 保存 | 数据标注
@@ -1285,15 +1423,15 @@ impl VnaEguiApp {
                     }
                     ui.label(egui::RichText::new("|").color(p.border));
                     // Group 3: 瞬时 (primary) | 平均 (primary) | 连续记录 (secondary) | 停止 (danger)
-                    if ui.add_enabled(!busy, egui::Button::new(egui::RichText::new("瞬时").color(Color32::WHITE).strong()).fill(p.accent)).clicked() {
+                    if ui.add_enabled(can_start, egui::Button::new(egui::RichText::new("瞬时").color(Color32::WHITE).strong()).fill(p.accent)).clicked() {
                         self.page = NavPage::MainPlots;
                         self.start_acquisition(Mode::Instant, None);
                     }
-                    if ui.add_enabled(!busy, egui::Button::new(egui::RichText::new("平均").color(Color32::WHITE).strong()).fill(p.accent)).clicked() {
+                    if ui.add_enabled(can_start, egui::Button::new(egui::RichText::new("平均").color(Color32::WHITE).strong()).fill(p.accent)).clicked() {
                         self.page = NavPage::MainPlots;
                         self.start_acquisition(Mode::Average, None);
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("连续记录")).clicked() {
+                    if ui.add_enabled(can_start, egui::Button::new("连续记录")).clicked() {
                         if let Some(dir) = dialogs::pick_folder("选择连续记录保存目录") {
                             self.page = NavPage::MainPlots;
                             self.start_acquisition(Mode::Record, Some(dir));
@@ -1316,7 +1454,7 @@ impl VnaEguiApp {
         let Some(dialog) = &mut self.acquisition_setup else { return };
         let backend = BACKENDS[self.backend_index].0;
         let idle = !self.snapshot.running && !self.snapshot.busy;
-        match dialog.render(ctx, &self.session_draft, backend, idle, p) {
+        match dialog.render(ctx, &self.session_draft, backend, &self.channel_hardware, idle, p) {
             Some(SetupAction::Apply { session, close, clear_baselines }) => {
                 self.apply_acquisition_session(session);
                 if clear_baselines {
@@ -1351,84 +1489,179 @@ impl VnaEguiApp {
         self.runtime.request(Request::ConfigureSession { session });
     }
 
-    fn render_device_dialog(&mut self, ctx: &egui::Context, p: Palette) {
-        if !self.show_device_dialog {
+    fn remember_hardware(&mut self) {
+        if let Some(detection) = &mut self.device_detection {
+            if let Err(error) = detection.remember(BACKENDS[self.backend_index].0, &self.device_text) {
+                self.status_toast = Some(format!("设备连接设置无法保存：{error}"));
+            }
+        }
+    }
+
+    fn refresh_hardware_detection(&mut self, ctx: &egui::Context) {
+        let backend = BACKENDS[self.backend_index].0;
+        if !matches!(backend, "ni" | "usb") || self.snapshot.running || self.snapshot.busy
+            || self.snapshot.hardware_stop_uncertain || self.closing || self.close_prompt
+            || self.device_dialog.is_some() || self.quality_dialog.is_some() || self.acquisition_setup.is_some()
+            || self.acq_state.has_dasp_preview()
+            || ctx.memory(|memory| memory.any_popup_open())
+            || ctx.input(|input| input.pointer.any_down() || input.pointer.any_released()) {
             return;
         }
-        let mut open = true;
-        let idle = !self.snapshot.running && !self.snapshot.busy;
-        egui::Window::new("设备连接与 USB 量程").open(&mut open).default_width(380.0).show(ctx, |ui| {
-            ui.set_enabled(idle);
-            ui.horizontal(|ui| {
-                ui.label("采集后端:");
-                egui::ComboBox::from_id_source("dlg_acq_backend")
-                    .selected_text(BACKENDS[self.backend_index].1)
-                    .width(200.0)
-                    .show_ui(ui, |ui| {
-                        for (idx, &(_, label)) in BACKENDS.iter().enumerate() {
-                            if ui.selectable_value(&mut self.backend_index, idx, label).changed() {
-                                self.device_text.clear();
-                                self.acq_state.usb_ranges = Default::default();
+        let Some(detection) = &mut self.device_detection else { return };
+        if detection.enabled {
+            if let Some(devices) = self.snapshot.detected_hardware.as_ref().filter(|devices| {
+                detection.last_applied.as_ref().map_or(true, |last| !Arc::ptr_eq(last, devices))
+            }) {
+                detection.last_applied = Some(devices.clone());
+                let selected = detection.select(devices, backend, &self.device_text);
+                detection.hardware_present = Some(selected.is_some());
+                if let Some(device) = selected {
+                    if let Some(index) = BACKENDS.iter().position(|(id, _)| *id == device.backend) {
+                        let next = BACKENDS[index].0;
+                        if next != backend || (next == "usb" && !self.device_text.is_empty()
+                            && device.name != self.device_text) {
+                            let profile = detection.profiles.usb_profile.clone();
+                            match detection.switch_session((backend, &self.device_text), (next, &device.name), &self.session_draft, profile.as_deref()) {
+                                Ok(session) => self.session_draft = session,
+                                Err(error) => {
+                                    detection.hardware_present = Some(self.snapshot.hardware_connection(backend, &self.device_text) == Some(true));
+                                    self.status_toast = Some(format!("检测到 {}，切换设备配置失败：{error}", device.product_type));
+                                    return;
+                                }
                             }
                         }
-                    });
-            });
-            let backend = BACKENDS[self.backend_index].0;
-            if backend == "replay" {
-                ui.horizontal(|ui| {
-                    if ui.button("选文件…").clicked() {
-                        if let Some(path) = dialogs::open_file("选择回放数据", dialogs::DATA_FILTERS) {
-                            self.replay_path = Some(path);
+                        if self.backend_index != index || self.device_text != device.name {
+                            self.backend_index = index;
+                            self.device_text.clone_from(&device.name);
+                            self.acq_state.usb_ranges = Default::default();
                         }
-                    }
-                    if ui.button("选目录…").clicked() {
-                        if let Some(dir) = dialogs::pick_folder("选择连续记录或 DASP 目录") {
-                            self.replay_path = Some(dir);
-                        }
-                    }
-                });
-                if let Some(rp) = &self.replay_path {
-                    ui.label(egui::RichText::new(rp.display().to_string()).size(11.0).color(p.muted_text));
-                }
-            } else {
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.device_text).desired_width(180.0).hint_text("设备名/IP"));
-                    if ui.add_enabled(backend != "netdaq" || !self.device_text.trim().is_empty(),
-                        egui::Button::new("查询设备")).clicked() {
-                        if backend == "netdaq" {
-                            self.runtime.request(Request::ProbeNetDaq { device: self.device_text.trim().into() });
-                        } else {
-                            self.runtime.request(Request::Probe);
-                        }
-                    }
-                });
-                if backend == "netdaq" {
-                    if ui.button("选择 NetDAQ TCP 配置…").clicked() {
-                        if let Some(path) = dialogs::open_file("打开 NetDAQ TCP 已核实配置", &[("NetDAQ 配置 (*.json)", "*.json")]) {
-                            self.netdaq_profile = Some(path);
-                        }
-                    }
-                } else {
-                    for d in self.snapshot.devices.iter().filter(|device| device.backend == backend) {
-                        if ui.selectable_label(self.device_text == d.name, format!("{} ({})", d.name, d.product_type)).clicked() {
-                            self.device_text = d.name.clone();
+                        if let Err(error) = detection.remember(&device.backend, &device.name) {
+                            self.status_toast = Some(format!("设备连接设置无法保存：{error}"));
                         }
                     }
                 }
             }
-            if backend == "usb" {
-                ui.separator();
-                self.render_usb_display_ranges(ui);
-            }
+        }
+        let now = Instant::now();
+        if now >= detection.next_probe {
+            detection.next_probe = now + Duration::from_secs(5);
+            self.runtime.request(Request::DiscoverHardware);
+        }
+    }
+
+    fn can_start_with_device(&self) -> bool {
+        let backend = BACKENDS[self.backend_index].0;
+        if backend == "netdaq" {
+            return self.device_detection.as_ref().is_some_and(|detection| detection.profiles.tcp_profile.is_some());
+        }
+        !matches!(backend, "ni" | "usb") || !self.device_detection.as_ref().is_some_and(|detection| {
+            detection.enabled && detection.hardware_present == Some(false)
+        })
+    }
+
+    fn refresh_channel_hardware(&mut self) {
+        let backend = BACKENDS[self.backend_index].0;
+        let profiles = self.device_detection.as_ref().map(|detection| &detection.profiles);
+        let profile = match backend {
+            "usb" => profiles.and_then(|profiles| profiles.usb_profile.as_deref()),
+            "netdaq" => profiles.and_then(|profiles| profiles.tcp_profile.as_deref()),
+            _ => return,
+        };
+        if let Err(error) = self.channel_hardware.refresh(backend, profile) {
+            self.status_toast = Some(format!("无法读取设备通道配置：{error}"));
+        }
+        self.channel_hardware.sync_readback_modes(&mut self.session_draft);
+    }
+
+    fn update_acquisition_title(&mut self, ctx: &egui::Context) {
+        if self.product != Product::Test {
+            return;
+        }
+        let backend = BACKENDS[self.backend_index].0;
+        let selected = self.snapshot.devices.iter()
+            .chain(self.snapshot.detected_hardware.as_deref().unwrap_or_default())
+            .find(|device| device.backend == backend && device.name == self.device_text);
+        let model = if backend == "ni" {
+            selected.map(|device| device.product_type.as_str())
+        } else {
+            self.channel_hardware.model(backend)
+        };
+        let name = match backend {
+            "simulated" => Some("SimulatedUSB4431".into()),
+            "replay" if self.replay_path.is_some() => Some("Replay".into()),
+            "usb" => selected.map(|device| format!("USBDAQ@0547:1003:{}", device.name).into()),
+            "netdaq" if self.snapshot.hardware_connection(backend, &self.device_text) == Some(true) =>
+                Some(format!("NetDAQ@{}", self.device_text).into()),
+            _ => selected.map(|device| std::borrow::Cow::Borrowed(device.name.as_str())),
+        };
+        let source = self.snapshot.source_path.as_deref()
+            .and_then(|path| path.file_name()).map(|filename| filename.to_string_lossy());
+        let title = crate::window_title::acquisition(backend, model, name.as_deref(), source.as_deref());
+        if title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
+    }
+
+    fn open_device_dialog(&mut self, ctx: &egui::Context) {
+        let detection = self.device_detection.get_or_insert_with(crate::device_choice::Detection::load);
+        let index = if BACKENDS[self.backend_index].0 == "replay" { 0 } else { self.backend_index };
+        self.device_dialog = Some(device_dialog::Draft::new(
+            index, BACKENDS[index].0, &self.device_text, detection.usb_index(), detection.profiles.clone(),
+        ));
+        ctx.memory_mut(|memory| {
+            if let Some(focused) = memory.focused() { memory.surrender_focus(focused); }
         });
-        self.show_device_dialog = open;
+    }
+
+    fn apply_device_connection(&mut self, settings: device_dialog::Applied) -> vna_core::Result<()> {
+        let previous = BACKENDS[self.backend_index].0;
+        let next = BACKENDS[settings.index].0;
+        let detection = self.device_detection.get_or_insert_with(crate::device_choice::Detection::load);
+        let before_profile = detection.profiles.usb_profile.as_deref();
+        let next_profile = settings.profiles.usb_profile.as_deref();
+        let changed = next != previous || (next == "usb"
+            && (settings.device != self.device_text || before_profile != next_profile));
+        let session = if changed && matches!(next, "ni" | "usb") {
+            Some(detection.switch_session((previous, &self.device_text), (next, &settings.device),
+                &self.session_draft, next_profile)?)
+        } else { None };
+        detection.save_dialog(next, &settings.device, settings.profiles)?;
+        detection.last_applied = self.snapshot.detected_hardware.clone();
+        detection.hardware_present = None;
+        detection.next_probe = Instant::now();
+        self.backend_index = settings.index;
+        self.device_text = settings.device;
+        if let Some(session) = session { self.session_draft = session; }
+        if changed { self.acq_state.usb_ranges = Default::default(); }
+        self.channel_hardware = Default::default();
+        self.refresh_channel_hardware();
+        Ok(())
+    }
+
+    fn render_device_dialog(&mut self, ctx: &egui::Context) {
+        let Some(draft) = &mut self.device_dialog else { return };
+        match draft.show(ctx, BACKENDS, &self.snapshot, &self.runtime) {
+            Some(device_dialog::Action::Discard) => self.device_dialog = None,
+            Some(device_dialog::Action::Apply(settings)) => match self.apply_device_connection(settings) {
+                Ok(()) => self.device_dialog = None,
+                Err(error) => {
+                    if let Some(draft) = &mut self.device_dialog { draft.show_error(error); }
+                }
+            },
+            None => {}
+        }
     }
 
     fn start_acquisition(&mut self, mode: Mode, record_parent: Option<PathBuf>) {
+        if self.device_dialog.is_some() { return; }
+        self.remember_hardware();
         let backend = BACKENDS[self.backend_index].0;
+        let profiles = self.device_detection.as_ref().map(|detection| &detection.profiles);
         let source = match backend {
             "replay" => self.replay_path.as_deref(),
-            "netdaq" => self.netdaq_profile.as_deref(),
+            "netdaq" => profiles.and_then(|profiles| profiles.tcp_profile.as_deref()),
+            "usb" => profiles.and_then(|profiles| profiles.usb_profile.as_deref()),
             _ => None,
         };
         let mut session = self.session_draft.clone();
@@ -1461,8 +1694,9 @@ impl VnaEguiApp {
 
     fn render_inspector(&mut self, ctx: &egui::Context, p: Palette) {
         if self.product == Product::Analysis && self.show_readme_panel && self.page == NavPage::MainPlots {
-            if let Some(readme) = self.analysis_readme().cloned() {
-                let mut text = readme.text.clone();
+            if let Some(readme) = self.analysis_readme().filter(AnalysisReadme::has_preview) {
+                let summary = readme.summary();
+                let mut text = readme.text();
                 egui::SidePanel::left("readme_side_panel")
                     .resizable(true)
                     .default_width(248.0)
@@ -1474,22 +1708,15 @@ impl VnaEguiApp {
                             .inner_margin(Margin::symmetric(8.0, 8.0)),
                     )
                     .show(ctx, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("readme / 工况").strong().color(p.accent));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("×").clicked() {
-                                    self.show_readme_panel = false;
-                                }
-                            });
-                        });
-                        if let Some(cond) = &readme.condition {
-                            ui.label(egui::RichText::new(format!("工况：{cond}")).size(11.5).color(p.text));
-                        }
+                        ui.label(egui::RichText::new("readme / 工况").strong().color(p.accent));
+                        ui.label(egui::RichText::new(summary).size(11.5).color(p.text));
                         ui.separator();
                         egui::ScrollArea::vertical().id_source("readme_drawer_scroll").show(ui, |ui| {
                             ui.add(egui::TextEdit::multiline(&mut text).desired_width(f32::INFINITY).interactive(false));
                         });
                     });
+            } else {
+                self.show_readme_panel = false;
             }
         }
         if !self.show_inspector || self.page != NavPage::MainPlots {
@@ -1550,22 +1777,18 @@ impl VnaEguiApp {
                             let paths = dialogs::open_files("打开振动/频谱数据文件", dialogs::DATA_FILTERS, true);
                             self.load_user_paths(paths);
                         }
-                        if cols[1].add_sized([cols[1].available_width(), 24.0], egui::Button::new("加载文件夹")).clicked() {
+                        if cols[1].add_sized([cols[1].available_width(), 24.0],
+                            egui::Button::new("加载文件夹").wrap(false)).clicked() {
                             if let Some(dir) = dialogs::pick_folder("选择数据、连续记录或 DASP 目录") {
                                 self.load_user_paths(vec![dir]);
                                 self.page = NavPage::MainPlots;
                             }
                         }
                         if cols[2].add_enabled(count > 0, egui::Button::new(egui::RichText::new("删除所选").color(Color32::WHITE).strong()).fill(p.danger).min_size(Vec2::new(cols[2].available_width(), 24.0))).clicked() {
-                            let mut removed = HashSet::new();
-                            for id in selected.iter().map(|key| key.dataset).filter(|id| removed.insert(*id)) {
-                                self.runtime.request(Request::RemoveDataset { id });
-                            }
-                            if removed.is_empty() {
-                                if let Some(id) = self.snapshot.active_table {
-                                    self.runtime.request(Request::RemoveTable { id });
-                                }
-                            }
+                            let mut unique = HashSet::new();
+                            let datasets: Vec<_> = selected.iter().map(|key| key.dataset).filter(|id| unique.insert(*id)).collect();
+                            let tables = if datasets.is_empty() { self.snapshot.active_table.into_iter().collect() } else { Vec::new() };
+                            self.runtime.request(Request::DeleteAnalysisSources { datasets, tables });
                         }
                     });
                     ui.add_space(4.0);
@@ -1580,9 +1803,12 @@ impl VnaEguiApp {
                         {
                             self.runtime.request(Request::CloseDataSources);
                             self.analysis_selection.restore(None);
+                            self.analysis_plot_mode.clear_target();
                             self.upper = PlotPanelState::new("upper_plot", "上图", TraceKind::Time);
-                            self.lower = PlotPanelState::new("lower_plot", "下图", TraceKind::Psd);
+                            self.lower = lower_analysis_plot();
                             self.third = third_analysis_plot();
+                            self.foundation_state.close_plot_windows();
+                            self.bind_analysis_plot_interaction();
                             self.sync_analysis_psd_source();
                             for panel in [&mut self.upper, &mut self.lower, &mut self.third] {
                                 panel.analysis_scale = self.analysis_scale;
@@ -1597,9 +1823,11 @@ impl VnaEguiApp {
 
         // Group 2: 数据列表 (matches py_vi_p0_tab0.png)
         theme::group_label_above(ui, "数据列表", p);
+        let list_height = (ui.ctx().screen_rect().height() - 484.0).clamp(84.0, 185.0);
         theme::group_box_frame(p).show(ui, |ui| {
             theme::white_list_frame(p).show(ui, |ui| {
-                egui::ScrollArea::vertical().id_source("analysis_series_scroll").max_height(185.0).auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_source("analysis_series_scroll")
+                    .min_scrolled_height(84.0).max_height(list_height).auto_shrink([false, false]).show(ui, |ui| {
                     if count == 0 {
                         ui.label(egui::RichText::new("可点击「加载文件」或拖入数据文件。").size(11.5).color(p.muted_text));
                     } else {
@@ -1659,6 +1887,8 @@ impl VnaEguiApp {
             }
 
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding.x = 5.0;
                 if ui.button("全选").clicked() {
                     self.analysis_selection.restore(Some(rows.iter().map(|row| row.key.clone()).collect()));
                     self.plot_selected_analysis_channels();
@@ -1671,7 +1901,12 @@ impl VnaEguiApp {
                 if ui.add_enabled(count > 0 && !self.snapshot.busy, egui::Button::new("刷新")).clicked() {
                     self.runtime.request(Request::RefreshDataSources);
                 }
-                if ui.add_enabled(self.analysis_readme().is_some(), egui::SelectableLabel::new(self.show_readme_panel, "查看 readme")).clicked() {
+                let preview = self.analysis_readme();
+                let available = preview.as_ref().is_some_and(AnalysisReadme::has_preview);
+                let summary = preview.map_or_else(|| "未加载数据".to_owned(), |readme| readme.summary());
+                let label = if self.show_readme_panel && available { "收起 readme" } else { "查看 readme" };
+                if ui.add_enabled(available, egui::Button::new(label).selected(self.show_readme_panel).wrap(false))
+                    .on_hover_text(summary).clicked() {
                     self.show_readme_panel = !self.show_readme_panel;
                 }
             });
@@ -1798,15 +2033,8 @@ impl VnaEguiApp {
                         }
                         self.foundation_state.clear_plots();
                     }
-                    let slot = self.active_plot_slot();
-                    let panel = match slot {
-                        PlotSlot::Upper => &mut self.upper,
-                        PlotSlot::Lower => &mut self.lower,
-                        PlotSlot::Third => &mut self.third,
-                    };
-                    let main_plots = self.page == NavPage::MainPlots && self.analysis_tab == AnalysisTab::MainPlots;
-                    if ui.add_enabled(main_plots && !panel.cleared, egui::Button::new("导出数据")).clicked() {
-                        panel.export_csv(&self.snapshot, slot, &self.visible_channels, self.dark, &mut self.status_toast);
+                    if ui.button("导出数据").clicked() {
+                        self.export_active_analysis_plot();
                     }
                 });
             });
@@ -1825,6 +2053,29 @@ impl VnaEguiApp {
         if self.single_plot { PlotSlot::Upper } else { self.active_plot }
     }
 
+    fn export_active_analysis_plot(&mut self) {
+        use plot::AnalysisPlotTarget::{Detached, Panel};
+        if let Some(target) = self.analysis_plot_mode.target() {
+            for (slot, panel) in PlotSlot::ALL.into_iter().zip([&mut self.upper, &mut self.lower, &mut self.third]) {
+                match target {
+                    Panel(id) if id == panel.id => {
+                        panel.export_analysis_csv(&self.snapshot, slot, &self.visible_channels,
+                            self.dark, &mut self.status_toast);
+                        return;
+                    }
+                    Detached(viewport) if panel.export_detached_analysis(viewport, slot, self.dark, &mut self.status_toast) => return,
+                    _ => {}
+                }
+            }
+            if self.foundation_state.export_active_plot(target, self.dark, &mut self.status_toast) {
+                return;
+            }
+            self.analysis_plot_mode.clear_target();
+        }
+        self.upper.export_analysis_csv(&self.snapshot, PlotSlot::Upper, &self.visible_channels,
+            self.dark, &mut self.status_toast);
+    }
+
     fn default_analysis_channels(&self, rows: &[analysis_series::Row]) -> Vec<AnalysisChannelKey> {
         rows.iter().filter(|row| {
             Some(row.key.dataset) == self.snapshot.active_dataset
@@ -1834,15 +2085,27 @@ impl VnaEguiApp {
         }).map(|row| row.key.clone()).collect()
     }
 
-    fn analysis_readme(&self) -> Option<&Arc<vna_formats::text::ConditionReadme>> {
-        let Some(keys) = self.analysis_selection.keys.as_deref() else {
-            return self.snapshot.readme.as_ref();
+    fn analysis_readme(&self) -> Option<AnalysisReadme<'_>> {
+        if let Some(table) = self.snapshot.tables.iter().find(|table| Some(table.id) == self.snapshot.active_table) {
+            return Some(AnalysisReadme {
+                name: table.source.file_name().and_then(|name| name.to_str()).unwrap_or(&self.snapshot.session.title),
+                details: table.readme.as_deref(),
+                notes: &table.notes,
+            });
+        }
+        let entry = match self.analysis_selection.keys.as_deref() {
+            Some(keys) => self.snapshot.datasets.iter().find(|entry| {
+                keys.iter().any(|key| key.dataset == entry.id)
+            }).or_else(|| self.snapshot.datasets.last()),
+            None => self.snapshot.datasets.iter().find(|entry| Some(entry.id) == self.snapshot.active_dataset)
+                .or_else(|| self.snapshot.datasets.last()),
         };
-        let entry = match keys.first() {
-            Some(key) => self.snapshot.datasets.iter().find(|entry| entry.id == key.dataset),
-            None => self.snapshot.datasets.last(),
-        };
-        entry?.readme.as_ref()
+        let entry = entry?;
+        Some(AnalysisReadme {
+            name: entry.source.file_name().and_then(|name| name.to_str()).unwrap_or(&entry.dataset.title),
+            details: entry.readme.as_deref(),
+            notes: &entry.notes,
+        })
     }
 
     fn set_plotted_analysis_channels(&mut self, keys: Option<Vec<AnalysisChannelKey>>) {
@@ -1880,9 +2143,9 @@ impl VnaEguiApp {
         vna_ui::runtime::MimoDatasetPsd {
             scale: self.analysis_scale,
             from_time: self.analysis_psd_from_time,
-            block_size: self.analysis_opts.block_size,
-            filter: self.analysis_opts.filter.clone(),
-            time_window_seconds: self.analysis_opts.time_window_seconds,
+            block_size: self.workspace_analysis_opts.block_size,
+            filter: self.workspace_analysis_opts.filter.clone(),
+            time_window_seconds: self.workspace_analysis_opts.time_window_seconds,
         }
     }
 
@@ -1892,6 +2155,14 @@ impl VnaEguiApp {
                 panel.analysis_psd_from_time = Some(self.analysis_psd_from_time);
             }
         }
+    }
+
+    fn bind_analysis_plot_interaction(&mut self) {
+        for panel in [&mut self.upper, &mut self.lower, &mut self.third] {
+            panel.share_analysis_interaction(&self.analysis_plot_mode);
+        }
+        self.foundation_state.share_analysis_interaction(&self.analysis_plot_mode);
+        self.workspace_state.share_analysis_interaction(&self.processing_plot_mode);
     }
 
     fn change_analysis_psd_source(&mut self, from_time: bool) {
@@ -1994,7 +2265,8 @@ impl VnaEguiApp {
         }
         let panels = [&self.upper, &self.lower, &self.third];
         let visible = if self.single_plot { &panels[..1] } else { &panels[..] };
-        if !visible.iter().any(|panel| !panel.cleared && panel.trace == TraceKind::Frf) { return false; }
+        if !visible.iter().any(|panel| !panel.cleared && panel.trace == TraceKind::Frf
+            && !panel.source_delete_pending_replot()) { return false; }
         let Some(keys) = self.upper.analysis_channels.as_deref() else { return false; };
         let Some(input) = self.snapshot.selected_transfer_input(keys) else { return false; };
         if self.snapshot.selected_transfer(&input).is_none() {
@@ -2041,11 +2313,42 @@ impl VnaEguiApp {
         }
         let available = ui.available_height();
         let gap = 8.;
+        const HANDLE: f32 = 5.;
+        const MIN_PANE_HEIGHT: f32 = 150.;
+        let split = self.product == Product::Test && count == 2;
+        let split_room = (available - HANDLE - 2. * ui.spacing().item_spacing.y).max(1.);
+        let upper_height = crate::acquisition_plot_split::upper_height;
+        let split_upper = upper_height(split_room, self.acquisition_plot_split * split_room, MIN_PANE_HEIGHT);
         let height = (available - gap * (count - 1) as f32) / count as f32;
         let mut render = |ui: &mut egui::Ui, height| {
             let mut updated_mode = None;
             for (index, panel) in panels.iter_mut().take(count).enumerate() {
-                if index != 0 { ui.add_space(gap); }
+                if index != 0 {
+                    if split {
+                        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), HANDLE));
+                        let handle = ui.interact(rect, ui.make_persistent_id("acquisition-plot-divider"), egui::Sense::drag())
+                            .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+                        if handle.dragged_by(egui::PointerButton::Primary)
+                            || handle.drag_stopped_by(egui::PointerButton::Primary)
+                        {
+                            let delta = ui.input(|input| input.pointer.delta().y);
+                            if delta != 0. {
+                                self.acquisition_plot_split =
+                                    upper_height(split_room, split_upper + delta, MIN_PANE_HEIGHT) / split_room;
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        let color = if handle.hovered() || handle.dragged() { p.accent } else { p.border };
+                        ui.painter().hline(rect.x_range(), rect.center().y, egui::Stroke::new(1., color));
+                    } else {
+                        ui.add_space(gap);
+                    }
+                }
+                let height = if split {
+                    if index == 0 { split_upper } else { split_room - split_upper }
+                } else {
+                    height
+                };
                 if let Some(mode) = updated_mode { panel.set_interaction_mode(mode); }
                 let before = panel.interaction_mode();
                 let slot = PlotSlot::ALL[index];
@@ -2057,7 +2360,7 @@ impl VnaEguiApp {
                         visible, p, height, links[index], &mut self.status_toast)
                 };
                 if active { self.active_plot = slot; }
-                if before != panel.interaction_mode() {
+                if self.product == Product::Test && before != panel.interaction_mode() {
                     updated_mode = Some(panel.interaction_mode());
                 }
             }
@@ -2072,6 +2375,48 @@ impl VnaEguiApp {
         }
     }
 
+    fn refresh_condition_readme(&mut self) {
+        let Some(path) = self.snapshot.source_path.clone() else {
+            self.condition_readme = None;
+            self.condition_notes_edited = false;
+            return;
+        };
+        if path.parent().is_none() {
+            return;
+        }
+        match vna_formats::text::ReadmeEditor::read(&path) {
+            Ok(editor) => {
+                let text = editor.text().replace("\r\n", "\n").replace('\r', "\n");
+                let condition = vna_formats::text::condition_number(&path)
+                    .and_then(|number| vna_formats::text::condition_for_number(&text, number));
+                if let Some(condition) = condition {
+                    self.notes_draft = condition.to_owned();
+                }
+                self.condition_notes_edited = false;
+                self.condition_readme = Some((path, editor, text));
+            }
+            Err(error) => self.status_toast = Some(error.to_string()),
+        }
+    }
+
+    fn apply_condition_notes(&mut self) {
+        let notes = self.notes_draft.clone();
+        if let Some(current) = self.snapshot.source_path.as_ref()
+            .filter(|path| vna_formats::text::ReadmeEditor::supports(path))
+        {
+            if let Some((vna, editor, text)) = self.condition_readme.as_ref().filter(|(vna, _, _)| vna == current) {
+                self.runtime.request(Request::WriteTestCondition {
+                    vna: vna.clone(), editor: editor.clone(), text: text.clone(),
+                    notes, edited: self.condition_notes_edited,
+                });
+            } else {
+                self.status_toast = Some("请先刷新 readme，再保存工况".into());
+            }
+        } else {
+            self.runtime.request(Request::SetNotes { notes });
+        }
+    }
+
     fn render_acquisition_inspector(&mut self, ui: &mut egui::Ui, p: Palette) {
         let idle = !self.snapshot.running && !self.snapshot.busy;
         if self.test_left_mode == TestLeftMode::Condition {
@@ -2080,36 +2425,51 @@ impl VnaEguiApp {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label("当前文件");
-                    let fname = self.snapshot.test_condition_file.as_ref()
+                    let fname = self.snapshot.source_path.as_ref()
                         .and_then(|fp| fp.file_name()).and_then(|s| s.to_str()).unwrap_or("未保存");
                     theme::gray_cell_label(ui, fname, p);
                 });
+                ui.horizontal(|ui| {
+                    ui.label("当前编号");
+                    let number = self.snapshot.source_path.as_deref()
+                        .and_then(vna_formats::text::condition_number).unwrap_or("--");
+                    theme::gray_cell_label(ui, number, p);
+                });
                 ui.add_space(4.0);
                 theme::gray_cell_bar(ui, "当前工况", p);
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.notes_draft)
-                        .desired_rows(12)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("输入当前试验工况描述、传感器位置、测试条件等备注…"),
-                );
+                let notes = egui::ScrollArea::vertical().id_source("condition_notes").max_height(72.).show(ui, |ui| {
+                    ui.add_enabled(!self.snapshot.busy, egui::TextEdit::multiline(&mut self.notes_draft)
+                        .desired_rows(3).desired_width(f32::INFINITY)
+                        .hint_text("例如：2号减振器主基板，开#3环境门"))
+                }).inner;
+                self.condition_notes_edited |= notes.changed();
+                theme::gray_cell_bar(ui, "readme.txt 编辑", p);
+                let mut no_readme = String::new();
+                let preview = self.condition_readme.as_mut().map(|(_, _, text)| text);
+                let editable = preview.is_some() && !self.snapshot.busy;
+                let preview = preview.unwrap_or(&mut no_readme);
+                let readme = egui::ScrollArea::vertical().id_source("condition_readme").max_height(180.).show(ui, |ui| {
+                    ui.add_enabled(editable, egui::TextEdit::multiline(preview)
+                        .desired_rows(8).desired_width(f32::INFINITY)
+                        .hint_text("可直接编辑所有编号工况，按 Ctrl+S 或点「应用」保存"))
+                }).inner;
                 ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(idle && self.notes_draft != self.snapshot.notes,
-                        egui::Button::new("应用").fill(p.accent_soft)).clicked() {
-                        self.runtime.request(Request::SetNotes { notes: self.notes_draft.clone() });
-                    }
-                    if let Some(path) = self.snapshot.test_condition_file.clone() {
-                        if ui.add_enabled(idle, egui::Button::new("编辑 readme.txt…")).clicked() {
-                            match vna_formats::text::ReadmeEditor::open(&path) {
-                                Ok(editor) => {
-                                    let text = editor.text().to_owned();
-                                    self.readme_editor = Some((path, editor, text));
-                                }
-                                Err(error) => self.status_toast = Some(error.to_string()),
-                            }
-                        }
-                    }
-                });
+                let (apply, refresh) = ui.horizontal_wrapped(|ui| {
+                    let apply = ui.add_enabled(idle, egui::Button::new("应用").fill(p.accent_soft));
+                    let refresh = ui.add_enabled(idle, egui::Button::new("刷新 readme"));
+                    (apply, refresh)
+                }).inner;
+                let focused = [&notes, &readme, &apply, &refresh].iter().any(|response| response.has_focus());
+                if apply.clicked() || idle && focused && ui.input_mut(|input|
+                    input.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
+                {
+                    self.status_toast = None;
+                    self.apply_condition_notes();
+                }
+                if refresh.clicked() {
+                    self.status_toast = None;
+                    self.refresh_condition_readme();
+                }
             });
             return;
         }
@@ -2154,39 +2514,43 @@ impl VnaEguiApp {
                                 self.session_draft.ai_channels[idx].enabled = ch_enabled;
                             }
                         });
-                        let is_usb = BACKENDS[self.backend_index].0 == "usb";
+                        let backend = BACKENDS[self.backend_index].0;
+                        let uses_profile = matches!(backend, "usb" | "netdaq");
+                        let input = self.channel_hardware.input(&self.session_draft.ai_channels[idx]);
                         ui.horizontal(|ui| {
                             let width = (ui.available_width() * 0.50).max(48.0);
-                            if is_usb {
+                            if uses_profile && input.is_some_and(crate::channel_hardware::Input::software_range) {
                                 let can_edit = idle || (self.snapshot.running && self.snapshot.backend == "usb");
                                 let ch_name = self.session_draft.ai_channels[idx].name.clone();
                                 ui.add_enabled_ui(can_edit, |ui| {
                                     self.acq_state.usb_ranges.render_channel(ui, &mut self.session_draft, &ch_name, !idle, width);
                                 });
+                            } else if uses_profile {
+                                crate::channel_hardware::render_device_range(
+                                    ui, &mut self.session_draft.ai_channels[idx], input, idle, width,
+                                );
                             } else {
                                 ui.add_enabled_ui(idle, |ui| {
                                     acquisition_view::render_full_scale_combo(ui, &mut self.session_draft.ai_channels[idx].full_scale, width);
                                 });
                             }
                             let ch = &mut self.session_draft.ai_channels[idx];
+                            let width = (ui.available_width() - 2.0).max(46.0);
+                            if uses_profile {
+                                crate::channel_hardware::render_device_coupling(ui, ch, input, idle, width);
+                                return;
+                            }
                             ui.add_enabled_ui(idle, |ui| egui::ComboBox::from_id_source("legacy_ch_coup")
-                                .width((ui.available_width() - 2.0).max(46.0))
+                                .width(width)
                                 .selected_text(match ch.coupling.as_str() {
                                     "ac" => "ac",
                                     "bias" => "bias",
                                     _ => "dc",
                                 })
                                 .show_ui(ui, |ui| {
-                                    if !is_usb {
-                                        ui.selectable_value(&mut ch.coupling, "ac".into(), "ac");
-                                    }
-                                    if ui.selectable_value(&mut ch.coupling, "dc".into(), "dc").changed() && is_usb {
-                                        ch.iepe_enabled = false;
-                                    }
-                                    if ui.selectable_value(&mut ch.coupling, "bias".into(), "bias").changed() && is_usb {
-                                        ch.iepe_enabled = true;
-                                        ch.iepe_current_ma = 0.0;
-                                    }
+                                    ui.selectable_value(&mut ch.coupling, "ac".into(), "ac");
+                                    ui.selectable_value(&mut ch.coupling, "dc".into(), "dc");
+                                    ui.selectable_value(&mut ch.coupling, "bias".into(), "bias");
                                 }));
                         });
                         // Push bottom 4 channel-label/sensitivity rows cleanly toward card bottom (like py_test_main.png)
@@ -2443,35 +2807,8 @@ impl VnaEguiApp {
         let active = self.snapshot.running || self.snapshot.busy;
         let can_edit = !active || (self.snapshot.running && self.snapshot.backend == "usb");
         ui.add_enabled_ui(can_edit, |ui| {
-            self.acq_state.usb_ranges.render(ui, &mut self.session_draft, active);
+            self.acq_state.usb_ranges.render(ui, &mut self.session_draft, &self.channel_hardware, active);
         });
-    }
-
-    fn render_readme_editor(&mut self, ctx: &egui::Context) {
-        let Some((path, editor, text)) = self.readme_editor.as_mut() else { return };
-        let mut open = true;
-        let mut close = false;
-        egui::Window::new("编辑 readme.txt").open(&mut open).default_width(540.).show(ctx, |ui| {
-            ui.label(editor.path().display().to_string());
-            egui::ScrollArea::vertical().max_height(360.).show(ui, |ui| {
-                ui.add(egui::TextEdit::multiline(text).desired_rows(12).desired_width(f32::INFINITY));
-            });
-            ui.horizontal(|ui| {
-                let can_save = !self.snapshot.running && !self.snapshot.busy
-                    && self.snapshot.test_condition_file.as_ref() == Some(path);
-                if ui.add_enabled(can_save, egui::Button::new("保存")).clicked() {
-                    match editor.save(text) {
-                        Ok(readme) => {
-                            self.runtime.request(Request::ApplyTestReadme { vna: path.clone(), readme });
-                            close = true;
-                        }
-                        Err(error) => self.status_toast = Some(error.to_string()),
-                    }
-                }
-                close |= ui.button("取消").clicked();
-            });
-        });
-        if close || !open { self.readme_editor = None; }
     }
 
     fn render_processing_controls(&mut self, ui: &mut egui::Ui, p: Palette) {
@@ -2674,7 +3011,7 @@ impl VnaEguiApp {
                             };
                             let label = status.map_or_else(|| backend_label.into(), |status| format!("{backend_label} · {status}"));
                             ui.label(egui::RichText::new(label).size(11.5).color(p.text))
-                                .on_hover_text("连接状态来自最近一次设备查询或采集结果。可在「设备连接」重新查询。");
+                                .on_hover_text("NI 和 USB 在空闲时每 5 秒查询。USB 查询仅枚举设备，采集前另行校验配置。");
                             let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
                             ui.painter().circle_filled(dot_rect.center(), 4.5, dot_color);
                         });
@@ -2687,42 +3024,51 @@ impl VnaEguiApp {
         if self.closing { return; }
         self.closing = true;
         self.close_prompt = false;
-        if self.snapshot.running || self.snapshot.busy {
-            self.runtime.request(Request::Stop);
-            self.status_toast = Some("正在等待当前任务停止…".into());
-        }
+        self.tray = None;
+        self.runtime.request(Request::Shutdown);
+        self.status_toast = Some("正在等待当前任务停止…".into());
     }
 
-    fn handle_close_request(&mut self, ctx: &egui::Context) {
+    fn handle_close_request(&mut self, ctx: &egui::Context) -> bool {
+        let already_prompting = self.close_prompt;
         let exit_from_tray = self.tray.as_ref().is_some_and(Tray::take_exit_request);
-        if exit_from_tray || self.tray.as_ref().is_some_and(Tray::is_restored) {
-            self.tray = None;
-        }
         let smoke_done = self.smoke_timeout.is_some_and(|timeout| self.entered.elapsed() >= timeout);
         let requested = ctx.input(|input| input.viewport().close_requested());
-        if exit_from_tray || smoke_done {
-            self.begin_close();
-        } else if requested && !self.closing {
-            if self.product == Product::Test {
+        if requested || exit_from_tray || smoke_done {
+            let visible = self.tray.as_ref().map_or(true, Tray::is_visible);
+            let bypass = self.product != Product::Test || exit_from_tray || smoke_done;
+            if crate::close_flow::requires_confirmation(visible, self.closing, bypass) {
                 self.close_prompt = true;
             } else {
                 self.begin_close();
             }
         }
-        if self.close_prompt || (self.closing && (self.snapshot.running || self.snapshot.busy)) {
+        if self.close_prompt || (self.closing && !self.runtime.shutdown_finished()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        let opened = self.close_prompt && !already_prompting;
+        if opened {
+            ctx.memory_mut(|memory| {
+                if let Some(focused) = memory.focused() {
+                    memory.surrender_focus(focused);
+                }
+            });
+        }
+        opened
     }
 
-    fn render_close_prompt(&mut self, ctx: &egui::Context, frame: &eframe::Frame, p: Palette) {
+    fn render_close_prompt(&mut self, ctx: &egui::Context, frame: &eframe::Frame, p: Palette, opened: bool) {
         if !self.close_prompt { return; }
-        match close_dialog(ctx, p) {
+        match close_dialog(ctx, p, opened) {
             Some(CloseAction::Cancel) => self.close_prompt = false,
             Some(CloseAction::Exit) => self.begin_close(),
             Some(CloseAction::Minimize) => {
                 self.close_prompt = false;
-                self.tray = Tray::hide(frame);
                 if self.tray.is_none() {
+                    self.tray = Tray::install(frame);
+                }
+                if !self.tray.as_ref().is_some_and(Tray::minimize) {
+                    self.tray = None;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                     self.status_toast = Some("系统托盘不可用，已最小化窗口".into());
                 }
@@ -2732,7 +3078,7 @@ impl VnaEguiApp {
     }
 }
 
-fn close_dialog(ctx: &egui::Context, p: Palette) -> Option<CloseAction> {
+fn close_dialog(ctx: &egui::Context, p: Palette, opened: bool) -> Option<CloseAction> {
     if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         return Some(CloseAction::Cancel);
     }
@@ -2741,17 +3087,20 @@ fn close_dialog(ctx: &egui::Context, p: Palette) -> Option<CloseAction> {
         .fixed_pos(screen.min).show(ctx, |ui| {
             let (backdrop, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
             ui.painter().rect_filled(backdrop, 0., Color32::from_black_alpha(90));
-            let rect = egui::Rect::from_center_size(screen.center(), egui::vec2(350., 112.));
+            let rect = egui::Rect::from_center_size(screen.center(), egui::vec2(370., 130.));
             ui.allocate_ui_at_rect(rect, |ui| {
                 egui::Frame::popup(ui.style()).inner_margin(Margin::same(14.)).show(ui, |ui| {
                     ui.set_min_width(rect.width() - 28.);
-                    ui.strong("关闭 PythonVNATest");
-                    ui.label("最小化到托盘可保留当前状态。");
+                    ui.label(egui::RichText::new("关闭 Python VNA").color(p.text).strong());
+                    ui.label("要关闭主界面吗？");
+                    ui.label("可以退出程序，或最小化到系统托盘保留当前状态。");
                     ui.add_space(6.);
-                    ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() { return Some(CloseAction::Cancel); }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let cancel = ui.button("取消");
+                        if opened { cancel.request_focus(); }
+                        if cancel.clicked() { return Some(CloseAction::Cancel); }
                         if ui.button("最小化到托盘").clicked() { return Some(CloseAction::Minimize); }
-                        if theme::primary_button(ui, "退出程序", p).clicked() { return Some(CloseAction::Exit); }
+                        if ui.button("退出程序").clicked() { return Some(CloseAction::Exit); }
                         None
                     }).inner
                 }).inner
@@ -2819,6 +3168,158 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_condition_shortcut_applies_focused_editor() {
+        let ctx = egui::Context::default();
+        let mut app = VnaEguiApp::new_with_context(&ctx, Options {
+            product: Product::Test, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None,
+            smoke_ms: None, report: None, window_size: None,
+        }, Instant::now());
+        app.test_left_mode = TestLeftMode::Condition;
+        app.notes_draft = "条件草稿".into();
+        let modifiers = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let save = egui::Event::Key {
+            key: egui::Key::S, physical_key: Some(egui::Key::S),
+            pressed: true, repeat: false, modifiers,
+        };
+        let input = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.))),
+            events, modifiers, ..Default::default()
+        };
+        let paint = |app: &mut VnaEguiApp, events| ctx.run(input(events), |ctx| {
+            egui::SidePanel::left("test_condition_panel").exact_width(280.).show(ctx, |ui| {
+                app.render_acquisition_inspector(ui, Palette::of(false));
+            });
+        });
+        let first = paint(&mut app, vec![]);
+        let position = |label| first.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos + text.galley.size() / 2.),
+            _ => None,
+        });
+        assert!(position("readme.txt 编辑").is_some());
+        assert!(position("刷新 readme").is_some());
+        let editor = position("条件草稿").unwrap();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: editor, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        paint(&mut app, vec![egui::Event::PointerMoved(editor), click(true)]);
+        paint(&mut app, vec![click(false)]);
+        paint(&mut app, vec![save]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if app.runtime.snapshot().notes == "条件草稿" { break; }
+            assert!(Instant::now() < deadline, "focused Ctrl+S did not apply condition notes");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn reopening_condition_panel_reloads_readme_from_disk() {
+        let directory = std::env::temp_dir().join(format!("vna-condition-reopen-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let readme = directory.join("readme.txt");
+        std::fs::write(&readme, "006: first\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = VnaEguiApp::new_with_context(&ctx, Options {
+            product: Product::Test, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None,
+            smoke_ms: None, report: None, window_size: None,
+        }, Instant::now());
+        app.snapshot.source_path = Some(directory.join("006.vna"));
+        let paint = |app: &mut VnaEguiApp, events| ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.))),
+            events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.render_test_toolbar(ui, Palette::of(false)));
+        });
+        let first = paint(&mut app, vec![]);
+        let button = first.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "工况" => Some(text.pos + text.galley.size() / 2.),
+            _ => None,
+        }).unwrap();
+        let toggle = |app: &mut VnaEguiApp| {
+            let click = |pressed| egui::Event::PointerButton {
+                pos: button, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            paint(app, vec![egui::Event::PointerMoved(button), click(true)]);
+            paint(app, vec![click(false)]);
+        };
+        toggle(&mut app);
+        assert!(app.show_inspector);
+        assert_eq!(app.notes_draft, "first");
+        toggle(&mut app);
+        assert!(!app.show_inspector);
+        std::fs::write(&readme, "006: changed outside the app\n").unwrap();
+        toggle(&mut app);
+        assert!(app.show_inspector);
+        assert_eq!(app.notes_draft, "changed outside the app");
+        assert_eq!(app.condition_readme.as_ref().unwrap().2, "006: changed outside the app\n");
+        std::fs::remove_file(readme).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn delete_in_workspace_preserves_displayed_data_until_a_real_replot() {
+        let directory = std::env::temp_dir().join(format!("vna-delete-redraw-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let sample = directory.join("input.json");
+        let data = vna_core::Dataset {
+            title: "Source".into(), sample_rate: 1024., channel_names: vec!["ai0".into()],
+            values: vec![(0..256).map(|n| (f64::from(n) * 0.2).sin()).collect()],
+            units: vec!["V".into()], metadata: Default::default(),
+        };
+        std::fs::write(&sample, serde_json::to_vec(&data).unwrap()).unwrap();
+        for (case, (deleted_indices, expected)) in [
+            (vec![0], "2/2/1/1"),
+            (vec![1], "2/2/1/1"),
+            (vec![0, 1], "2/2/0/2"),
+        ].into_iter().enumerate() {
+            let ctx = egui::Context::default();
+            let mut app = VnaEguiApp::new_with_context(&ctx, Options {
+                product: Product::Analysis, startup_path: None, workspace_path: None,
+                startup_measurement_stdin: false, startup_acquisition: None,
+                smoke_ms: None, report: None, window_size: None,
+            }, Instant::now());
+            let wait_for_datasets = |app: &mut VnaEguiApp, count| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    app.sync_snapshot();
+                    if !app.snapshot.busy && app.snapshot.datasets.len() == count { return; }
+                    assert!(Instant::now() < deadline, "{}: {:?}", app.snapshot.status, app.snapshot.error);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            app.load_user_paths(vec![sample.clone(), sample.clone()]);
+            wait_for_datasets(&mut app, 2);
+            let keys = app.snapshot.datasets.iter().map(|entry| AnalysisChannelKey {
+                dataset: entry.id, channel: entry.archived_channels()[0].clone(),
+            }).collect::<Vec<_>>();
+            app.analysis_selection.restore(Some(keys));
+            app.plot_selected_analysis_channels();
+            let count = |app: &mut VnaEguiApp| {
+                let mut bytes = Vec::new();
+                app.upper.write_csv(&app.snapshot, PlotSlot::Upper, &app.visible_channels, app.dark, &mut bytes).unwrap();
+                csv::Reader::from_reader(bytes.as_slice()).headers().unwrap().len() / 2
+            };
+            let before = count(&mut app);
+            app.page = NavPage::Workspace;
+            let datasets = deleted_indices.iter().map(|&index| app.snapshot.datasets[index].id).collect();
+            app.runtime.request(Request::DeleteAnalysisSources { datasets, tables: Vec::new() });
+            wait_for_datasets(&mut app, 2 - deleted_indices.len());
+            app.page = NavPage::MainPlots;
+            let retained = count(&mut app);
+            let remaining = app.analysis_selection.keys.as_ref().map_or(0, Vec::len);
+            app.plot_selected_analysis_channels();
+            let after = count(&mut app);
+            let observed = format!("{before}/{retained}/{remaining}/{after}");
+            assert_eq!(observed, expected);
+            println!("delete_redraw({case})={observed}");
+        }
+        std::fs::remove_file(sample).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
     fn analysis_channel_selection_combines_two_sources_and_reopens_without_the_original_files() {
         fn wait_for(app: &mut VnaEguiApp, ready: impl Fn(&Snapshot) -> bool) {
             let deadline = Instant::now() + Duration::from_secs(8);
@@ -2850,7 +3351,8 @@ mod tests {
                     (0..256).map(|n| (0.2 * n as f64).sin() * (index + channel) as f64).collect()
                 }).collect(),
                 units: vec!["V".into(), "V".into()],
-                metadata: Default::default(),
+                metadata: (index == 1).then(|| ("notes".into(), serde_json::json!("第二工况")))
+                    .into_iter().collect(),
             };
             std::fs::write(path, serde_json::to_vec(&data).unwrap()).unwrap();
         }
@@ -2862,7 +3364,14 @@ mod tests {
         assert_eq!(rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(),
             ["before.json+ch1", "before.json+ch2", "after.json+ch1", "after.json+ch2"]);
 
+        let preview = app.analysis_readme().unwrap();
+        assert!(preview.has_preview());
+        assert_eq!(preview.text(), "第二工况");
         app.analysis_selection.click(&rows, 0, egui::Modifiers::NONE, &[]);
+        assert!(!app.analysis_readme().unwrap().has_preview());
+        app.show_readme_panel = true;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.render_inspector(ctx, Palette::of(false)));
+        assert!(!app.show_readme_panel);
         app.analysis_selection.click(&rows, 2, egui::Modifiers::SHIFT, &[]);
         assert_eq!(app.analysis_selection.keys.as_ref().unwrap().len(), 3);
         app.analysis_selection.click(&rows, 1, egui::Modifiers::COMMAND, &[]);
@@ -3289,7 +3798,13 @@ mod tests {
             paint(app, vec![])
         };
         let initial = paint(&mut app, vec![]);
+        let folder_button = locate(&initial, "加载文件夹").unwrap();
+        assert!((folder_button.y - locate(&initial, "加载文件").unwrap().y).abs() < 1.);
+        let readme_button = locate(&initial, "查看 readme").unwrap();
+        assert!((readme_button.y - locate(&initial, "刷新").unwrap().y).abs() < 1.);
         let header = locate(&initial, "[+] 主处理").unwrap();
+        let range = locate(&initial, "起始时间").unwrap();
+        assert!(range.y > header.y && range.y < 520.);
         assert!(locate(&initial, "更多参数与 IDE 标定").is_none());
         let menu = click(&mut app, header, egui::PointerButton::Secondary);
         let advanced = locate(&menu, "更多参数与 IDE 标定").unwrap();
@@ -3416,7 +3931,35 @@ mod tests {
     }
 
     #[test]
-    fn test_window_close_prompts_and_escape_preserves_the_session() {
+    fn analysis_project_does_not_restore_cursors_invalidated_before_a_redraw() {
+        let ctx = egui::Context::default();
+        let startup = Options {
+            product: Product::Analysis, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+            report: None, window_size: None,
+        };
+        let mut app = VnaEguiApp::new_with_context(&ctx, startup, Instant::now());
+        app.upper.restore_cursor(Some(0.25));
+        app.lower.restore_cursor(Some(42.));
+        let initial = app.current_display();
+        assert_eq!(initial.views.each_ref().map(|view| view.cursor), [Some(0.25), Some(42.)]);
+
+        app.analysis_plot_mode.restore_tracking(false);
+        let disabled = app.current_display();
+        assert!(disabled.views.iter().all(|view| !view.tracking && view.cursor.is_none()));
+        app.analysis_plot_mode.restore_tracking(true);
+        assert!(app.third.sync_analysis_interaction());
+        app.third.restore_cursor(Some(36.));
+        let saved = app.current_display();
+        assert!(saved.views.iter().all(|view| view.tracking && view.cursor.is_none()));
+
+        let json = serde_json::to_vec(&saved).unwrap();
+        app.apply_display(&serde_json::from_slice(&json).unwrap(), true);
+        assert_eq!([app.upper.cursor, app.lower.cursor, app.third.cursor], [None, None, Some(36.)]);
+    }
+
+    #[test]
+    fn test_window_close_defaults_to_cancel_and_preserves_the_session() {
         let ctx = egui::Context::default();
         let startup = Options {
             product: Product::Test, startup_path: None, workspace_path: None,
@@ -3426,20 +3969,58 @@ mod tests {
         let mut app = VnaEguiApp::new_with_context(&ctx, startup, Instant::now());
         let mut close = egui::RawInput::default();
         close.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
-        let output = ctx.run(close, |ctx| app.handle_close_request(ctx));
+        let output = ctx.run(close, |ctx| {
+            assert!(app.handle_close_request(ctx));
+            assert_eq!(close_dialog(ctx, Palette::of(false), true), None);
+        });
         assert!(app.close_prompt && !app.closing);
         assert!(output.viewport_output[&egui::ViewportId::ROOT].commands
             .contains(&egui::ViewportCommand::CancelClose));
-        let escape = egui::Event::Key {
-            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let _ = ctx.run(egui::RawInput { events: vec![escape], ..Default::default() }, |ctx| {
-            assert_eq!(close_dialog(ctx, Palette::of(false)), Some(CloseAction::Cancel));
-        });
+        for key in [egui::Key::Enter, egui::Key::Escape] {
+            let event = egui::Event::Key {
+                key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+            };
+            let input = egui::RawInput { events: vec![event], ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                assert_eq!(close_dialog(ctx, Palette::of(false), false), Some(CloseAction::Cancel));
+            });
+        }
         assert!(!app.closing);
         app.begin_close();
         assert!(!app.close_prompt && app.closing);
+    }
+
+    #[test]
+    fn passive_hardware_detection_defers_application_until_channel_popup_closes() {
+        let ctx = egui::Context::default();
+        let startup = Options {
+            product: Product::Test, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+            report: None, window_size: Some((960, 600)),
+        };
+        let mut app = VnaEguiApp::new_with_context(&ctx, startup, Instant::now());
+        let mut detection = crate::device_choice::Detection::load();
+        detection.enabled = true;
+        detection.next_probe = Instant::now() + Duration::from_secs(60);
+        app.device_detection = Some(detection);
+        app.snapshot.detected_hardware = Some(Arc::from([]));
+        let popup = egui::Id::new("channel_coupling_combo");
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.memory_mut(|memory| memory.open_popup(popup));
+            app.refresh_hardware_detection(ctx);
+            assert!(app.can_start_with_device());
+            assert!(app.device_detection.as_ref().unwrap().last_applied.is_none());
+            assert!(ctx.memory(|memory| memory.is_popup_open(popup)));
+        });
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.memory_mut(|memory| memory.close_popup());
+            app.refresh_hardware_detection(ctx);
+            assert!(!app.can_start_with_device());
+            assert!(app.device_detection.as_ref().unwrap().last_applied.is_some());
+        });
+        app.device_detection.as_mut().unwrap().enabled = false;
+        assert!(app.can_start_with_device());
     }
 
     #[test]
@@ -3460,6 +4041,9 @@ mod tests {
         };
         let mut app = VnaEguiApp::new_with_context(&ctx, startup, Instant::now());
         app.backend_index = BACKENDS.iter().position(|(backend, _)| *backend == "usb").unwrap();
+        let profile = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../profiles/USB2404_DASP_modes.json");
+        app.channel_hardware.refresh("usb", Some(&profile)).unwrap();
         app.snapshot.backend = "usb".into();
         app.snapshot.running = true;
         app.session_draft.ai_channels[0].coupling = "dc".into();
@@ -3483,9 +4067,9 @@ mod tests {
         };
         paint(&mut app, vec![]);
         let shapes = paint(&mut app, vec![]);
-        let coupling = find_text(&shapes, "dc").expect("expected coupling control");
+        let coupling = find_text(&shapes, "DC").expect("expected coupling control");
         let shapes = click(&mut app, coupling);
-        assert!(find_text(&shapes, "bias").is_none());
+        assert!(find_text(&shapes, "IEPE").is_none());
         let range = find_text(&shapes, "10 V").expect("expected full-scale control");
         let shapes = click(&mut app, range);
         let option = find_text(&shapes, "1.25 V").expect("range menu should open during USB acquisition");
@@ -3537,13 +4121,16 @@ mod tests {
             }
         }
         let p = Palette::of(false);
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0))),
-            ..Default::default()
-        };
-        let mut content_rect = egui::Rect::NOTHING;
-        for _ in 0..4 {
-            let _ = ctx.run(input.clone(), |ctx| {
+        let draw = |app: &mut VnaEguiApp, events| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(2.);
+            let mut divider_id = egui::Id::NULL;
+            let mut content_rect = egui::Rect::NOTHING;
+            let _ = ctx.run(input, |ctx| {
                 app.render_top_bar(ctx, p);
                 app.render_bottom_bar(ctx, p);
                 app.render_inspector(ctx, p);
@@ -3552,26 +4139,35 @@ mod tests {
                     .show(ctx, |ui| {
                         app.render_test_toolbar(ui, p);
                         ui.add_space(4.0);
-                        let avail = ui.available_height();
-                        let each = (avail - 8.0) * 0.5;
-                        let vis = vec![true; app.snapshot.channels.len()];
-                        plot::render_plot_panel_with_axis_strip(
-                            ui, &mut app.upper, &app.snapshot, PlotSlot::Upper, &vis, p, each, None, &mut app.status_toast,
-                        );
-                        ui.add_space(8.0);
-                        plot::render_plot_panel_with_axis_strip(
-                            ui, &mut app.lower, &app.snapshot, PlotSlot::Lower, &vis, p, each, None, &mut app.status_toast,
-                        );
+                        divider_id = ui.make_persistent_id("acquisition-plot-divider");
+                        app.render_main_plots(ui, p);
                         ui.min_rect()
                     });
                 content_rect = panel.inner;
             });
+            assert!(
+                ctx.screen_rect().expand(1.0).contains_rect(content_rect),
+                "PythonVNATest 960x600 overflow: content_rect={:?}, screen={:?}",
+                content_rect, ctx.screen_rect()
+            );
+            ctx.read_response(divider_id).expect("acquisition plot divider").rect
+        };
+        for _ in 0..3 {
+            draw(&mut app, vec![]);
         }
-        assert!(
-            ctx.screen_rect().expand(1.0).contains_rect(content_rect),
-            "PythonVNATest 960x600 overflow: content_rect={:?}, screen={:?}",
-            content_rect, ctx.screen_rect()
-        );
+        let before = draw(&mut app, vec![]);
+        let start = before.center();
+        let end = start + egui::vec2(0., 42.);
+        let event = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut app, vec![egui::Event::PointerMoved(start), event(start, true)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(end)]);
+        draw(&mut app, vec![event(end, false)]);
+        let after = draw(&mut app, vec![]);
+        assert!(after.center().y > before.center().y + 30.);
+        assert!(app.upper.cursor.is_none() && app.lower.cursor.is_none());
+        assert!(app.upper.history.previous.is_empty() && app.lower.history.previous.is_empty());
     }
 }
 
@@ -3586,7 +4182,14 @@ impl eframe::App for VnaEguiApp {
 
         let working = self.snapshot.running || self.snapshot.busy;
         ctx.request_repaint_after(Duration::from_millis(if working { 33 } else { 100 }));
-        self.handle_close_request(ctx);
+        let close_prompt_opened = self.handle_close_request(ctx);
+        if !self.closing {
+            self.refresh_hardware_detection(ctx);
+            if self.product == Product::Test && !working {
+                self.refresh_channel_hardware();
+            }
+            self.update_acquisition_title(ctx);
+        }
 
         self.render_nav_rail(ctx, p);
         self.render_top_bar(ctx, p);
@@ -3635,20 +4238,15 @@ impl eframe::App for VnaEguiApp {
                     match active_tab {
                         AnalysisTab::MainPlots => self.render_main_plots(ui, p),
                         AnalysisTab::Foundation => {
-                            self.foundation_state.set_interaction_mode(self.upper.interaction_mode());
                             egui::ScrollArea::vertical().show(ui, |ui| {
                                 foundation_view::render(ui, &mut self.foundation_state, &self.snapshot, &self.runtime, p,
                                     self.analysis_hold_plots, &mut self.status_toast);
                             });
-                            let mode = self.foundation_state.interaction_mode();
-                            for panel in [&mut self.upper, &mut self.lower, &mut self.third] {
-                                panel.set_interaction_mode(mode);
-                            }
                         }
                     }
                 }
                 NavPage::Workspace => {
-                    let options_before = self.analysis_opts.clone();
+                    self.workspace_state.set_analysis_options(&self.workspace_analysis_opts);
                     let mut filter_message = None;
                     let settings = self.mimo_dataset_psd_settings();
                     let display = vna_ui::mimo_display::MimoDisplay {
@@ -3665,19 +4263,18 @@ impl eframe::App for VnaEguiApp {
                             &mut self.status_toast,
                             &mut self.mimo_state,
                             display,
-                            |ui| {
-                                self.time_window_edit.render(ui, self.snapshot.dataset.as_deref(),
-                                    &mut self.analysis_opts, working, &mut filter_message);
-                                analysis_view::render_time_filter(ui, &mut self.analysis_opts, working);
+                            |ui, state| {
+                                self.workspace_time_window_edit.render(ui, self.snapshot.dataset.as_deref(),
+                                    &mut self.workspace_analysis_opts, working, &mut filter_message);
+                                analysis_view::render_time_filter(ui, &mut self.workspace_analysis_opts, working);
+                                state.set_analysis_options(&self.workspace_analysis_opts);
                             },
                         );
                     });
                     if let Some(message) = filter_message {
                         self.status_toast = Some(message);
                     }
-                    if options_before != self.analysis_opts && !matches!(self.analysis_redraw, Some(AnalysisRedraw::Immediate)) {
-                        self.analysis_redraw = Some(AnalysisRedraw::AfterEdit(now + Duration::from_millis(180)));
-                    }
+                    let settings = self.mimo_dataset_psd_settings();
                     mimo_view::render_dialog(ctx, &mut self.mimo_state, &self.snapshot, &self.runtime, p, settings);
                 }
                 NavPage::Modal => {
@@ -3722,6 +4319,7 @@ impl eframe::App for VnaEguiApp {
                             &mut self.acq_state,
                             &mut self.session_draft,
                             backend_id,
+                            &self.channel_hardware,
                             &self.device_text,
                             &self.snapshot,
                             &self.runtime,
@@ -3762,9 +4360,8 @@ impl eframe::App for VnaEguiApp {
         }
         self.foundation_state.render_detached(ctx, p, &mut self.status_toast);
         self.mimo_state.render_detached(ctx, p, &mut self.status_toast);
-        self.handle_dropped_files(ctx);
-        self.render_readme_editor(ctx);
-        self.render_device_dialog(ctx, p);
+        if self.device_dialog.is_none() { self.handle_dropped_files(ctx); }
+        self.render_device_dialog(ctx);
         self.render_acquisition_setup(ctx, p);
         if let Some(session) = self.acq_state.render_dasp_dialog(ctx, &self.session_draft, !working, p, &mut self.status_toast) {
             self.apply_acquisition_session(session);
@@ -3772,13 +4369,24 @@ impl eframe::App for VnaEguiApp {
         if self.quality_dialog.as_ref().is_some_and(|dialog| !dialog.render(ctx, &mut self.status_toast)) {
             self.quality_dialog = None;
         }
-        self.render_close_prompt(ctx, frame, p);
+        self.render_close_prompt(ctx, frame, p, close_prompt_opened);
+        if self.product == Product::Analysis {
+            if let Some(report) = self.batch_progress.visible_report(
+                self.snapshot.derivation_report.as_deref(), now,
+            ) {
+                if workspace_view::batch_progress_dialog(ctx, report, p) {
+                    self.status_toast = None;
+                    self.runtime.request(Request::CancelDerivationBatch);
+                }
+            }
+        }
         let first_frame = self.frames_painted == 0;
         self.frames_painted += 1;
         self.first_frame_ms.get_or_insert_with(|| self.entered.elapsed().as_secs_f64() * 1000.0);
         self.content_rect = panel.inner;
-        if self.startup_default_pending {
+        if self.startup_default_pending && !self.closing {
             self.startup_default_pending = false;
+            self.device_detection = Some(crate::device_choice::Detection::load());
             if let Ok(directory) = acquisition_defaults::directory() {
                 self.runtime.request(Request::LoadAcquisitionDefault { directory, backend: None, quiet: true });
             }
@@ -3787,7 +4395,7 @@ impl eframe::App for VnaEguiApp {
             self.write_report(ctx);
         }
         self.last_session_rev = self.snapshot.revision;
-        if self.closing && !working {
+        if self.closing && self.runtime.shutdown_finished() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }

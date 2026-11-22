@@ -1,5 +1,6 @@
 """Cross-read modal archives without invoking Python from shipping binaries."""
 import argparse
+from copy import deepcopy
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ import tempfile
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from python_vna.analysis_data import AnalysisDataset, AnalysisSeries
+from python_vna.analysis_data import AnalysisDataset, AnalysisSeries, load_analysis_path
 from python_vna.diagnostic.modal_candidates import CandidateSettings, prepare_candidate_input, search_modal_candidates
 from python_vna.diagnostic.modal_identification import (
     FRFMeasurement, ModalSettings, fit_local_preview, identify_modes, prepare_modal_input,
@@ -48,7 +49,7 @@ def main():
             },
             "identification": {"schema_version": 1, "files": {}, "controls": {},
                 "driver": "P0", "direction": 0, "force_confirm": True, "driver_confirm": True,
-                "stale": False, "result": identified},
+                "selected_result": 0, "stale": False, "result": identified},
         }
         source = root/"旧版模态.vnamodal"
         save_modal_session(source, state)
@@ -83,6 +84,7 @@ def main():
             }
             assert document["preview_views"][native_key] == expected_camera
         assert document["preview_views"]["mode_selected"]
+        assert document["preview_views"]["current_result_row"] == 0
         assert document["preview_views"]["playback"] == {
             "gain": 7.5, "gif_frames": 48, "phase_turns": .25, "animate": False, "original": True,
         }
@@ -96,6 +98,45 @@ def main():
         assert reloaded == document
         print("Native archive exact document/camera/result roundtrip passed.", flush=True)
         loaded = load_modal_session(target)
+        assert loaded["identification"]["selected_result"] == 0
+        legacy_result = loaded["identification"]["result"]
+        assert legacy_result["historical"]
+        for field in ("frequency_hz", "measured", "reconstructed", "residual_coefficients",
+                      "channel_errors", "automac"):
+            np.testing.assert_allclose(legacy_result[field], identified[field], rtol=1e-6, atol=1e-10)
+        for actual, expected in zip(legacy_result["modes"], identified["modes"], strict=True):
+            np.testing.assert_allclose(actual["shape"], expected["shape"], rtol=1e-6, atol=1e-10)
+            np.testing.assert_allclose(actual["coefficients"], expected["coefficients"], rtol=1e-6, atol=1e-10)
+            assert actual["mass_kg"] is None
+        assert all(not pole["stable"] and pole["stable_count"] == 0 for pole in legacy_result["poles"])
+        from PySide6 import QtWidgets
+        from python_vna.diagnostic.pages import ModalShapePage
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        page = ModalShapePage()
+        page.import_session(target)
+        assert page.modal_result_table.rowCount() == 1 and page.modal_result_table.currentRow() == 0
+        assert page.modal_mac_table.rowCount() == 1 and page.last_mode["identified"]
+        plotted = {item.name() for item in page.modal_fit_plot.listDataItems()}
+        assert {"实测", "重构"} <= plotted, plotted
+        assert page.modal_pole_table.rowCount() == len(legacy_result["poles"])
+        assert page._identification_stale and not page.modal_export_result_button.isEnabled()
+        page.close()
+        app.processEvents()
+        print("Original Python window restored the Rust result table, complex mode and fit checks.", flush=True)
+
+        empty = deepcopy(document)
+        empty_result = empty["identified"]["result"]
+        empty_result.update(modes=[], automac=[], reconstructed=None, channel_errors=None,
+                            residual_coefficients=None)
+        empty_source = root / "empty-result.json"
+        empty_source.write_text(json.dumps(empty, ensure_ascii=False), encoding="utf-8")
+        empty_target = root / "空识别结果.vnamodal"
+        run("--modal-session-save", empty_source, "--output", empty_target)
+        empty_result = load_modal_session(empty_target)["identification"]["result"]
+        assert empty_result["automac"].shape == (0, 0) and not empty_result["modes"]
+        assert empty_result["reconstructed"] is None and empty_result["poles"]
+        print("An identification with no accepted mode retains its pole diagnostics in Python.", flush=True)
         assert loaded["lines"] == line_rows
         assert loaded["preview_tab"] == 1
         assert loaded["phase_index"] == 12
@@ -337,9 +378,6 @@ def main():
         print("One embedded source retains both FRFs, the missing axis and a missing-file mapping.", flush=True)
 
         # Switch to a reference never used by the saved mapping, with no original file.
-        from PySide6 import QtWidgets
-        from python_vna.diagnostic.pages import ModalShapePage
-
         offline = root / "原始文件未复制.vna"
         restored_file.path = offline
         restored_file.series.append(AnalysisSeries(
@@ -376,7 +414,6 @@ def main():
         assert exported["active_frequency"] == 10.5 and exported["controls"]["frequency_edit"] == 15.
         np.testing.assert_allclose(exported["datasets"][0].frf["ai4->ai1"], alternate)
         np.testing.assert_allclose(exported["datasets"][0].coherence["ai4->ai1"], .83)
-        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         page = ModalShapePage()
         page.import_session(native_pair)
         assert page.candidate_list.count() == 3
@@ -561,6 +598,64 @@ def main():
         app.processEvents()
         print("Embedded samples, density convention, raw spectra and condition notes survive Rust re-export.", flush=True)
 
+        transfer_text = root / "Hxysv00014 - 中文_Z.txt"
+        coherence_text = root / "Cxysv00014 - 中文_Z.txt"
+        for path, heading, columns, rows in (
+            (transfer_text, "H1, 2", "\tPhase", "0\t0.1\t0\n40\t0.2\t90\n80\t0.4\t-45\n"),
+            (coherence_text, "C1, 2", "", "0\t0.9\n40\t0.8\n80\t0.7\n"),
+        ):
+            units = "g / N\t" if columns else ""
+            path.write_text(
+                "Data written for 1 signals in a group signal\n"
+                "Ref Chan:Resp Chan\t0-Z:0-Z\nChannel Names\tI1 : I2\nChannel Comments\t\n\n"
+                f"\t{heading}\nFrequency\tMag{columns}\n\tRatio\n\nUnits:\nHz\t{units}\n{rows}",
+                encoding="utf-8",
+            )
+        external = load_analysis_path(transfer_text, fs_hint=200.)
+        assert external.metadata["source"] == "floor_response_transfer_ascii"
+        assert external.frf.keys() == external.coherence.keys() == {"ai0->ai1"}
+        external.frequency_hz = external.frequency_hz.astype(">f2")
+        external.frf["ai0->ai1"] = external.frf["ai0->ai1"].astype(">c8")
+        external.coherence["ai0->ai1"] = external.coherence["ai0->ai1"].astype("<f2")
+        assert external.sample_rate == 0. and external.time_s is None
+        store = AnalysisDataStore()
+        store.datasets.append(external)
+        page = ModalShapePage(data_store=store)
+        page.sync_from_data_store()
+        assert page.file_list.count() == 1
+        page._insert_point_row([True, "外部传函", transfer_text.name, "2", "", "", "1", "1", "1",
+                                "1", "0", "0"])
+        page.frequency_edit.setValue(40.)
+        expected_shape = page.extract_mode()
+        assert expected_shape["actual_frequency"] == 40.
+        external_point = expected_shape["labels"].index("外部传函")
+        assert abs(expected_shape["disp_complex"][external_point, 1]) > 0.
+        external_input = root / "文本传函-Python.vnamodal"
+        external_output = root / "文本传函-Rust.vnamodal"
+        page.export_session(external_input)
+        page.close()
+        transfer_text.unlink()
+        coherence_text.unlink()
+        run("--modal-session-save", external_input, "--output", external_output)
+        restored = load_modal_session(external_output)["datasets"][0]
+        assert restored.path == external.path and restored.metadata == external.metadata
+        assert restored.sample_rate == 0. and restored.time_s is None and not restored.channels
+        assert [replace(series, dataset_id=external.id) for series in restored.series] == external.series
+        np.testing.assert_array_equal(restored.frequency_hz, external.frequency_hz)
+        for key in ("frf", "coherence"):
+            after, before = getattr(restored, key), getattr(external, key)
+            assert after.keys() == before.keys()
+            for channel, values in before.items():
+                np.testing.assert_array_equal(after[channel], values)
+        page = ModalShapePage()
+        page.import_session(external_output)
+        restored_shape = page.extract_mode()
+        assert restored_shape["actual_frequency"] == 40.
+        np.testing.assert_allclose(restored_shape["disp_complex"], expected_shape["disp_complex"])
+        page.close()
+        app.processEvents()
+        print("Imported text FRF, coherence and narrow numeric arrays round-trip without the source files.", flush=True)
+
         before = target.read_bytes()
         if args.fixture_directory:
             args.fixture_directory.mkdir(parents=True, exist_ok=True)
@@ -571,13 +666,14 @@ def main():
             (args.fixture_directory/"native-autospectrum.vnamodal").write_bytes(native_spectrum.read_bytes())
             (args.fixture_directory/"native-mixed-spectra.vnamodal").write_bytes(native_mixed.read_bytes())
             (args.fixture_directory/"native-embedded-data.vnamodal").write_bytes(embedded_output.read_bytes())
+            (args.fixture_directory/"native-external-transfer.vnamodal").write_bytes(external_output.read_bytes())
         document["identified"]["result"]["modes"][0]["shape"] = []
         native_json.write_text(json.dumps(document), encoding="utf-8")
         result = subprocess.run([str(checker), "--modal-session-save", str(native_json),
             "--output", str(target), "--no-dialog"], capture_output=True, timeout=30)
         assert result.returncode != 0 and target.read_bytes() == before
         print("Corrupt result rejection and preservation of existing archive passed.", flush=True)
-    print("18 modal session interoperability checks passed.")
+    print("21 modal session interoperability checks passed.")
 
 
 if __name__ == "__main__":

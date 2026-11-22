@@ -18,6 +18,8 @@ fn main() {
         ("VIanalysis", "vianalysis_icon.ico"),
     ] {
         println!("cargo:rustc-link-arg-bin={binary}=/SUBSYSTEM:WINDOWS,6.01");
+        // Debug egui frames can exceed the default 1 MiB thread stack.
+        println!("cargo:rustc-link-arg-bin={binary}=/STACK:4194304");
         let icon = repository.join("assets").join(icon);
         println!("cargo:rerun-if-changed={}", icon.display());
         let resource = output.join(format!("{binary}.rc"));

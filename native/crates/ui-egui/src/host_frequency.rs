@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use vna_core::{traces::TraceKind, workspace::CurveData};
+use vna_core::workspace::CurveData;
 use vna_formats::external_import::{Imported, Kind};
 use vna_ui::runtime::Snapshot;
 
@@ -231,7 +231,7 @@ impl Default for View {
             closed: BTreeMap::new(),
             pending: false,
             replace: false,
-            panel: PlotPanelState::new("host-frequency", "频率响应", TraceKind::Frf),
+            panel: PlotPanelState::host_frequency(),
             preferred: Vec::new(),
             available: Vec::new(),
             channels: Selection::default(),
@@ -308,7 +308,8 @@ impl View {
     }
 
     pub fn clear_plot(&mut self) {
-        self.panel = PlotPanelState::new("host-frequency", "频率响应", TraceKind::Frf);
+        self.panel = PlotPanelState::host_frequency();
+        self.panel.labels.title = Some(String::new());
         self.sources.clear();
     }
 

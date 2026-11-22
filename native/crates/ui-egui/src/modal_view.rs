@@ -1,5 +1,4 @@
 use crate::{
-    batch_targets::Selection,
     dialogs,
     modal_line_table::{self, LineTable},
     plot::format_eng,
@@ -52,6 +51,7 @@ mod camera;
 mod camera_motion;
 #[path = "modal_result_table.rs"]
 mod result_table;
+use crate::table_selection as result_selection;
 #[path = "modal_preview_fit.rs"]
 mod preview_fit;
 use peak_rules::{frequencies_match, merge_frequency_candidates};
@@ -107,7 +107,7 @@ pub struct ModalViewState {
     identification: IdentificationControls,
     identify_panel: identify_controls::Panel,
     selected_mode: Option<usize>,
-    result_rows: Selection<usize>,
+    result_rows: result_selection::Selection,
     pub selected_pole_indices: BTreeSet<usize>,
     pub left_tab: ModalLeftTab,
     pub freq_tab_results: bool,
@@ -166,7 +166,7 @@ impl Default for ModalViewState {
             identification: IdentificationControls::default(),
             identify_panel: identify_controls::Panel::default(),
             selected_mode: None,
-            result_rows: Selection::default(),
+            result_rows: result_selection::Selection::default(),
             selected_pole_indices: BTreeSet::new(),
             left_tab: ModalLeftTab::Control,
             freq_tab_results: false,
@@ -880,7 +880,9 @@ impl ModalViewState {
                 self.selected_pole_indices = default_pole_selection(result);
                 if !self.fit_stale {
                     self.freq_tab_results = true;
-                    self.right_top_tab = ModalVisualTab::Stability;
+                    if result.modes.is_empty() {
+                        self.right_top_tab = ModalVisualTab::Stability;
+                    }
                 }
                 self.select_mode_shape(snapshot, 0);
             } else if matches!(self.preview_result, Some(PreviewResult::Fitted(_))) {
@@ -936,15 +938,15 @@ impl ModalViewState {
     fn reset_result_rows(&mut self, snapshot: &Snapshot) {
         let selected = self.selected_mode.filter(|&index| {
             snapshot.modal_result.as_ref().is_some_and(|result| index < result.modes.len())
-        }).into_iter().collect();
-        self.result_rows.replace(selected);
+        });
+        self.result_rows.reset(selected);
     }
 
-    fn click_result_row(&mut self, snapshot: &Snapshot, index: usize, control: bool, shift: bool) {
+    fn render_result_rows(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, p: Palette) {
         let Some(result) = &snapshot.modal_result else { return };
-        let ordered: Vec<_> = (0..result.modes.len()).collect();
-        self.selected_mode = Some(index);
-        if self.result_rows.click(&ordered, index, control, shift) {
+        let preview_row = result_table::render(ui, &result.modes, &mut self.result_rows, p);
+        self.selected_mode = self.result_rows.current.map(|(row, _)| row);
+        if let Some(index) = preview_row {
             self.select_mode_shape(snapshot, index);
         }
     }
@@ -1174,14 +1176,14 @@ fn render_candidate_indicator(
             };
             Some([frequency.log10(), value])
         }).collect();
-    Plot::new("modal_candidate_indicator")
+    let plot = Plot::new("modal_candidate_indicator")
         .height(height)
         .x_axis_label("频率 (Hz)").y_axis_label("幅值 (dB)")
         .x_axis_formatter(|mark, _, _| format_eng(10_f64.powf(mark.value)))
         .label_formatter(|name, point| format!("{name}\n频率：{} Hz\n幅值：{} dB",
             format_eng(10_f64.powf(point.x)), format_eng(point.y)))
-        .legend(Legend::default().position(Corner::LeftTop))
-        .show(ui, |plot| {
+        .legend(Legend::default().position(Corner::LeftTop));
+    theme::show_plot(ui, plot, |plot| {
             for points in &aggregate.segments {
                 plot.line(Line::new(PlotPoints::new(points.clone())).color(p.accent).name("综合 FRF"));
             }
@@ -1260,12 +1262,12 @@ fn render_stability_diagram(
         .collect();
 
     let mut clicked = None;
-    Plot::new("modal_stability_plot")
+    let plot = Plot::new("modal_stability_plot")
         .height(plot_height)
         .x_axis_label("频率 (Hz)")
         .y_axis_label("模型阶次")
-        .legend(Legend::default().position(Corner::RightTop))
-        .show(ui, |plot_ui| {
+        .legend(Legend::default().position(Corner::RightTop));
+    theme::show_plot(ui, plot, |plot_ui| {
             if !unstable_pts.is_empty() {
                 plot_ui.points(
                     Points::new(PlotPoints::new(unstable_pts))
@@ -1472,7 +1474,7 @@ fn render_reconstruction_plot(
         plot.y_axis_formatter(|mark, _, _| format_eng(10.0_f64.powf(mark.value)))
             .label_formatter(|name, point| format!("{name}\n{} Hz\n{}", format_eng(point.x), format_eng(10.0_f64.powf(point.y))))
     };
-    plot.show(ui, |plot_ui| {
+    theme::show_plot(ui, plot, |plot_ui| {
             for points in measured {
                 plot_ui.line(Line::new(PlotPoints::new(points)).name("实测").color(p.accent).width(1.9));
             }
@@ -1737,10 +1739,7 @@ pub fn render_modal_page(
                                 if res.modes.is_empty() {
                                     ui.label(egui::RichText::new("未识别到满足条件的稳定模态").color(p.muted_text));
                                 } else {
-                                    if let Some(index) = result_table::render(ui, &res.modes, state.result_rows.selected(), p) {
-                                        let modifiers = ui.input(|input| input.modifiers);
-                                        state.click_result_row(snapshot, index, modifiers.ctrl, modifiers.shift);
-                                    }
+                                    state.render_result_rows(ui, snapshot, p);
                                 }
                             } else {
                                 ui.label(egui::RichText::new("尚未运行模态识别，可在「识别设置」页启动联合识别。").size(11.0).color(p.muted_text));
@@ -1750,10 +1749,10 @@ pub fn render_modal_page(
                                 !snapshot.busy && !state.fit_stale && !result.is_historical() && !result.modes.is_empty()
                             });
                             ui.horizontal(|ui| {
-                                if ui.add_enabled(current.is_some() && !state.result_rows.selected().is_empty(),
+                                if ui.add_enabled(current.is_some() && !state.result_rows.selected.is_empty(),
                                     egui::Button::new("删除结果")).clicked() {
                                     if let (Some(expected), Some(request)) = (current, state.active_modal_request()) {
-                                        let rows = state.result_rows.selected().to_vec();
+                                        let rows = state.result_rows.selected.clone();
                                         runtime.request(Request::RemoveModalModes { request, expected: expected.clone(), rows });
                                     }
                                 }
@@ -2089,29 +2088,31 @@ mod tests {
             local_error: 0.02, complexity: 0., coherence: Some(0.8), status: "有效".into(),
             normalization: String::new(), source_order: 8, source_pole_stable: Some(true),
         };
-        let snapshot = Snapshot {
-            modal_result: Some(Arc::new(Identification {
-                fingerprint: "fixture".into(), algorithm: String::new(), settings: ModalSettings::default(),
-                frequency_hz: vec![], measured: vec![], reconstructed: None, channel_errors: None,
-                residual_coefficients: None, modes: (0..5).map(|i| mode(13.25 + f64::from(i))).collect(),
-                automac: vec![], driving_index: 0, warnings: vec![], poles: vec![], diagnostics: vec![],
-                historical: false,
-            })),
-            modal_input: Some(Arc::new(Input {
-                measurements: measurements.clone(), frequency_hz: vec![], receptance: vec![],
-                coherence: vec![], driving_index: 0, settings: ModalSettings::default(),
-                fingerprint: "fixture".into(), warnings: vec![],
-            })),
-            ..Default::default()
-        };
+        let mut snapshot = Snapshot::default();
+        snapshot.modal_result = Some(Arc::new(Identification {
+            fingerprint: "fixture".into(), algorithm: String::new(), settings: ModalSettings::default(),
+            frequency_hz: vec![], measured: vec![], reconstructed: None, channel_errors: None,
+            residual_coefficients: None, modes: (0..5).map(|i| mode(13.25 + f64::from(i))).collect(),
+            automac: vec![], driving_index: 0, warnings: vec![], poles: vec![], diagnostics: vec![],
+            historical: false,
+        }));
+        snapshot.modal_input = Some(Arc::new(Input {
+            measurements: measurements.clone(), frequency_hz: vec![], receptance: vec![],
+            coherence: vec![], driving_index: 0, settings: ModalSettings::default(),
+            fingerprint: "fixture".into(), warnings: vec![],
+        }));
         let mut state = ModalViewState {
             rows: measurements.into_iter().map(|measurement| ModalRow { enabled: true, measurement }).collect(),
             ..Default::default()
         };
         state.sync_from_snapshot(&snapshot);
-        assert_eq!(state.result_rows.selected(), &[0]);
+        assert_eq!(state.result_rows.selected, [0]);
         assert_eq!(state.preview_result, Some(PreviewResult::Fitted(0)));
         assert!(state.showing_skeleton);
+        assert!(state.right_top_tab == ModalVisualTab::Candidates);
+        let scene = state.scene_for_tab(false).unwrap();
+        let positions = scene.shape.positions(0., scene.amplitude).unwrap();
+        assert!((positions[0][0] - 0.45).abs() < 1e-12);
 
         let context = egui::Context::default();
         theme::apply_theme(&context, false);
@@ -2120,10 +2121,7 @@ mod tests {
             context.run(egui::RawInput { screen_rect: Some(screen), events, modifiers, ..Default::default() }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.allocate_ui(egui::vec2(355., 220.), |ui| {
-                        let modes = &snapshot.modal_result.as_ref().unwrap().modes;
-                        if let Some(index) = result_table::render(ui, modes, state.result_rows.selected(), Palette::of(false)) {
-                            state.click_result_row(&snapshot, index, modifiers.ctrl, modifiers.shift);
-                        }
+                        state.render_result_rows(ui, &snapshot, Palette::of(false));
                     });
                 });
             })
@@ -2149,9 +2147,9 @@ mod tests {
         click(&mut state, "15.25", Modifiers::NONE);
         click(&mut state, "17.25", Modifiers::CTRL);
         click(&mut state, "16.25", Modifiers::SHIFT);
-        assert_eq!(state.result_rows.selected().iter().copied().collect::<BTreeSet<_>>(), BTreeSet::from([2, 3, 4]));
+        assert_eq!(state.result_rows.selected, [2, 3, 4]);
         click(&mut state, "16.25", Modifiers::CTRL);
-        assert_eq!(state.result_rows.selected(), &[2, 4]);
+        assert_eq!(state.result_rows.selected, [2, 4]);
         assert_eq!(state.selected_mode, Some(3));
         assert_eq!(state.preview_result, Some(PreviewResult::Fitted(3)));
         assert!(state.showing_skeleton);
@@ -2169,9 +2167,29 @@ mod tests {
         let mut reopened = ModalViewState::default();
         reopened.restore_project(Some(&draft), &snapshot);
         assert_eq!(reopened.selected_mode, Some(1));
-        assert_eq!(reopened.result_rows.selected(), &[1]);
+        assert_eq!(reopened.result_rows.selected, [1]);
         assert_eq!(reopened.preview_result, Some(PreviewResult::Fitted(0)));
         assert!(reopened.showing_skeleton);
+
+        let key = |key, modifiers| Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers,
+        };
+        // A focused table handles consecutive key events in order, including Ctrl navigation.
+        click(&mut state, "14.25", Modifiers::NONE);
+        let _ = paint(&mut state, vec![
+            key(egui::Key::ArrowDown, Modifiers::SHIFT),
+            key(egui::Key::ArrowDown, Modifiers::CTRL),
+        ], Modifiers::CTRL);
+        assert_eq!(state.result_rows.selected, [1, 2]);
+        assert_eq!(state.result_rows.current, Some((3, 1)));
+        assert_eq!(state.preview_result, Some(PreviewResult::Fitted(2)));
+
+        let _ = paint(&mut state, vec![key(egui::Key::A, Modifiers::CTRL)], Modifiers::CTRL);
+        assert_eq!(state.result_rows.selected, [0, 1, 2, 3, 4]);
+        assert_eq!(state.preview_result, Some(PreviewResult::Fitted(3)));
+        let _ = paint(&mut state, vec![key(egui::Key::Home, Modifiers::CTRL)], Modifiers::CTRL);
+        assert_eq!(state.result_rows.current, Some((0, 0)));
+        assert_eq!(state.preview_result, Some(PreviewResult::Fitted(3)));
     }
 
     #[test]

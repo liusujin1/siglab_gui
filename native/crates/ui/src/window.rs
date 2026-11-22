@@ -1014,7 +1014,7 @@ unsafe fn command(app:&mut App,id:usize,notification:usize)->Result<()> {
                 return Ok(());
             }
             let request = if backend == 4 {
-                Request::ProbeNetDaq { device: content(app.control(DEVICE)) }
+                Request::ProbeNetDaq { device: content(app.control(DEVICE)), channels: vec![] }
             } else { Request::Probe };
             app.runtime.request(request);
         }
@@ -1497,7 +1497,8 @@ fn project_display(app:&App)->vna_formats::project::Display{
                 show_vna_spectra:view.show_vna_spectra,vna_reference:view.vna_reference.clone(),
                 annotations:view.annotations.clone(),markers:view.markers.clone(),
                 legacy_window_correction:view.legacy_window_correction, legacy_display_units:view.legacy_display_units,
-                overlays_visible: None, vc_levels: None, interpolation: None, cleared: false, held_curves: Vec::new()}
+                overlays_visible: None, vc_levels: None, interpolation: None,
+                previous_interpolations: None, interpolation_steps: None, cleared: false, held_curves: Vec::new()}
         }),
     }
 }

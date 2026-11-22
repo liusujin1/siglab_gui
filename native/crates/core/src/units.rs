@@ -16,6 +16,10 @@ pub fn canonical(unit:&str)->String{
     unit.to_lowercase().replace(' ',"").replace('²',"^2").replace("**","^")
         .replace('μ',"u").replace('µ',"u")
 }
+pub fn is_dimensionless(unit: &str) -> bool {
+    matches!(unit.trim().to_lowercase().replace(' ', "").as_str(), "" | "1" | "-" | "none" | "无量纲")
+}
+
 pub fn motion(unit:&str)->Option<(i32,f64)>{
     let unit=canonical(unit);
     Some(match unit.trim_matches(['(',')']){

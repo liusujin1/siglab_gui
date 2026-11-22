@@ -1,7 +1,13 @@
 use crate::{ground::RealCurve, workspace::CurveData, Error, Result};
 use num_complex::Complex64;
 use rustfft::FftPlanner;
-use std::f64::consts::TAU;
+use std::{collections::{BTreeMap, BTreeSet}, f64::consts::TAU};
+
+#[path = "display_interpolation.rs"]
+mod display_interpolation;
+pub use display_interpolation::{interpolate_display, suggest_display_grid};
+#[path = "visible_psd_time.rs"]
+pub mod visible_psd_time;
 
 pub const MAX_POINTS: usize = 262_144;
 
@@ -11,6 +17,66 @@ pub enum PlotGrid {
     Frequency { step_hz: f64 },
     TimeStep { step_s: f64, duration_s: f64 },
     TimePoints { count: usize, duration_s: f64 },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct InterpolationDefaults {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frequency_resolution_hz: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_resolution_s: Option<f64>,
+}
+
+impl InterpolationDefaults {
+    pub fn is_empty(&self) -> bool {
+        self.frequency_resolution_hz.is_none() && self.time_resolution_s.is_none()
+    }
+
+    pub fn validate(self) -> Result<()> {
+        if [self.frequency_resolution_hz, self.time_resolution_s].into_iter().flatten()
+            .any(|step| !step.is_finite() || step <= 0.) {
+            return Err(Error::Invalid("配方中的插值步长必须为正数".into()));
+        }
+        Ok(())
+    }
+
+    pub fn step(self, time: bool) -> f64 {
+        if time { self.time_resolution_s.unwrap_or(0.001) }
+        else { self.frequency_resolution_hz.unwrap_or(1.) }
+    }
+
+    pub fn remember(&mut self, grid: PlotGrid) {
+        match grid {
+            PlotGrid::Frequency { step_hz } => self.frequency_resolution_hz = Some(step_hz),
+            PlotGrid::TimeStep { step_s, .. } => self.time_resolution_s = Some(step_s),
+            PlotGrid::TimePoints { count, duration_s } =>
+                self.time_resolution_s = Some(duration_s / (count - 1) as f64),
+        }
+    }
+
+    pub fn restore(&mut self, saved: Self) {
+        self.frequency_resolution_hz = saved.frequency_resolution_hz.or(self.frequency_resolution_hz);
+        self.time_resolution_s = saved.time_resolution_s.or(self.time_resolution_s);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct PlotInterpolation {
+    pub grid: PlotGrid,
+    pub log_y: bool,
+    /// Legacy projects only recorded the grid and applied it to all current curves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve_keys: Option<BTreeSet<String>>,
+    /// PSD synthesis uses the legend label at the time of interpolation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub psd_labels: BTreeMap<String, String>,
+}
+
+impl PlotInterpolation {
+    pub fn applies_to(&self, key: &str) -> bool {
+        self.curve_keys.as_ref().map_or(true, |keys| keys.contains(key))
+    }
 }
 
 impl PlotGrid {
@@ -129,14 +195,36 @@ fn interpolate_grid(data: &CurveData, step: f64, frequency: bool, power: bool,
 }
 
 pub fn synthesize(psd: &RealCurve, sample_rate: f64, count: usize, seed: u64) -> Result<RealCurve> {
-    synthesize_psd(psd, sample_rate, count, seed, false)
+    synthesize_psd(psd, sample_rate, count, seed, false, None)
 }
 
 pub fn resynthesize_time_plot(psd: &RealCurve, sample_rate: f64, count: usize, seed: u64) -> Result<RealCurve> {
-    synthesize_psd(psd, sample_rate, count, seed, true)
+    synthesize_psd(psd, sample_rate, count, seed, true, None)
 }
 
-fn synthesize_psd(psd: &RealCurve, sample_rate: f64, count: usize, seed: u64, time_plot: bool) -> Result<RealCurve> {
+pub fn resynthesize_vc_time_plot(
+    psd: &RealCurve, level: crate::vc::Level, sample_rate: f64, count: usize, seed: u64,
+) -> Result<RealCurve> {
+    synthesize_psd(psd, sample_rate, count, seed, true, Some(level))
+}
+
+fn vc_bin_densities(psd: &RealCurve, level: crate::vc::Level, sample_rate: f64, count: usize) -> Vec<f64> {
+    let spacing = (count as f64 * sample_rate.recip()).recip();
+    let frequencies: Vec<_> = (0..=count / 2).map(|bin| bin as f64 * spacing).collect();
+    let mut density = vec![0.; frequencies.len()];
+    for ([low, high], &value) in level.frequency_cells(&psd.x).into_iter().zip(&psd.y) {
+        let start = frequencies.partition_point(|f| *f < low).max(1);
+        let end = frequencies.partition_point(|f| *f <= high);
+        if start < end {
+            density[start..end].fill(value);
+        }
+    }
+    density
+}
+
+fn synthesize_psd(
+    psd: &RealCurve, sample_rate: f64, count: usize, seed: u64, time_plot: bool, vc_level: Option<crate::vc::Level>,
+) -> Result<RealCurve> {
     psd.validate()?;
     if psd.x.len() < 2 {
         return Err(Error::Invalid("PSD 至少需要两个频点".into()));
@@ -147,24 +235,33 @@ fn synthesize_psd(psd: &RealCurve, sample_rate: f64, count: usize, seed: u64, ti
         || !(2..=MAX_POINTS).contains(&count) || psd.y.iter().any(|&value| value < 0.) {
         return Err(Error::Invalid("请检查 PSD、点数及采样率，最高频率必须在奈奎斯特频率内".into()));
     }
-    let variance: f64 = psd.x.windows(2).zip(psd.y.windows(2))
-        .map(|(f, p)| (f[1] - f[0]) * (0.5 * p[0] + 0.5 * p[1])).sum();
+    let bin_width = sample_rate / count as f64;
+    let density = vc_level.map(|level| vc_bin_densities(psd, level, sample_rate, count));
+    let variance: f64 = if let Some(density) = &density {
+        density.iter().sum::<f64>() * bin_width
+    } else {
+        psd.x.windows(2).zip(psd.y.windows(2))
+            .map(|(f, p)| (f[1] - f[0]) * (0.5 * p[0] + 0.5 * p[1])).sum()
+    };
     if !variance.is_finite() {
         return Err(Error::Invalid("PSD 积分超出数值范围".into()));
     }
     let mut spectrum = vec![Complex64::default(); count];
-    let bin_width = sample_rate / count as f64;
     let mut state = seed;
     let mut fft_variance = 0.;
     // The Python plot synthesizer leaves the last positive-frequency bin empty for odd lengths.
     let last_bin = count / 2 - usize::from(time_plot && count % 2 != 0);
     for bin in 1..=last_bin {
-        let frequency = bin as f64 * bin_width;
-        if !(band[0]..=band[1]).contains(&frequency) { continue; }
-        let (left, right) = bracket(&psd.x, frequency);
-        let power = if left == right { psd.y[left] } else {
-            let fraction = (frequency - psd.x[left]) / (psd.x[right] - psd.x[left]);
-            psd.y[left] * (1. - fraction) + psd.y[right] * fraction
+        let power = if let Some(density) = &density {
+            density[bin]
+        } else {
+            let frequency = bin as f64 * bin_width;
+            if !(band[0]..=band[1]).contains(&frequency) { continue; }
+            let (left, right) = bracket(&psd.x, frequency);
+            if left == right { psd.y[left] } else {
+                let fraction = (frequency - psd.x[left]) / (psd.x[right] - psd.x[left]);
+                psd.y[left] * (1. - fraction) + psd.y[right] * fraction
+            }
         } * bin_width;
         let random = crate::excitation::uniform(&mut state);
         fft_variance += power;

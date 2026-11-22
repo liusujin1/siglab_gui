@@ -59,6 +59,7 @@ struct State{
     rows:Vec<u64>,last_document:usize,last_analysis:usize,last_error:Option<String>,
     coherence_ids: Vec<u64>,
     recipe_options: Option<(u64, Direction, DerivationOptions)>,
+    interpolation: vna_core::resample::InterpolationDefaults,
     recipe_after_revision: Option<u64>,
     closing:bool,plot_after_revision:Option<u64>,
 }
@@ -172,7 +173,8 @@ impl State{
         } else { None };
         Ok(DerivationRecipe { format: "pythonvna-native-derivation".into(), version: 1,
             trace, result, options: self.derivation_options(operation)?, transfer, targets, coherence,
-            name_template: self.text(NAME), export_name_template: None, output_unit: self.text(OUTPUT_UNIT), batch })
+            name_template: self.text(NAME), export_name_template: None,
+            interpolation: self.interpolation, output_unit: self.text(OUTPUT_UNIT), batch })
     }
     unsafe fn restore_recipe(&mut self, recipe: &DerivationRecipe, snapshot: &crate::runtime::Snapshot) -> Result<()> {
         let transfer = recipe.transfer.resolve(&snapshot.workspace, TraceKind::Frf)?;
@@ -188,6 +190,7 @@ impl State{
             .transpose()?.unwrap_or(0);
         let forward = recipe.options.direction == Direction::BaseToTop;
         let operation = (if recipe.trace == TraceKind::Psd { 3 } else { 8 }) + usize::from(!forward);
+        self.interpolation.restore(recipe.interpolation);
         SendMessageW(self.control(OPERATION), CB_SETCURSEL, operation, 0);
         let result_index = match recipe.result {
             PsdResult::Psd => 0, PsdResult::Cumulative => 1, PsdResult::Foundation => 2, PsdResult::ApproximateTime => 3,
@@ -630,6 +633,7 @@ pub unsafe fn show(owner:HWND,font:HFONT,dpi:i32,client:Client)->Result<()>{
     if RegisterClassW(&window_class)==0&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS{return Err(std::io::Error::last_os_error().into());}
     let context=Box::new(Context{state:RefCell::new(State{client,font,dpi,hwnd:0,toolbar:0,rows:vec![],
         last_document:0,last_analysis:0,last_error:None,coherence_ids:vec![],recipe_options:None,recipe_after_revision:None,
+        interpolation: Default::default(),
         closing:false,plot_after_revision:None}),closed:Cell::new(false)});
     let mut bounds=std::mem::zeroed();GetWindowRect(owner,&mut bounds);
     let width=888*dpi/96;let height=580*dpi/96;

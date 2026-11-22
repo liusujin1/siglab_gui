@@ -168,6 +168,10 @@ impl MimoViewState {
         true
     }
 
+    pub(crate) fn has_workspace_result(&self, snapshot: &Snapshot) -> bool {
+        self.show_result && snapshot.mimo_result.is_some()
+    }
+
     pub(crate) fn hide_workspace_result(&mut self) {
         self.show_result = false;
     }

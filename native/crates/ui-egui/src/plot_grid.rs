@@ -5,6 +5,16 @@ pub(super) struct TickLevel {
     pub values: Vec<f64>,
 }
 
+pub(super) fn allows_more_labels(length: f64, extent: f64, drawn_labels: usize) -> bool {
+    let limit = match drawn_labels {
+        0..=1 => 0.8,
+        2..=3 => 0.6,
+        4..=5 => 0.4,
+        _ => 0.2,
+    };
+    extent / length < limit
+}
+
 pub(super) fn tick_levels(lo: f64, hi: f64, pixels: f64, logarithmic: bool) -> Vec<TickLevel> {
     if !lo.is_finite() || !hi.is_finite() || !pixels.is_finite() || pixels <= 0. {
         return Vec::new();

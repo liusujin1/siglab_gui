@@ -16,15 +16,23 @@ struct Parameters {
 }
 
 fn read_parameters(path: &Path) -> Result<Parameters> {
+    parse_parameter_bytes(&read_parameter_bytes(path)?)
+}
+
+fn read_parameter_bytes(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_FILE {
         return Err(Error::Invalid("DASP 参数文件超过 2 MiB".into()));
     }
-    let decoded = if let Ok(text) = std::str::from_utf8(&bytes) {
+    Ok(bytes)
+}
+
+fn parse_parameter_bytes(bytes: &[u8]) -> Result<Parameters> {
+    let decoded = if let Ok(text) = std::str::from_utf8(bytes) {
         std::borrow::Cow::Borrowed(text.trim_start_matches('\u{feff}'))
     } else {
-        encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(&bytes)
+        encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(bytes)
             .ok_or_else(|| Error::Invalid("DASP 参数文件编码无法识别".into()))?
     };
     if decoded.contains('\0') {
@@ -97,6 +105,10 @@ pub struct Import {
 pub fn load_channels(path: &Path) -> Result<Import> {
     let parameters = read_parameters(path)?;
     let is_par = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("par"));
+    import_channels(&parameters, is_par)
+}
+
+fn import_channels(parameters: &Parameters, is_par: bool) -> Result<Import> {
     let mut import = Import { channels: Vec::new(), rejected: Vec::new() };
     let mut seen = BTreeSet::new();
     for (section, fields) in &parameters.sections {
@@ -122,6 +134,50 @@ pub fn load_channels(path: &Path) -> Result<Import> {
         return Err(Error::Invalid(message));
     }
     Ok(import)
+}
+
+pub fn usb_parameter_snapshot(path: &Path, volts_per_count: f64, channel_count: usize) -> Result<serde_json::Value> {
+    use sha2::{Digest, Sha256};
+    let path = path.canonicalize()?;
+    let extension = path.extension().and_then(|part| part.to_str()).unwrap_or_default();
+    let is_par = extension.eq_ignore_ascii_case("par");
+    if !is_par && !extension.eq_ignore_ascii_case("ini") {
+        return Err(Error::Invalid("请选择 DASP Channel.ini 或 CH n.par 参数文件".into()));
+    }
+    let bytes = read_parameter_bytes(&path)?;
+    let parameters = parse_parameter_bytes(&bytes)?;
+    if !parameters.sections.iter().any(|(name, _)| {
+        let lower = name.to_ascii_lowercase();
+        (is_par && lower == "setup") || lower.strip_prefix("channel ").is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.bytes().all(|digit| digit.is_ascii_digit())
+        })
+    }) {
+        return Err(Error::Invalid("文件中没有 DASP 通道参数".into()));
+    }
+    if is_par {
+        let setup = parameters.sections.iter().find(|(section, _)| section.eq_ignore_ascii_case("setup"))
+            .ok_or_else(|| Error::Invalid("DASP 参数缺少 [Setup]".into()))?;
+        let scale = VoltageScale::from_setup(&setup.1, &parameters.defaults)?;
+        if (scale.volts_per_count - volts_per_count).abs() > volts_per_count * 1e-12 || scale.zero_count != 0. {
+            return Err(Error::Invalid("DASP 参数中的 ADC 换算与当前设备声明不一致".into()));
+        }
+    }
+    let (sensors, errors) = match import_channels(&parameters, is_par) {
+        Ok(import) => (import.channels.into_iter().filter(|channel| channel.index < channel_count).collect(), import.rejected),
+        Err(error) => (Vec::new(), vec![error.to_string()]),
+    };
+    let sections: BTreeMap<_, _> = parameters.sections.into_iter().map(|(name, fields)| {
+        let mut values = parameters.defaults.clone();
+        values.extend(fields);
+        (name, values)
+    }).collect();
+    let imported = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
+    Ok(serde_json::json!({
+        "format": "dasp_parameter_snapshot", "path": path,
+        "sha256": format!("{:x}", Sha256::digest(&bytes)), "imported_utc": imported.to_rfc3339(),
+        "electrical_calibration_verified": false, "conversion_basis": "dasp_declared_nominal_voltage",
+        "sections": sections, "sensor_defaults": sensors, "sensor_import_errors": errors,
+    }))
 }
 
 fn get<'a>(fields: &'a Fields, defaults: &'a Fields, key: &str, fallback: &'a str) -> &'a str {

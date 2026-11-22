@@ -15,7 +15,11 @@ pub(super) fn normalize_local(shape: &mut Shape) -> Option<()> {
         return None;
     }
     let direction = (reference / magnitude).conj();
-    for value in shape.points.iter_mut().flat_map(|point| &mut point.displacement) {
+    for value in shape
+        .points
+        .iter_mut()
+        .flat_map(|point| &mut point.displacement)
+    {
         *value = (*value / magnitude) * direction;
     }
     Some(())
@@ -32,8 +36,11 @@ pub(super) fn amplitude_per_gain(shape: &Shape) -> f64 {
             largest_component = largest_component.max(point.displacement[axis].norm());
         }
     }
-    let span = maximum.into_iter().zip(minimum)
-        .map(|(high, low)| high - low).fold(1., f64::max);
+    let span = maximum
+        .into_iter()
+        .zip(minimum)
+        .map(|(high, low)| high - low)
+        .fold(1., f64::max);
     let (_, radius) = shape.center_radius();
     // Shape::positions uses a point-vector norm, while the legacy view scales by the largest component.
     let relative_norm = shape.maximum_displacement() / largest_component.max(1e-300);

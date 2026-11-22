@@ -359,6 +359,86 @@ fn latest_derived_batch_exports_exactly_its_results_and_is_cleared_by_undo() {
 }
 
 #[test]
+fn processing_unit_confirmation_applies_to_each_batch_target_and_export() {
+    use std::sync::mpsc;
+    use vna_core::{
+        curves::DerivationOptions, traces::TraceKind,
+        workspace::{batch::BatchStep, BatchDerivation, CurveData, DerivationTarget, PsdResult, WorkspaceCurve},
+    };
+    use vna_ui::runtime::{Request, Runtime, WorkspaceRequest};
+
+    let folder = tempfile::tempdir().unwrap();
+    let runtime = Runtime::start(vna_ui::Product::Analysis);
+    let request = |request| {
+        let before = runtime.snapshot().revision;
+        runtime.request(request);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = runtime.snapshot();
+            if !state.busy && state.revision > before {
+                assert!(state.error.is_none(), "{:?}", state.error);
+                return state;
+            }
+            assert!(Instant::now() < deadline, "{}", state.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let spectrum = |name: &str, unit: &str| WorkspaceCurve {
+        id: 0, name: name.into(), trace: TraceKind::Psd, unit: unit.into(),
+        data: CurveData::Real { x: vec![4., 8., 16.], y: vec![Some(1.); 3] },
+        provenance: Default::default(), nonpositive_clipped: false,
+    };
+    request(Request::Workspace(WorkspaceRequest::AddCurves(vec![
+        WorkspaceCurve {
+            trace: TraceKind::Frf,
+            data: CurveData::Complex { x: vec![4., 16.], y: vec![Some(2.0.into()); 2] },
+            ..spectrum("传递率", "1")
+        },
+        spectrum("未知单位", "1^2/Hz"),
+        spectrum("力输入", "N^2/Hz"),
+    ])));
+
+    for allow in [false, true] {
+        let batch = BatchDerivation {
+            targets: vec![DerivationTarget::Curve(2), DerivationTarget::Curve(3)],
+            transfer: 1, name_template: "{name}结果".into(), output_unit: "N^2/Hz".into(),
+            trace: TraceKind::Psd, result: PsdResult::Psd,
+            options: DerivationOptions { allow_dimensionless: allow, ..Default::default() },
+            coherence_id: None,
+        };
+        let calculated = request(Request::Workspace(WorkspaceRequest::RunBatch(batch)));
+        let report = calculated.derivation_report.as_ref().unwrap();
+        assert!(report.finished);
+        assert_eq!(report.rows[1].status, BatchStep::Complete);
+        let status = &report.rows[0].status;
+        if allow {
+            assert!(matches!(status, BatchStep::Warning(message) if message.contains("按无量纲数据继续")));
+        } else {
+            assert!(matches!(status, BatchStep::Failed(message) if message.contains("请确认后勾选")));
+        }
+        assert_eq!(calculated.last_derivation_ids.len(), if allow { 2 } else { 1 });
+
+        let (ready, receiver) = mpsc::channel();
+        request(Request::PrepareDerivationExport {
+            expected: calculated.workspace.clone(), mode: PsdResult::Psd,
+            template: "{name}".into(), interpolation: Default::default(), ready,
+        });
+        let prepared = receiver.try_recv().unwrap();
+        assert_eq!(prepared.names().len(), if allow { 2 } else { 1 });
+        let calibrated_output = prepared.names().find(|name| name.starts_with("力输入结果")).unwrap();
+        let directory = folder.path().join(if allow { "allowed" } else { "blocked" });
+        std::fs::create_dir(&directory).unwrap();
+        request(Request::ExportDerivation { directory: directory.clone(), prepared });
+        let metadata: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(directory.join(format!("{calibrated_output}.json"))).unwrap(),
+        ).unwrap();
+        assert_eq!(metadata["recipe"]["allow_dimensionless"], allow);
+        let issue = &metadata["validation"]["issues"][0];
+        assert_eq!(issue["code"], if allow { "dimensionless_override" } else { "unit_confirmation_required" });
+    }
+}
+
+#[test]
 fn processing_batch_exports_the_chosen_mode_with_sidecars_and_rejects_stale_results() {
     use std::{fs, sync::{atomic::AtomicBool, mpsc, Arc}};
     use vna_core::{ground::RealCurve, traces::TraceKind,
@@ -413,7 +493,8 @@ fn processing_batch_exports_the_chosen_mode_with_sidecars_and_rejects_stale_resu
     let prepare = |mode, template: &str| {
         let (ready, receiver) = mpsc::channel();
         let state = request(Request::PrepareDerivationExport {
-            expected: calculated.workspace.clone(), mode, template: template.into(), ready,
+            expected: calculated.workspace.clone(), mode, template: template.into(),
+            interpolation: Default::default(), ready,
         });
         assert!(state.error.is_none(), "{:?}", state.error);
         receiver.try_recv().unwrap()
@@ -998,8 +1079,9 @@ fn workspace_and_coupling_runtime_publish_save_reload_and_retain_results_on_fail
 #[test]
 fn reversed_three_axis_mimo_combines_vc_and_measured_psd_and_reopens_results() {
     use num_complex::Complex64;
-    use vna_core::{coupling::Direction, traces::TraceKind, units, vc::Level,
+    use vna_core::{coupling::{Direction, MatrixGroup}, ground::Quantity, traces::TraceKind, units, vc::Level,
         workspace::{Command, CurveData, WorkspaceCurve}};
+    use vna_ui::mimo_display::{MimoDisplay, PlotOptions, ResultMode, ResultScope};
     use vna_ui::runtime::{MimoPsdSource, MimoRequest, MimoTarget, Request, Runtime, Snapshot, WorkspaceRequest};
 
     let root = tempfile::tempdir().unwrap();
@@ -1067,6 +1149,25 @@ fn reversed_three_axis_mimo_combines_vc_and_measured_psd_and_reopens_results() {
         assert!((verified.reconstructed.values[index][axis][axis].re - expected).abs() < 1e-10);
         assert!((result.spectrum.values[index][axis][axis].re - expected / 4.).abs() < 1e-10);
     }
+    let preview_time = |view: &Snapshot, scope| {
+        let options = PlotOptions {
+            mode: ResultMode::Time,
+            scope,
+            display: MimoDisplay { quantity: Quantity::Original, highpass: None },
+        };
+        runtime.request(Request::PreviewMimo { expected: view.mimo_result.clone().unwrap(), options });
+        wait(view.revision, &|view| view.mimo_plot.as_ref().is_some_and(|plot| plot.options == options))
+    };
+    let full_time = preview_time(&evaluated, ResultScope::All);
+    let full_curves = &full_time.mimo_plot.as_ref().unwrap().curves;
+    assert_eq!(full_curves.len(), 6);
+    assert_eq!(full_curves[0].time_psd().unwrap().vc_level, None);
+    assert_eq!(full_curves[3].time_psd().unwrap().vc_level, Some(Level::C));
+    assert_eq!(full_curves[5].time_psd().unwrap().vc_level, None);
+    let focused = preview_time(&full_time, ResultScope::Axis(MatrixGroup::Reconstructed, 0));
+    let focused_curves = &focused.mimo_plot.as_ref().unwrap().curves;
+    assert_eq!(focused_curves.len(), 2);
+    assert_eq!(focused_curves[1].data, full_curves[3].data);
     let vibration = root.path().join("G地面振动.txt");
     std::fs::write(&vibration, concat!(
         "Data written for 1 signals in a group signal\n",
@@ -1074,7 +1175,7 @@ fn reversed_three_axis_mimo_combines_vc_and_measured_psd_and_reopens_results() {
         "16\t0.1\n17\t0.2\n18\t0.4\n19\t0.8\n",
     )).unwrap();
     runtime.request(Request::Load { path: vibration.clone() });
-    let loaded = wait(evaluated.revision, &|view| !vna_ui::foundation::sources(view, true).is_empty());
+    let loaded = wait(focused.revision, &|view| !vna_ui::foundation::sources(view, true).is_empty());
     let source = vna_ui::foundation::sources(&loaded, true).remove(0);
     runtime.request(Request::Foundation(vna_ui::foundation::Selection {
         vibration_source: Some(source.key), stiffness_source: None, reference_channel: 0,
@@ -1114,9 +1215,11 @@ fn reversed_three_axis_mimo_combines_vc_and_measured_psd_and_reopens_results() {
         &log_plot.options, axis, axis[0]);
     assert_eq!(timestamp, Some("2026-11-18 09:00:00.200"));
     assert_eq!(log_plot.curves[0].data.as_real().unwrap().y, [-5., 5.]);
+    let reopened_time = preview_time(&reopened, ResultScope::All);
+    assert_eq!(reopened_time.mimo_plot.as_ref().unwrap().curves[3].data, full_curves[3].data);
     let export = root.path().join("矩阵.json");
     runtime.request(Request::Mimo(MimoRequest::SaveResult { path: export.clone() }));
-    wait(reopened.revision, &|view| view.status == "完整复数 PSD 矩阵已导出");
+    wait(reopened_time.revision, &|view| view.status == "完整复数 PSD 矩阵已导出");
     let exported: serde_json::Value = serde_json::from_slice(&std::fs::read(export).unwrap()).unwrap();
     assert_eq!(exported["psd_sources"], serde_json::json!(["VC C", "VC C", "基底实测 Z"]));
 
@@ -1417,8 +1520,9 @@ fn check_archived_measurement_inverse(extension: &str) {
 #[test]
 fn measured_three_channel_mimo_preserves_axis_order_and_phase_after_project_reopen() {
     use num_complex::Complex64;
-    use vna_core::{coupling::{Direction, Model}, mimo::MatrixSpectrum, traces::TraceKind,
+    use vna_core::{coupling::{Direction, MatrixGroup, Model}, ground::Quantity, mimo::MatrixSpectrum, traces::TraceKind,
         workspace::CurveData};
+    use vna_ui::mimo_display::{MimoDisplay, PlotOptions, ResultMode, ResultScope};
     use vna_ui::runtime::{MimoRequest, MimoTarget, Request, Runtime};
 
     let directory = tempfile::tempdir().unwrap();
@@ -1565,6 +1669,25 @@ fn measured_three_channel_mimo_preserves_axis_order_and_phase_after_project_reop
     let restored = wait("分析工程已恢复");
     let restored_result = restored.mimo_result.as_ref().unwrap();
     assert_eq!(serde_json::to_value(restored_result).unwrap(), serde_json::to_value(result).unwrap());
+    let options = |scope| PlotOptions {
+        mode: ResultMode::Time,
+        scope,
+        display: MimoDisplay { quantity: Quantity::Original, highpass: None },
+    };
+    runtime.request(Request::PreviewMimo {
+        expected: restored_result.clone(),
+        options: options(ResultScope::All),
+    });
+    let full = wait("已显示 近似时域 · 6 条曲线");
+    let curves = &full.mimo_plot.as_ref().unwrap().curves;
+    assert!(curves[0..3].iter().all(|curve| curve.data.x == curves[0].data.x));
+    assert!(curves[3..6].iter().all(|curve| curve.data.x == curves[3].data.x));
+    runtime.request(Request::PreviewMimo {
+        expected: restored_result.clone(),
+        options: options(ResultScope::Axis(MatrixGroup::Reconstructed, 2)),
+    });
+    let focused = wait("已显示 近似时域 · 2 条曲线");
+    assert_eq!(focused.mimo_plot.as_ref().unwrap().curves[1].data, curves[5].data);
     let matrix = directory.path().join("复数矩阵.json");
     runtime.request(Request::Mimo(MimoRequest::SaveResult { path: matrix.clone() }));
     wait("完整复数 PSD 矩阵已导出");

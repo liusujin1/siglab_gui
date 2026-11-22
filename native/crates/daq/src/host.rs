@@ -46,11 +46,28 @@ pub fn run() -> Result<()> {
         if let Some(command) = command {
             let result: Result<Event> = match command {
                 Command::Enumerate => Ok(Event::Devices { devices: crate::enumerate() }),
-                Command::ProbeNetDaq { device } => {
-                    if running {
+                Command::DiscoverHardware => {
+                    let devices = crate::usb::enumerate().unwrap_or_default();
+                    protocol::write_message(&mut output, &Event::UsbCandidates { devices })?;
+                    let mut devices = crate::ni::enumerate().unwrap_or_default();
+                    devices.retain(|device| device.product_type.contains("4431"));
+                    protocol::write_message(&mut output, &Event::Devices { devices })?;
+                    return Ok(());
+                }
+                Command::ProbeNetDaq { device, channels } => {
+                    if running || backend.is_some() {
                         Err(Error::Backend("Stop before probing NetDAQ".into()))
                     } else {
-                        crate::netdaq::probe(&device).map(|descriptor_hex| Event::NetDaqProbed { descriptor_hex })
+                        crate::netdaq::probe(&device, &channels).map(|report| Event::NetDaqProbed { report })
+                    }
+                }
+                Command::ProbeUsb { index, channels, timeout_ms } => {
+                    if running || backend.is_some() {
+                        Err(Error::Backend("Stop before probing USB".into()))
+                    } else {
+                        let result = crate::usb::probe(index, &channels, timeout_ms, &stop);
+                        if stop.load(Ordering::Acquire) { Ok(Event::UsbProbed { report: None }) }
+                        else { result.map(|report| Event::UsbProbed { report }) }
                     }
                 }
                 Command::Configure { backend: name, device, profile, session } => {

@@ -35,6 +35,75 @@ fn stopping_during_startup_does_not_start_a_late_capture() {
 }
 
 #[test]
+fn passive_discovery_does_not_block_start_or_change_active_capture() {
+    let runtime = runtime();
+    runtime.request(Request::DiscoverHardware);
+    start(&runtime, SessionConfig::default(), "simulated", None, Mode::Instant, None);
+    let initial = wait(&runtime, |state| state.running && state.samples > 0);
+
+    runtime.request(Request::DiscoverHardware);
+    let progressed = wait(&runtime, |state| state.samples > initial.samples);
+    assert!(progressed.running);
+    let previous = initial.detected_hardware.as_ref();
+    let same_snapshot = |candidate: Option<&std::sync::Arc<[_]>>| match (previous, candidate) {
+        (Some(previous), Some(candidate)) => std::sync::Arc::ptr_eq(previous, candidate),
+        (None, None) => true,
+        _ => false,
+    };
+    assert!(same_snapshot(progressed.detected_hardware.as_ref()));
+    stop(&runtime);
+
+    runtime.request(Request::DiscoverHardware);
+    let detected = wait(&runtime, |state| !same_snapshot(state.detected_hardware.as_ref()));
+    assert!(!detected.busy);
+    assert_eq!(detected.status, "已停止");
+    for device in detected.detected_hardware.unwrap().iter() {
+        assert!(device.backend == "usb" ||
+            (device.backend == "ni" && device.product_type.contains("4431")));
+    }
+}
+
+#[test]
+fn dasp_usb_profile_uses_readback_modes_and_preserves_the_source() {
+    use vna_core::protocol::{ChannelProbe, UsbProbe};
+    let bundled: serde_json::Value = serde_json::from_str(include_str!("../../../profiles/USB2404_DASP_modes.json")).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("Channel.ini");
+    let contents = "[Channel 1]\nLabel=Sensor Y\nUnit=m/s^2\nSensitivity Physical Unit=m/s^2\nVoltage Unit=mV\nSensitivity=50\nGain=2\nExternal gain=5\n";
+    std::fs::write(&source, contents).unwrap();
+    let mut probe = UsbProbe {
+        index: 1,
+        descriptor_hex: bundled["descriptor_hex"].as_str().unwrap().into(),
+        firmware_hex: bundled["firmware_hex"].as_str().unwrap().into(),
+        channels: ["07", "01", "00", "01"].into_iter().enumerate().map(|(index, code)| (
+            index as u8, ChannelProbe { channel_type: 0, config_bytes: 1, current_configuration_hex: code.into() }
+        )).collect(),
+    };
+    let profile = vna_ui::build_dasp_usb_profile(&source, &probe).unwrap();
+    assert_eq!(profile["verified"], false);
+    assert_eq!(profile["channels"][0]["input_mode"], "device_fixed_unknown");
+    assert_eq!(profile["channels"][0]["options"][0]["configuration_hex"], "07");
+    assert_eq!(profile["channels"][1]["options"][0]["coupling"], "bias");
+    assert_eq!(profile["channels"][2]["options"][0]["coupling"], "dc");
+    let sensor = &profile["vendor_parameters"]["sensor_defaults"][0];
+    assert_eq!(sensor["label"], "Sensor Y");
+    assert_eq!(sensor["eu_per_volt"], 2.);
+    assert_eq!(profile["vendor_parameters"]["sha256"].as_str().unwrap().len(), 64);
+    assert!(vna_ui::save_dasp_usb_profile(&profile, &source).is_err());
+    let output = directory.path().join("USB2404_DASP.json");
+    vna_ui::save_dasp_usb_profile(&profile, &output).unwrap();
+    assert_eq!(vna_ui::read_usb_profile(&output).unwrap().1, profile);
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), contents);
+
+    probe.channels.remove(&3);
+    assert!(vna_ui::build_dasp_usb_profile(&source, &probe).is_err());
+    let mut invalid = profile;
+    invalid["channels"][1]["options"][0]["configuration_hex"] = serde_json::json!("02");
+    assert!(vna_ui::save_dasp_usb_profile(&invalid, &output).is_err());
+    assert_eq!(vna_ui::read_usb_profile(&output).unwrap().1["channels"][1]["options"][0]["configuration_hex"], "01");
+}
+
+#[test]
 fn isolated_replay_keeps_full_frame_when_legacy_padding_is_enabled() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("padding.npz");
@@ -251,14 +320,25 @@ fn test_notes_survive_capture_and_save_without_replacing_other_conditions() {
         recorded.channel_names[0].clone(), recorded.channel_names[3].clone(),
     ]);
     assert_eq!(recorded.metadata["legacy_display"], serde_json::to_value(&expected_display).unwrap());
-    assert_eq!(std::fs::read_to_string(&readme).unwrap(), "\u{feff}003：原有工况\n006：四通道激励 已调整测点\n007：下一组\n");
+    assert_eq!(std::fs::read_to_string(&readme).unwrap(), "\u{feff}003：原有工况\n006：四通道激励\n已调整测点\n007：下一组\n");
     assert_eq!(runtime.snapshot().test_condition_file.as_deref(), Some(vna.as_path()));
     let editor = vna_formats::text::ReadmeEditor::open(&vna).unwrap();
-    let report = editor.save("003：原有工况\r\n006：完成复测\r\n007：下一组\r\n").unwrap();
-    runtime.request(Request::ApplyTestReadme { vna: vna.clone(), readme: report });
+    runtime.request(Request::WriteTestCondition {
+        vna: vna.clone(), editor, text: "003：原有工况\n006：完成复测\n007：下一组\n".into(),
+        notes: edited_notes.into(), edited: false,
+    });
     let updated = wait(&runtime, |snapshot| snapshot.notes == "完成复测");
     assert_eq!(updated.session.notes, "完成复测");
     assert_eq!(updated.readme.unwrap().condition.as_deref(), Some("完成复测"));
+    let next = folder.path().join("capture007.vna");
+    let editor = vna_formats::text::ReadmeEditor::open(&vna).unwrap();
+    runtime.request(Request::SaveTestWithReadme {
+        path: next.clone(), vna_display: None, notes: None, fallback_notes: "完成复测".into(),
+        editor, text: "003：不应写入此改动\n006：完成复测\n007：下一组草稿\n".into(),
+    });
+    wait(&runtime, |snapshot| next.exists() && !snapshot.busy && snapshot.error.is_none());
+    assert_eq!(vna_formats::load_dataset(&next, 0.).unwrap().metadata["notes"], "下一组草稿");
+    assert_eq!(std::fs::read_to_string(&readme).unwrap(), "\u{feff}003：原有工况\n006：完成复测\n007：下一组草稿\n");
     let analysis = Runtime::start(Product::Analysis);
     analysis.request(Request::Load { path: vna });
     let reopened = wait(&analysis, |snapshot| !snapshot.busy && snapshot.dataset.is_some());
@@ -411,6 +491,32 @@ fn recording_settings_select_text_in_the_isolated_capture_workflow() {
 
     start(&runtime, session, "replay", Some(&recorded), Mode::Instant, None);
     wait(&runtime, |snapshot| !snapshot.running && !snapshot.busy && snapshot.samples == recording.total_samples);
+}
+
+#[test]
+fn closing_the_runtime_finalizes_the_recording_before_exit() {
+    let folder = tempfile::tempdir().unwrap();
+    let output = folder.path().join("recording");
+    let runtime = runtime();
+    let mut session = SessionConfig::default();
+    session.acquisition.sample_rate = 1024.;
+    session.acquisition.frame_size = 128;
+    start(&runtime, session, "simulated", None, Mode::Record, Some(output.clone()));
+    let running = wait(&runtime, |snapshot| snapshot.running && snapshot.samples >= 256);
+
+    runtime.request(Request::Shutdown);
+    start(&runtime, SessionConfig::default(), "simulated", None, Mode::Instant, None);
+    wait(&runtime, |_| runtime.shutdown_finished());
+
+    let stopped = runtime.snapshot();
+    assert!(!stopped.running && !stopped.busy);
+    let recording = vna_formats::recording::RecordingReader::open(&output).unwrap();
+    assert!(recording.total_samples >= running.samples);
+    assert_eq!(recording.total_samples, stopped.samples);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["completed"], true);
+    assert!(manifest["error"].is_null());
 }
 
 #[test]

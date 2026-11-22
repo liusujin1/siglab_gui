@@ -5,8 +5,9 @@ use windows_sys::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
-                NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
-                NINF_KEY, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4},
+                NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIM_ADD,
+                NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS, NIM_SETVERSION, NINF_KEY, NIN_SELECT,
+                NOTIFYICONDATAW, NOTIFYICON_VERSION_4},
             WindowsAndMessaging::*,
         },
     },
@@ -22,7 +23,7 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 pub(crate) struct Tray(HWND);
 
 impl Tray {
-    pub(crate) fn hide(frame: &eframe::Frame) -> Option<Self> {
+    pub(crate) fn install(frame: &eframe::Frame) -> Option<Self> {
         let RawWindowHandle::Win32(handle) = frame.window_handle().ok()?.as_raw() else {
             return None;
         };
@@ -34,16 +35,31 @@ impl Tray {
             if SetWindowSubclass(hwnd, Some(tray_message), SUBCLASS_ID, taskbar_created as usize) == 0 {
                 return None;
             }
-            let tray = Self(hwnd);
-            if !add_icon(hwnd) {
-                return None;
-            }
-            ShowWindow(hwnd, SW_HIDE);
-            Some(tray)
+            Some(Self(hwnd))
         }
     }
 
-    pub(crate) fn is_restored(&self) -> bool {
+    pub(crate) fn minimize(&self) -> bool {
+        let mut data = icon_data(self.0);
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO;
+        data.Anonymous.uTimeout = 2500;
+        copy_text(&mut data.szInfoTitle, "Python VNA");
+        copy_text(&mut data.szInfo, "程序仍在运行，双击托盘图标可恢复主界面。");
+        // SAFETY: This is the live owner-thread HWND. The Shell copies NOTIFYICONDATAW.
+        unsafe {
+            if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 {
+                if !add_icon(self.0) {
+                    return false;
+                }
+                Shell_NotifyIconW(NIM_MODIFY, &data);
+            }
+            ShowWindow(self.0, SW_HIDE);
+        }
+        true
+    }
+
+    pub(crate) fn is_visible(&self) -> bool {
         // SAFETY: The HWND is borrowed from the app's root viewport on this UI thread.
         unsafe { IsWindowVisible(self.0) != 0 }
     }
@@ -77,6 +93,12 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     data
 }
 
+fn copy_text(buffer: &mut [u16], text: &str) {
+    for (slot, value) in buffer.iter_mut().zip(text.encode_utf16()) {
+        *slot = value;
+    }
+}
+
 unsafe fn add_icon(hwnd: HWND) -> bool {
     let mut data = icon_data(hwnd);
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
@@ -85,8 +107,8 @@ unsafe fn add_icon(hwnd: HWND) -> bool {
     if data.hIcon == 0 {
         data.hIcon = LoadIconW(0, IDI_APPLICATION);
     }
-    for (slot, value) in data.szTip.iter_mut().zip("PythonVNATest".encode_utf16()) {
-        *slot = value;
+    if GetWindowTextW(hwnd, data.szTip.as_mut_ptr(), data.szTip.len() as i32) == 0 {
+        copy_text(&mut data.szTip, "Python VNA");
     }
     if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
         return false;
@@ -107,6 +129,9 @@ unsafe fn show_menu(hwnd: HWND, position: POINT) -> usize {
     let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, position.x, position.y, 0, hwnd, std::ptr::null());
     DestroyMenu(menu);
     PostMessageW(hwnd, WM_NULL, 0, 0);
+    if command == 0 {
+        Shell_NotifyIconW(NIM_SETFOCUS, &icon_data(hwnd));
+    }
     command as usize
 }
 
@@ -136,14 +161,12 @@ unsafe extern "system" fn tray_message(
             }
             _ => 0,
         };
-        if command == EXIT {
-            SetPropW(hwnd, w!("PythonVNA.TrayExit"), 1);
-        }
-        if matches!(command, SHOW | EXIT) {
-            restore(hwnd);
-        }
-        if command == EXIT {
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        match command {
+            SHOW => restore(hwnd),
+            EXIT if SetPropW(hwnd, w!("PythonVNA.TrayExit"), 1) != 0 => {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            _ => {}
         }
         return 0;
     }
@@ -152,7 +175,7 @@ unsafe extern "system" fn tray_message(
         RemovePropW(hwnd, w!("PythonVNA.TrayExit"));
         RemoveWindowSubclass(hwnd, Some(tray_message), SUBCLASS_ID);
     } else if taskbar_created != 0 && message as usize == taskbar_created
-        && IsWindowVisible(hwnd) == 0 && !add_icon(hwnd) {
+        && !add_icon(hwnd) && IsWindowVisible(hwnd) == 0 {
         restore(hwnd);
     }
     DefSubclassProc(hwnd, message, wparam, lparam)

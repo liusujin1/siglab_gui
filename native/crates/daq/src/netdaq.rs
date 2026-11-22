@@ -8,7 +8,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
-use vna_core::{trigger, Error, Frame, Result, SessionConfig};
+use vna_core::{protocol::{ChannelProbe, NetDaqProbe}, trigger, Error, Frame, Result, SessionConfig};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const READ_POLL: Duration = Duration::from_millis(40);
@@ -158,19 +158,24 @@ impl Profile {
 }
 
 #[derive(Clone)]
-struct Endpoint { host: String, control: u16, stream: u16 }
+struct Endpoint { host: String, control: u16, stream: u16, timeout: Duration }
 
 impl Endpoint {
     fn parse(value: &str) -> Result<Self> {
         let fields: Vec<_> = value.split(',').map(str::trim).collect();
-        if !matches!(fields.len(), 1 | 3) || fields[0].is_empty() || fields[0].len() > 253
+        if !matches!(fields.len(), 1 | 3 | 4) || fields[0].is_empty() || fields[0].len() > 253
             || fields[0].chars().any(|ch| ch.is_whitespace() || matches!(ch, '/' | '\\' | '\0')) {
             return Err(invalid("请输入 NetDAQ 地址，或 地址,控制端口,数据端口"));
         }
         let port = |index| fields.get(index).and_then(|value: &&str| value.parse::<u16>().ok()).filter(|v| *v != 0)
             .ok_or_else(|| invalid("NetDAQ 端口无效"));
         let (control, stream) = if fields.len() == 1 { (60000, 60003) } else { (port(1)?, port(2)?) };
-        Ok(Self { host: fields[0].to_owned(), control, stream })
+        let timeout = match fields.get(3) {
+            Some(text) => text.parse::<f64>().ok().filter(|value| (0.1..=10.).contains(value))
+                .map(Duration::from_secs_f64).ok_or_else(|| invalid("NetDAQ 超时必须在 0.1 至 10 秒之间"))?,
+            None => IO_TIMEOUT,
+        };
+        Ok(Self { host: fields[0].to_owned(), control, stream, timeout })
     }
 
     fn connect(&self, port: u16, timeout: Duration) -> Result<TcpStream> {
@@ -255,12 +260,62 @@ fn channel_check(raw: &[u8], code: u8, wire: u8) -> Result<()> {
     Ok(())
 }
 
-pub fn probe(address: &str) -> Result<String> {
+pub fn probe(address: &str, channels: &[u8]) -> Result<NetDaqProbe> {
+    if channels.len() > 64 || channels.iter().collect::<HashSet<_>>().len() != channels.len() {
+        return Err(invalid("通道号必须是互不重复的 0 至 255 整数，最多 64 个"));
+    }
     let endpoint = Endpoint::parse(address)?;
-    let mut connection = endpoint.connect(endpoint.control, IO_TIMEOUT)?;
-    let descriptor = command(&mut connection, b'D', &[], 33, IO_TIMEOUT)?;
-    clock(&descriptor)?;
-    Ok(descriptor.iter().map(|byte| format!("{byte:02x}")).collect())
+    let mut connection = endpoint.connect(endpoint.control, endpoint.timeout)?;
+    let timeout = endpoint.timeout;
+    let descriptor = command(&mut connection, b'D', &[], 33, timeout)?;
+    if !descriptor.starts_with(b"!D!") {
+        return Err(invalid("NetDAQ 设备描述必须为 33 字节 !D! 响应"));
+    }
+    let firmware = command(&mut connection, b'V', &[], 7, timeout)?;
+    let hex = |value: &[u8]| value.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let mut report = NetDaqProbe {
+        descriptor_hex: hex(&descriptor),
+        firmware_hex: hex(&firmware),
+        channels: Default::default(),
+    };
+    for &wire in channels {
+        let channel = command(&mut connection, b'A', &[wire], 8, timeout)?;
+        channel_check(&channel, b'A', wire)?;
+        let configuration = command(&mut connection, b'B', &[wire], 0, timeout)?;
+        channel_check(&configuration, b'B', wire)?;
+        report.channels.insert(wire, ChannelProbe {
+            channel_type: channel[4],
+            config_bytes: channel[5],
+            current_configuration_hex: hex(&configuration[4..configuration.len() - 2]),
+        });
+    }
+    Ok(report)
+}
+
+pub fn validate_address(address: &str) -> Result<()> {
+    Endpoint::parse(address).map(|_| ())
+}
+
+pub fn preview_profile(path: &Path) -> Result<String> {
+    let (profile, _, _) = Profile::read(path)?;
+    Ok(format!("{}\n已核实的 TCP 配置 · {} 通道 · 最高 {} Hz",
+        profile.model, profile.channels.len(), profile.max_sample_rate))
+}
+
+pub struct ChannelControls {
+    pub writable: bool,
+    pub iepe_current_ma: Option<f64>,
+    pub choices: Vec<(String, f64)>,
+}
+
+pub fn channel_controls(path: &Path) -> Result<(String, Vec<ChannelControls>)> {
+    let (profile, _, _) = Profile::read(path)?;
+    let channels = profile.channels.into_iter().map(|channel| ChannelControls {
+        writable: bit_fields(channel.channel_type).is_some(),
+        iepe_current_ma: channel.iepe_current_ma.filter(|_| channel.input_mode == "iepe"),
+        choices: channel.options.into_iter().map(|option| (option.coupling, option.full_scale_v)).collect(),
+    }).collect();
+    Ok((profile.model, channels))
 }
 
 struct Selection { index: usize, name: String, calibration: Calibration }
@@ -294,16 +349,17 @@ impl NetDaq {
     fn start_checked(&mut self) -> Result<()> {
         let endpoint = self.endpoint.as_ref().ok_or_else(|| invalid("请先配置 NetDAQ TCP"))?;
         let control = self.control.as_mut().ok_or_else(|| invalid("请先连接 NetDAQ TCP"))?;
+        let timeout = endpoint.timeout;
         let mut writes = Vec::new();
         for item in &self.selected {
             let channel = &self.profile.channels[item.index];
             let wire = channel.wire_number;
-            let descriptor = command(control, b'A', &[wire], 8, IO_TIMEOUT)?;
+            let descriptor = command(control, b'A', &[wire], 8, timeout)?;
             channel_check(&descriptor, b'A', wire)?;
             if descriptor[4] != channel.channel_type {
                 return Err(failure(format!("NetDAQ 通道 {wire} 的设备类型与核实配置不一致")));
             }
-            let current = command(control, b'B', &[wire], 0, IO_TIMEOUT)?;
+            let current = command(control, b'B', &[wire], 0, timeout)?;
             channel_check(&current, b'B', wire)?;
             let blob = &current[4..current.len() - 2];
             if let Some((coupling, gain, shift)) = bit_fields(channel.channel_type) {
@@ -320,11 +376,11 @@ impl NetDaq {
                 return Err(failure(format!("NetDAQ 通道 {wire} 的只读配置已变化")));
             }
         }
-        for payload in writes { ack(control, b'C', &payload, IO_TIMEOUT)?; }
-        ack(control, b'I', &self.setup, IO_TIMEOUT)?;
-        self.stream = Some(endpoint.connect(endpoint.stream, IO_TIMEOUT)?);
+        for payload in writes { ack(control, b'C', &payload, timeout)?; }
+        ack(control, b'I', &self.setup, timeout)?;
+        self.stream = Some(endpoint.connect(endpoint.stream, timeout)?);
         self.may_be_running = true;
-        if let Err(error) = ack(control, b'S', &[], IO_TIMEOUT) {
+        if let Err(error) = ack(control, b'S', &[], timeout) {
             self.control = None;
             return Err(error);
         }
@@ -374,8 +430,8 @@ impl Backend for NetDaq {
             return Err(invalid("NetDAQ 实际采样率超出核实范围"));
         }
         let endpoint = Endpoint::parse(device.unwrap_or(""))?;
-        let mut control = endpoint.connect(endpoint.control, IO_TIMEOUT)?;
-        let descriptor = command(&mut control, b'D', &[], 33, IO_TIMEOUT)?;
+        let mut control = endpoint.connect(endpoint.control, endpoint.timeout)?;
+        let descriptor = command(&mut control, b'D', &[], 33, endpoint.timeout)?;
         if descriptor != self.descriptor {
             return Err(failure("NetDAQ 设备描述与核实配置不一致"));
         }
@@ -407,7 +463,8 @@ impl Backend for NetDaq {
         let needed = self.frame_size * stride;
         let duration = Duration::try_from_secs_f64(self.frame_size as f64 / self.rate)
             .map_err(|_| invalid("NetDAQ 帧读取时长无效"))?;
-        let deadline = Instant::now().checked_add(duration + IO_TIMEOUT)
+        let timeout = self.endpoint.as_ref().map_or(IO_TIMEOUT, |endpoint| endpoint.timeout);
+        let deadline = Instant::now().checked_add(duration + timeout)
             .ok_or_else(|| invalid("NetDAQ 读取时限超出范围"))?;
         while self.pending.len() < needed {
             let length = if matches!(format, StreamFormat::Packed24) {

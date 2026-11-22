@@ -1,5 +1,9 @@
 use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, Frame, Margin, Rounding, Stroke, Style, Vec2, Visuals};
 
+#[path = "plot_typography.rs"]
+mod plot_typography;
+pub(crate) use plot_typography::{plot_font, show_plot, PLOT_AXIS_POINTS};
+
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
@@ -171,6 +175,7 @@ pub fn install_cjk_fonts(ctx: &Context) {
             break;
         }
     }
+    plot_typography::install(&mut fonts, &directory);
     ctx.set_fonts(fonts);
 }
 

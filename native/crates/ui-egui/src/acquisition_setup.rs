@@ -1,4 +1,4 @@
-use crate::{acquisition_view, theme::Palette};
+use crate::{acquisition_view, channel_hardware::{self, HardwareControls}, theme::Palette};
 use egui::{Align2, Button, Color32, Context, DragValue, Id, ScrollArea, Ui, Vec2};
 use vna_core::{ChannelConfig, Error, Result, SessionConfig};
 
@@ -102,6 +102,7 @@ impl SetupDialog {
         ctx: &Context,
         current: &SessionConfig,
         backend: &str,
+        hardware: &HardwareControls,
         idle: bool,
         p: Palette,
     ) -> Option<SetupAction> {
@@ -125,7 +126,7 @@ impl SetupDialog {
             .show(ctx, |ui| {
                 ScrollArea::both().max_height((screen.height() - 120.).max(140.)).show(ui, |ui| {
                     ui.add_enabled_ui(idle, |ui| match self.kind {
-                        SetupKind::Channels => render_channels(ui, &mut self.draft, backend),
+                        SetupKind::Channels => render_channels(ui, &mut self.draft, backend, hardware),
                         SetupKind::Excitation => render_excitation(ui, &mut self.draft, backend),
                         SetupKind::Modal => render_modal(ui, &mut self.draft),
                         SetupKind::DcRemoval => render_dc_removal(ui, &mut self.draft),
@@ -275,10 +276,9 @@ fn sync_channel_selection(session: &mut SessionConfig, backend: &str) {
     }
 }
 
-fn render_channels(ui: &mut Ui, session: &mut SessionConfig, backend: &str) {
+fn render_channels(ui: &mut Ui, session: &mut SessionConfig, backend: &str, hardware: &HardwareControls) {
     let usb = backend == "usb";
-    // TCP choices depend on the selected device profile. Leave its hardware fields read-only here.
-    let fixed = backend == "netdaq";
+    let uses_profile = usb || backend == "netdaq";
     let lock_first = first_channel_locked(backend);
     let mut enabled_count = session.ai_channels.iter().filter(|ch| ch.enabled).count();
     egui::Grid::new("channel_setup_table").striped(true).spacing([8., 6.]).show(ui, |ui| {
@@ -310,11 +310,15 @@ fn render_channels(ui: &mut Ui, session: &mut SessionConfig, backend: &str) {
                         enabled_count -= 1;
                     }
                 }
-                ui.add_enabled_ui(!fixed, |ui| {
-                    acquisition_view::render_full_scale_combo(ui, &mut ch.full_scale, 82.)
-                });
-                ui.add_enabled_ui(!fixed, |ui| render_coupling(ui, ch, usb));
-                ui.add_enabled(!fixed && !usb, DragValue::new(&mut ch.offset).speed(0.01));
+                if uses_profile {
+                    let input = hardware.input(ch);
+                    channel_hardware::render_device_range(ui, ch, input, true, 82.);
+                    channel_hardware::render_device_coupling(ui, ch, input, true, 62.);
+                } else {
+                    acquisition_view::render_full_scale_combo(ui, &mut ch.full_scale, 82.);
+                    render_coupling(ui, ch);
+                }
+                ui.add_enabled(!uses_profile, DragValue::new(&mut ch.offset).speed(0.01));
                 ui.add(egui::TextEdit::singleline(&mut ch.label).desired_width(95.));
                 ui.add(DragValue::new(&mut ch.sensitivity).speed(0.01));
                 ui.add(egui::TextEdit::singleline(&mut ch.engineering_unit).desired_width(65.));
@@ -354,22 +358,17 @@ fn render_channels(ui: &mut Ui, session: &mut SessionConfig, backend: &str) {
     }
 }
 
-fn render_coupling(ui: &mut Ui, channel: &mut ChannelConfig, usb: bool) {
+fn render_coupling(ui: &mut Ui, channel: &mut ChannelConfig) {
     let current = match channel.coupling.as_str() {
-        "bias" if usb => "IEPE",
         "bias" => "Bias",
-        "ac" if !usb => "AC",
+        "ac" => "AC",
         _ => "DC",
     };
-    let modes: &[(&str, &str)] =
-        if usb { &[("dc", "DC"), ("bias", "IEPE")] } else { &[("ac", "AC"), ("dc", "DC"), ("bias", "Bias")] };
     egui::ComboBox::from_id_source("coupling").selected_text(current).width(62.).show_ui(ui, |ui| {
-        for &(key, label) in modes {
+        for (key, label) in [("ac", "AC"), ("dc", "DC"), ("bias", "Bias")] {
             if ui.selectable_value(&mut channel.coupling, key.into(), label).changed() {
                 channel.iepe_enabled = key == "bias";
-                if usb {
-                    channel.iepe_current_ma = 0.;
-                } else if channel.iepe_enabled && channel.iepe_current_ma <= 0. {
+                if channel.iepe_enabled && channel.iepe_current_ma <= 0. {
                     channel.iepe_current_ma = 2.1;
                 }
             }
@@ -648,7 +647,7 @@ mod tests {
                         }
                     });
                     let backend = if kind == SetupKind::Excitation { "simulated" } else { "usb" };
-                    action = dialog.render(ctx, &current, backend, true, Palette::of(false));
+                    action = dialog.render(ctx, &current, backend, &HardwareControls::default(), true, Palette::of(false));
                 })
                 .shapes
             };

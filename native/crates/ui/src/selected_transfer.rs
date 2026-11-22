@@ -5,6 +5,7 @@ use std::sync::{
     Arc, Weak,
 };
 use vna_core::{dsp, filter, time_pair, Dataset};
+use vna_core::transfer_coherence::{Profile, Source};
 use vna_formats::project::AnalysisChannelKey;
 
 #[derive(Clone)]
@@ -49,6 +50,7 @@ pub struct SelectedTransferSpectrum {
     pub keys: [AnalysisChannelKey; 2],
     pub frequencies: Vec<f64>,
     pub values: Vec<Complex64>,
+    pub(crate) coherence: Option<Profile>,
 }
 
 pub(super) struct SelectedTransfer {
@@ -61,6 +63,14 @@ impl Snapshot {
         &self,
         keys: &[AnalysisChannelKey],
     ) -> Option<SelectedTransferInput> {
+        self.time_pair_input(keys, false)
+    }
+
+    pub(crate) fn time_pair_input(
+        &self,
+        keys: &[AnalysisChannelKey],
+        include_archived: bool,
+    ) -> Option<SelectedTransferInput> {
         let [first, second] = keys else {
             return None;
         };
@@ -70,7 +80,7 @@ impl Snapshot {
                 .iter()
                 .enumerate()
                 .find(|(_, entry)| entry.id == key.dataset)?;
-            if self.has_archived_transfer(entry) {
+            if !include_archived && self.has_archived_transfer(entry) {
                 return None;
             }
             let index = entry
@@ -149,6 +159,20 @@ pub(super) fn calculate(
     input: &SelectedTransferInput,
     cancel: &AtomicBool,
 ) -> Option<SelectedTransferSpectrum> {
+    calculate_inner(input, cancel, false)
+}
+
+pub(crate) fn workspace_time_transfer(
+    input: &SelectedTransferInput,
+    cancel: &AtomicBool,
+) -> Option<SelectedTransferSpectrum> {
+    calculate_inner(input, cancel, true)
+}
+
+fn estimate(
+    input: &SelectedTransferInput,
+    cancel: &AtomicBool,
+) -> Option<dsp::Welch> {
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
@@ -178,7 +202,7 @@ pub(super) fn calculate(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let estimate = dsp::welch(
+    let result = dsp::welch(
         &ref_values[slice(ref_values.len())],
         &resp_values[slice(resp_values.len())],
         pair.rate,
@@ -188,6 +212,27 @@ pub(super) fn calculate(
         true,
     )
     .ok()?;
+    (!cancel.load(Ordering::Relaxed)).then_some(result)
+}
+
+fn welch_coherence(spectrum: &dsp::Welch) -> Option<Profile> {
+    let samples = spectrum.frequencies.iter().copied().zip(spectrum.coherence.iter().copied())
+        .filter(|(f, value)| f.is_finite() && *f > 0. && value.is_finite());
+    (samples.clone().take(2).count() == 2).then(|| Profile::from_samples(Source::Welch, samples))
+}
+
+pub(crate) fn workspace_pair_coherence(input: &SelectedTransferInput, cancel: &AtomicBool) -> Option<Profile> {
+    welch_coherence(&estimate(input, cancel)?)
+}
+
+fn calculate_inner(
+    input: &SelectedTransferInput,
+    cancel: &AtomicBool,
+    preserve_zero: bool,
+) -> Option<SelectedTransferSpectrum> {
+    let estimate = estimate(input, cancel)?;
+    let [reference, response] = &input.channels;
+    let coherence = preserve_zero.then(|| welch_coherence(&estimate)).flatten();
     let gain = response.factor / reference.factor;
     let (frequencies, values): (Vec<_>, Vec<_>) = estimate
         .frequencies
@@ -196,7 +241,10 @@ pub(super) fn calculate(
         .filter_map(|(freq, sample)| {
             let sample = sample * gain;
             let magnitude = sample.norm();
-            (freq.is_finite() && freq > 0. && magnitude.is_finite() && magnitude > 0.)
+            (freq.is_finite()
+                && freq > 0.
+                && magnitude.is_finite()
+                && (preserve_zero || magnitude > 0.))
                 .then_some((freq, sample))
         })
         .unzip();
@@ -204,5 +252,6 @@ pub(super) fn calculate(
         keys: [reference.key.clone(), response.key.clone()],
         frequencies,
         values,
+        coherence,
     })
 }

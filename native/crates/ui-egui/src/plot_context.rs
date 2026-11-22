@@ -3,6 +3,7 @@ pub(super) enum ContextKind {
     Acquisition,
     DetachedAcquisition,
     Analysis,
+    Diagnostic,
 }
 
 #[derive(Clone, Copy)]
@@ -50,6 +51,10 @@ pub(super) fn commands(kind: ContextKind) -> &'static [Command] {
         ContextKind::Analysis => &[
             PreviousZoom, AutoScale, Separator, DataTip, AnalysisCursor, ClearTips, Separator,
             Rename, LegendSize, Delete, Manage, Separator, Copy,
+        ],
+        ContextKind::Diagnostic => &[
+            PreviousZoom, AutoScale, Separator, DataTip, AnalysisCursor, ClearTips, Separator,
+            Rename, LegendSize, Separator, Copy,
         ],
     }
 }

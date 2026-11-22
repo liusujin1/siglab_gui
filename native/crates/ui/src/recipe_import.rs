@@ -14,6 +14,13 @@ pub fn series(
     trace: TraceKind,
     cancel: &AtomicBool,
 ) -> Result<Option<WorkspaceCurve>> {
+    if trace == TraceKind::Frf {
+        let Some((source, _)) = snapshot.workspace_transfer_choices().into_iter()
+            .find(|(_, name)| name == label) else { return Ok(None); };
+        let mut curve = crate::workspace_input::prepare(snapshot, source, false, cancel)?;
+        curve.provenance.metadata.insert("workspace_dataset_transfer".into(), true.into());
+        return Ok(Some(curve));
+    }
     let (series_label, occurrence) = label
         .rsplit_once('#')
         .and_then(|(base, index)| {
@@ -54,13 +61,44 @@ pub fn series(
             "有多个已打开的数据文件匹配 {label}"
         )));
     }
+    let mut curve = dataset_series(snapshot, entry, channel, label, trace, cancel)?;
+    if let Some(curve) = curve.as_mut().filter(|curve| curve.provenance.parent_ids.is_empty()) {
+        crate::workspace_input::bind_dataset_input(curve, entry, channel);
+    }
+    Ok(curve)
+}
+
+pub(crate) fn live_target<'a>(
+    snapshot: &Snapshot, curve: &'a WorkspaceCurve,
+) -> Option<(crate::workspace_input::DatasetInput, &'a str)> {
+    let metadata = &curve.provenance.metadata;
+    let label = metadata.get("python_series_label")?.as_str()?;
+    let dataset = metadata.get("analysis_dataset")?.as_u64()?;
+    let channel = usize::try_from(metadata.get("workspace_dataset_input_index")?.as_u64()?).ok()?;
+    let channel_name = metadata.get("analysis_channel")?.as_str()?;
+    let entry = snapshot.datasets.iter().find(|entry| entry.id == dataset)?;
+    let source_file = curve.provenance.source_files.first()?;
+    (entry.source == std::path::Path::new(source_file)
+        && entry.dataset.channel_names.get(channel).is_some_and(|name| name == channel_name))
+        .then_some((crate::workspace_input::DatasetInput { dataset, channel }, label))
+}
+
+pub(crate) fn dataset_series(
+    snapshot: &Snapshot,
+    entry: &crate::runtime::DatasetEntry,
+    channel: usize,
+    label: &str,
+    trace: TraceKind,
+    cancel: &AtomicBool,
+) -> Result<Option<WorkspaceCurve>> {
     if cancel.load(Ordering::Relaxed) {
-        return Err(Error::Invalid("已取消加载处理配方".into()));
+        return Err(Error::Invalid("已取消读取曲线数据".into()));
     }
 
+    let Some(channel_name) = entry.dataset.channel_names.get(channel) else { return Ok(None); };
     let archived = if trace == TraceKind::Psd {
         let archived_index = entry.archived_channels().iter()
-            .position(|name| name == &entry.dataset.channel_names[channel]).unwrap_or(channel);
+            .position(|name| name == channel_name).unwrap_or(channel);
         let per_bin = || {
             let power = foundation::stored(snapshot, entry, TraceKind::Autospectrum, archived_index, None)?;
             let metadata = &power.provenance.metadata;
@@ -188,6 +226,78 @@ mod tests {
         assert!(original.y.iter().any(|&value| value > 0.));
         for (old, new) in original.y.iter().zip(&adjusted.y) {
             assert!((old * 4. - new).abs() <= 1e-10 + new.abs() * 1e-6);
+        }
+    }
+
+    #[test]
+    fn workspace_operation_applies_displayed_psd_and_imported_psd_in_one_undo_step() {
+        use crate::runtime::{WorkspacePowerSource, WorkspaceRequest};
+        use vna_core::workspace::{power_operation::Operation, Command};
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let bridge = root.join("../../target/format-bridge/Release/vna_formats.dll");
+        if std::env::var_os("VNA_FORMATS_DLL").is_none() && bridge.is_file() {
+            std::env::set_var("VNA_FORMATS_DLL", bridge);
+        }
+        let runtime = Runtime::start(Product::Analysis);
+        let request = |request| {
+            let revision = runtime.snapshot().revision;
+            runtime.request(request);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let view = runtime.snapshot();
+                if !view.busy && view.revision > revision {
+                    assert!(view.error.is_none(), "{:?}", view.error);
+                    return view;
+                }
+                assert!(Instant::now() < deadline, "{}", view.status);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let sample = root.join("../../../dsa/vna/sample.vna");
+        let input = request(Request::Load { path: sample });
+        let loaded = &input.datasets[0];
+        let mut raw = dataset_series(&input, loaded, 0, "运算输入", TraceKind::Psd, &AtomicBool::new(false))
+            .unwrap().unwrap();
+        let powers = raw.data.as_real().unwrap();
+        raw.id = 0;
+        let before = request(Request::Workspace(WorkspaceRequest::AddCurves(vec![raw])));
+        let mut display = before.workspace.curves.last().unwrap().clone();
+        let saved_id = display.id;
+        display.name = "当前换算图".into();
+        display.data = CurveData::real(RealCurve {
+            x: powers.x.clone(), y: powers.y.iter().map(|value| value * 2.).collect(),
+        });
+        let (committed, receipt) = std::sync::mpsc::channel();
+        let result = request(Request::Workspace(WorkspaceRequest::OperatePower {
+            sources: [
+                WorkspacePowerSource::CurrentResult(saved_id),
+                WorkspacePowerSource::Dataset { id: loaded.id, channel: 0 },
+            ],
+            current_results: vec![(WorkspacePowerSource::CurrentResult(saved_id), display)],
+            display: crate::mimo_display::MimoDisplay {
+                quantity: vna_core::ground::Quantity::Original, highpass: None,
+            },
+            operation: Operation::Subtract,
+            name: "运算输入".into(),
+            committed,
+        }));
+        let committed_revision = receipt.try_recv().unwrap();
+        assert!(result.revision >= committed_revision);
+        assert_eq!(result.workspace.curves.len(), before.workspace.curves.len() + 1);
+        let curve = result.workspace.curves.last().unwrap();
+        assert_eq!(result.last_derivation_ids, [curve.id]);
+        assert_eq!(curve.name, "运算输入#2");
+        let data = curve.data.as_real().unwrap();
+        let positive = vna_core::curves::sorted_points(&powers.x, &powers.y, true);
+        assert_eq!(data.x, positive.x);
+        for (&power, &value) in positive.y.iter().zip(&data.y) {
+            assert!((power - value).abs() <= 1e-10 + power.abs() * 1e-6);
+        }
+        let undo = request(Request::Workspace(WorkspaceRequest::Execute(Command::Undo)));
+        assert_eq!(undo.workspace.curves.len(), before.workspace.curves.len());
+        for (restored, original) in undo.workspace.curves.iter().zip(&before.workspace.curves) {
+            assert_eq!((restored.id, &restored.data), (original.id, &original.data));
         }
     }
 }

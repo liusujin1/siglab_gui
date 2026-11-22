@@ -1,6 +1,6 @@
 use crate::{ChannelConfig, Error, Frame, Result, SessionConfig};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::io::{Read, Write};
+use serde::{de::{self, DeserializeOwned}, Deserialize, Deserializer, Serialize};
+use std::{collections::BTreeMap, io::{Read, Write}};
 
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -10,7 +10,9 @@ const MAGIC: &[u8; 4] = b"VNAR";
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Command {
     Enumerate,
-    ProbeNetDaq { device: String },
+    DiscoverHardware,
+    ProbeNetDaq { device: String, #[serde(default)] channels: Vec<u8> },
+    ProbeUsb { index: u8, channels: Vec<u8>, timeout_ms: u16 },
     Configure { backend: String, device: Option<String>, profile: Option<String>, session: SessionConfig },
     Start,
     Read,
@@ -22,7 +24,9 @@ pub enum Command {
 pub enum Event {
     Ready,
     Devices { devices: Vec<Device> },
-    NetDaqProbed { descriptor_hex: String },
+    UsbCandidates { devices: Vec<Device> },
+    NetDaqProbed { report: NetDaqProbe },
+    UsbProbed { report: Option<UsbProbe> },
     Configured {
         actual_sample_rate: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,6 +50,62 @@ pub struct Device {
     pub calibration_verified: bool,
     #[serde(default)]
     pub is_simulated: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsbProbe {
+    pub index: u8,
+    pub descriptor_hex: String,
+    pub firmware_hex: String,
+    #[serde(deserialize_with = "deserialize_probe_channels")]
+    pub channels: BTreeMap<u8, ChannelProbe>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetDaqProbe {
+    pub descriptor_hex: String,
+    pub firmware_hex: String,
+    #[serde(deserialize_with = "deserialize_probe_channels")]
+    pub channels: BTreeMap<u8, ChannelProbe>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelProbe {
+    #[serde(rename = "type")]
+    pub channel_type: u8,
+    pub config_bytes: u8,
+    pub current_configuration_hex: String,
+}
+
+fn deserialize_probe_channels<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<u8, ChannelProbe>, D::Error> {
+    // A tagged IPC event buffers the JSON object keys as strings before decoding the payload.
+    BTreeMap::<String, ChannelProbe>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(number, report)| number.parse().map(|number| (number, report)).map_err(de::Error::custom))
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn usb_probe_channel_keys_round_trip_through_tagged_event() {
+    let report = UsbProbe {
+        index: 0,
+        descriptor_hex: String::new(),
+        firmware_hex: String::new(),
+        channels: BTreeMap::from([(3, ChannelProbe {
+            channel_type: 0,
+            config_bytes: 1,
+            current_configuration_hex: "01".into(),
+        })]),
+    };
+    let mut wire = Vec::new();
+    write_message(&mut wire, &Event::UsbProbed { report: Some(report) }).unwrap();
+    let Event::UsbProbed { report: Some(report) } = read_message(&mut wire.as_slice()).unwrap() else {
+        panic!("expected USB probe report");
+    };
+    assert_eq!(report.channels[&3].current_configuration_hex, "01");
 }
 
 pub fn write_message<T: Serialize>(out: &mut impl Write, value: &T) -> Result<()> {

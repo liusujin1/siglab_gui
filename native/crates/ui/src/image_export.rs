@@ -82,6 +82,14 @@ pub struct Bitmap {
 }
 
 impl Bitmap {
+    pub fn from_bgra(width: i32, height: i32, pixels: Vec<u8>) -> Result<Self> {
+        let size = i64::from(width) * i64::from(height);
+        if width <= 0 || height <= 0 || size > 16_777_216 || pixels.len() != size as usize * 4 {
+            return Err(Error::Invalid("图像尺寸或像素数据无效".into()));
+        }
+        Ok(Self { width, height, pixels })
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
         write_bgra(path, self.width, self.height, &self.pixels)
     }
@@ -94,31 +102,6 @@ impl Bitmap {
         let _clipboard = Clipboard::new_attempts_for(window as _, 5)
             .map_err(|error| Error::Invalid(format!("无法打开剪贴板：{error}")))?;
         raw::set(CF_DIB, &dib).map_err(|error| Error::Invalid(format!("无法复制图像：{error}")))
-    }
-}
-
-pub fn read_window_region(window: isize, area: [i32; 4]) -> Result<Bitmap> {
-    use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetClientRect};
-    let [left, top, right, bottom] = area;
-    unsafe {
-        let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        if GetClientRect(window, &mut client) == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let bounds = RECT {
-            left: left.max(client.left), top: top.max(client.top),
-            right: right.min(client.right), bottom: bottom.min(client.bottom),
-        };
-        let width = bounds.right - bounds.left;
-        let height = bounds.bottom - bounds.top;
-        if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > 16_777_216 {
-            return Err(Error::Invalid("绘图导出范围无效或过大".into()));
-        }
-        let source = GetDC(window);
-        if source == 0 { return Err(std::io::Error::last_os_error().into()); }
-        let result = read_region(source, bounds);
-        ReleaseDC(window, source);
-        result
     }
 }
 

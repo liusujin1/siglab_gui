@@ -253,6 +253,7 @@ pub struct RecordingReader {
     started_ns: u64,
     completed: bool,
     manifest: PathBuf,
+    manifest_recording: bool,
     sample_origin: u64,
     dasp: Option<crate::dasp::Recording>,
     provenance: BTreeMap<String, Value>,
@@ -293,6 +294,7 @@ impl RecordingReader {
                 session, channels, sample_rate: dasp.sample_rate, total_samples: dasp.total_samples,
                 segments: Vec::new(), segment_index: 0, reader: None, remaining: 0, frame_index: 0,
                 position: 0, started_ns: 0, completed: true, manifest: path.canonicalize()?,
+                manifest_recording: false,
                 sample_origin: 0, dasp: Some(dasp), provenance,
             });
         }
@@ -305,6 +307,7 @@ impl RecordingReader {
                 total_samples: segment.samples, segments: vec![(path.clone(), segment.samples, false)],
                 segment_index: 0, reader: None, remaining: 0, frame_index: 0, position: 0,
                 started_ns: 0, completed: false, manifest: path, sample_origin: segment.origin,
+                manifest_recording: false,
                 dasp: None, provenance: segment.provenance,
             });
         }
@@ -314,7 +317,11 @@ impl RecordingReader {
         if document["format"] != "python_vna_continuous_manifest" || document["format_version"] != 1 {
             return Err(Error::Invalid("Unsupported recording manifest".into()));
         }
-        let binary=document["storage_format"]=="binary"||document["binary_format"]=="python_vna_continuous_binary_float64";
+        let binary = document["storage_format"].as_str().is_some_and(|format| {
+            matches!(format.trim().to_ascii_lowercase().as_str(), "binary" | "bin")
+        }) || document["binary_format"].as_str().is_some_and(|format| {
+            format.to_ascii_lowercase().contains("binary")
+        });
         let session: SessionConfig = serde_json::from_value(document["session"].clone())?;
         let channels: Vec<String> = serde_json::from_value(document["channel_names"].clone())?;
         let sample_rate = document["sample_rate"].as_f64().ok_or_else(|| Error::Invalid("Missing sample rate".into()))?;
@@ -354,7 +361,9 @@ impl RecordingReader {
                 return Err(Error::Invalid("Recording manifest contains a sample gap".into()));
             }
             total = total.checked_add(samples).ok_or_else(|| Error::Invalid("Recording total overflow".into()))?;
-            let binary=entry["storage_format"].as_str().map_or(binary,|value|value=="binary");
+            let binary = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("bin"))
+                || entry["storage_format"].as_str().filter(|format| !format.is_empty())
+                    .map_or(binary, |format| format.eq_ignore_ascii_case("binary"));
             segments.push((path, samples,binary));
         }
         if document["total_samples"].as_u64().map_or(false,|count|count!=total) {
@@ -364,7 +373,7 @@ impl RecordingReader {
             segment_index: 0, reader: None, remaining: 0, frame_index: 0,position:0,
             started_ns:document["start_unix_ns"].as_u64().unwrap_or(0),
             completed:document["completed"].as_bool().unwrap_or(false),
-            manifest:std::fs::canonicalize(manifest)?, sample_origin: 0,
+            manifest:std::fs::canonicalize(manifest)?, sample_origin: 0, manifest_recording: true,
             dasp: None, provenance: recording_provenance(|key| document["daq_provenance"].get(key)) })
     }
     fn open_segment(&mut self,index:usize,offset:u64,cancel:&AtomicBool)->Result<()> {
@@ -526,7 +535,20 @@ pub fn sample_range_from_seconds(
     {
         return Err(Error::Invalid("记录时间区间无效".into()));
     }
-    Ok(range::sample_range(total, absolute.saturating_sub(start), dataset.sample_rate, binary, seconds))
+    let origin = absolute.saturating_sub(start);
+    if let Some(spans) = metadata.get("recording_binary_spans") {
+        let spans: Vec<[u64; 2]> = serde_json::from_value(spans.clone())?;
+        if spans.iter().any(|&[start, end]| start >= end || end > total)
+            || spans.windows(2).any(|pair| pair[0][1] > pair[1][0])
+        {
+            return Err(Error::Invalid("连续记录分段区间无效".into()));
+        }
+        return Ok(range::mixed_sample_range(total, origin, dataset.sample_rate, &spans, seconds));
+    }
+    if metadata.get("recording_text_manifest").and_then(Value::as_bool) == Some(true) {
+        return Ok(range::text_manifest_sample_range(total, dataset.sample_rate, seconds));
+    }
+    Ok(range::sample_range(total, origin, dataset.sample_rate, binary, seconds))
 }
 
 fn load_range(mut reader:RecordingReader,start:u64,end:u64,cancel:&AtomicBool,
@@ -551,6 +573,27 @@ fn load_range(mut reader:RecordingReader,start:u64,end:u64,cancel:&AtomicBool,
     }
     if cancel.load(Ordering::Relaxed){return Err(Error::Invalid("已取消记录读取".into()));}
     let mut metadata=reader.metadata(start,count);
+    if reader.segments.iter().any(|segment| segment.2)
+        && reader.segments.iter().any(|segment| !segment.2)
+    {
+        let mut offset = 0;
+        let mut spans: Vec<[u64; 2]> = Vec::new();
+        for (_, samples, binary) in &reader.segments {
+            let end = offset + samples;
+            if *binary && offset < end {
+                if let Some(previous) = spans.last_mut().filter(|previous| previous[1] == offset) {
+                    previous[1] = end;
+                } else {
+                    spans.push([offset, end]);
+                }
+            }
+            offset = end;
+        }
+        metadata.insert("recording_binary_spans".into(), json!(spans));
+    } else if reader.manifest_recording && !reader.segments.iter().any(|segment| segment.2)
+    {
+        metadata.insert("recording_text_manifest".into(), json!(true));
+    }
     if timestamps.iter().any(|v|!v.is_null()){metadata.insert("sample_unix_ns".into(),json!(timestamps));}
     let path=&reader.manifest;
     Ok(Dataset { title: path.file_name().unwrap_or_default().to_string_lossy().into(),

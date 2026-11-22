@@ -110,6 +110,8 @@ pub struct Annotation {
     pub curve_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_offset: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_quadrant: Option<[bool; 2]>,
 }
 pub const ANNOTATION_OFFSET_LIMIT: f32 = 4096.;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,6 +252,10 @@ pub struct PlotView {
     pub vc_levels: Option<Vec<vna_core::vc::Level>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interpolation: Option<vna_core::resample::PlotGrid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_interpolations: Option<Arc<Vec<vna_core::resample::PlotGrid>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interpolation_steps: Option<Arc<Vec<vna_core::resample::PlotInterpolation>>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cleared: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -265,7 +271,8 @@ impl Default for PlotView {
             removed_curves: Default::default(), value_mode: None, acquisition_value_log: None,
             channel_selection: None, integration_index: None, show_vna_spectra: false, vna_reference: None,
             legacy_window_correction: None, legacy_display_units: false, overlays_visible: None,
-            vc_levels: None, interpolation: None, cleared: false, held_curves: Vec::new() }
+            vc_levels: None, interpolation: None, previous_interpolations: None, interpolation_steps: None,
+            cleared: false, held_curves: Vec::new() }
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -359,7 +366,9 @@ impl Display {
             {
                 return Err(Error::Invalid("工程图窗的字号或标题无效".into()));
             }
-            if let Some(grid) = view.interpolation { grid.validate()?; }
+            for grid in view.previous_interpolations.iter().flat_map(|grids| grids.iter()).chain(&view.interpolation) {
+                grid.validate()?;
+            }
             if view.held_curves.len() > HELD_CURVES_LIMIT
                 || view.held_curves.iter().map(|curve| curve.x.len()).sum::<usize>() > HELD_POINTS_LIMIT {
                 return Err(Error::Invalid("工程中的保持曲线超出上限".into()));
@@ -383,6 +392,16 @@ impl Display {
                 }
             }
             let valid_curve_key = |key: &str| !key.trim().is_empty() && key.len() <= 2048;
+            for step in view.interpolation_steps.iter().flat_map(|steps| steps.iter()) {
+                step.grid.validate()?;
+                if step.curve_keys.as_ref().is_some_and(|keys| {
+                    keys.is_empty() || keys.iter().any(|key| !valid_curve_key(key))
+                }) || step.psd_labels.len() > 1024 || step.psd_labels.iter().any(|(key, label)| {
+                    !valid_curve_key(key) || !step.applies_to(key) || label.trim().is_empty() || label.len() > 4096
+                }) {
+                    return Err(Error::Invalid("工程中的插值曲线标识无效".into()));
+                }
+            }
             if view.cursor.map_or(false, |v| !v.is_finite()) || view.annotations.len() > 1024
                 || view.annotations.iter().chain(view.markers.iter().flatten())
                     .any(|v| !v.x.is_finite() || !v.y.is_finite() || v.name.len() > 1024

@@ -71,6 +71,9 @@ try {
 
     $notices = New-Object Text.StringBuilder
     [void]$notices.AppendLine('PythonVNA Rust preview - third-party licenses')
+    [void]$notices.AppendLine("`r`n===== NumPy SeedSequence and PCG64 [MIT] =====")
+    [void]$notices.AppendLine([IO.File]::ReadAllText((Join-Path $nativeRoot 'third-party\notices\numpy-pcg64.txt')))
+    [void]$notices.AppendLine([IO.File]::ReadAllText((Join-Path $nativeRoot 'third-party\notices\numpy-ziggurat.txt')))
     foreach ($package in ($metadata.packages | Where-Object source | Sort-Object name,version)) {
         [void]$notices.AppendLine("`r`n===== $($package.name) $($package.version) [$($package.license)] =====")
         $licenses = @(Get-ChildItem -LiteralPath (Split-Path -Parent $package.manifest_path) -File |

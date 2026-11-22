@@ -7,7 +7,9 @@ use vna_core::{
     coupling::{Direction, Evaluation, MatrixGroup, Model},
     ground::{self, Quantity, RealCurve},
     mimo::MatrixSpectrum,
-    units, Error, Result,
+    resample::visible_psd_time,
+    traces::XAxisUnit,
+    units, vc, Error, Result,
 };
 
 #[path = "mimo_display_power.rs"]
@@ -138,28 +140,31 @@ pub struct PlotCurve {
     pub unit: String,
     pub data: RealCurve,
     pub reference: bool,
-    time_psd: Option<RealCurve>,
+    time_psd: Option<TimePsd>,
 }
 
 impl PlotCurve {
-    pub fn resynthesize(&self, grid: vna_core::resample::PlotGrid) -> Option<Result<RealCurve>> {
-        use vna_core::resample::{self, PlotGrid};
-        let psd = self.time_psd.as_ref()?;
+    pub fn time_psd(&self) -> Option<&TimePsd> {
+        self.time_psd.as_ref()
+    }
+}
+
+pub struct TimePsd {
+    pub spectrum: RealCurve,
+    pub vc_level: Option<vna_core::vc::Level>,
+}
+
+impl TimePsd {
+    pub fn resynthesize(&self, label: &str, grid: vna_core::resample::PlotGrid) -> Option<Result<RealCurve>> {
+        use vna_core::resample::PlotGrid;
         if let Err(error) = grid.validate() {
             return Some(Err(error));
         }
-        let (step, duration, points) = match grid {
-            PlotGrid::TimeStep { step_s, duration_s } => (step_s, duration_s, None),
-            PlotGrid::TimePoints { count, duration_s } => (duration_s / (count - 1) as f64, duration_s, Some(count)),
-            PlotGrid::Frequency { .. } => return None,
-        };
-        let Some((rate, count)) = time_grid::interpolation_grid(&psd.x, step, duration, points) else {
-            return Some(Err(Error::Invalid("近似时域的采样网格无效".into())));
-        };
-        let seed = self.label.bytes().fold(step.to_bits() ^ duration.to_bits() ^ count as u64, |seed, byte| {
-            (seed ^ u64::from(byte)).wrapping_mul(1_099_511_628_211)
-        });
-        Some(resample::resynthesize_time_plot(psd, rate, count, seed))
+        if matches!(grid, PlotGrid::Frequency { .. }) {
+            return None;
+        }
+        Some(visible_psd_time::interpolate(&self.spectrum, label, grid, self.vc_level)
+            .ok_or_else(|| Error::Invalid("近似时域的采样网格无效".into())))
     }
 }
 
@@ -179,28 +184,31 @@ impl PlotData {
     ) -> Result<Self> {
         let mut plot = Self { source: Arc::downgrade(result), options, curves: Vec::new() };
         let primary = if result.verification.is_some() { "反推输入" } else { "响应" };
+        let independent_inverse = (result.direction == Some(Direction::InverseIndependent)
+            && !result.psd_sources.is_empty())
+            .then_some((model.output_names.as_slice(), result.psd_sources.as_slice()));
         let joint = |group| result.direction != Some(Direction::InverseIndependent)
             && result.can_synthesize(model, group);
         match options.scope {
             ResultScope::All => {
                 plot.append(result.axes(model, MatrixGroup::Primary), &result.spectrum,
-                    primary, false, joint(MatrixGroup::Primary), None, cancel)?;
+                    primary, false, joint(MatrixGroup::Primary), None, independent_inverse, cancel)?;
                 if let Some(check) = &result.verification {
                     plot.append(result.axes(model, MatrixGroup::Reconstructed), &check.reconstructed,
-                        "重建响应", false, joint(MatrixGroup::Reconstructed), None, cancel)?;
+                        "重建响应", false, joint(MatrixGroup::Reconstructed), None, independent_inverse, cancel)?;
                 }
             }
             ResultScope::Axis(MatrixGroup::Primary, axis) => {
                 plot.append(result.axes(model, MatrixGroup::Primary), &result.spectrum,
-                    primary, false, joint(MatrixGroup::Primary), Some(axis), cancel)?;
+                    primary, false, joint(MatrixGroup::Primary), Some(axis), independent_inverse, cancel)?;
             }
             ResultScope::Axis(MatrixGroup::Reconstructed, axis) => {
                 let check = result.verification.as_ref()
                     .ok_or_else(|| Error::Invalid("当前结果没有响应校核".into()))?;
                 let axes = result.axes(model, MatrixGroup::Reconstructed);
-                plot.append(axes, &check.target, "目标响应", true, false, Some(axis), cancel)?;
+                plot.append(axes, &check.target, "目标响应", true, false, Some(axis), independent_inverse, cancel)?;
                 plot.append(axes, &check.reconstructed, "重建响应", false,
-                    joint(MatrixGroup::Reconstructed), Some(axis), cancel)?;
+                    joint(MatrixGroup::Reconstructed), Some(axis), independent_inverse, cancel)?;
             }
         }
         Ok(plot)
@@ -208,7 +216,8 @@ impl PlotData {
 
     fn append(
         &mut self, (names, units): (&[String], &[String]), spectrum: &MatrixSpectrum,
-        label: &str, reference: bool, joint: bool, focused: Option<usize>, cancel: &AtomicBool,
+        label: &str, reference: bool, joint: bool, focused: Option<usize>,
+        independent_inverse: Option<(&[String], &[String])>, cancel: &AtomicBool,
     ) -> Result<()> {
         let mode = self.options.mode;
         let axes = match focused {
@@ -220,7 +229,7 @@ impl PlotData {
             (seed ^ u64::from(byte)).wrapping_mul(1_099_511_628_211)
         });
         let joint_time = if mode == ResultMode::Time && joint {
-            joint_preview(spectrum, seed, cancel)
+            vna_core::mimo::synthesize_joint_preview(spectrum, seed, cancel)?
         } else {
             None
         };
@@ -257,17 +266,29 @@ impl PlotData {
                 }
                 ResultMode::Time => {
                     let psd = displayed();
-                    let curve = if let Some((rate, samples)) = &joint_time {
-                        let y = display.time(&samples[axis], *rate)?;
+                    let basis = visible_psd_time::positive_points(&psd.x, &psd.y);
+                    let target = independent_inverse.and_then(|(target_axes, sources)| {
+                        target_axes.get(axis).zip(sources.get(axis))
+                    });
+                    let vc_level = target.filter(|_| label != "反推输入")
+                        .and_then(|(_, source)| vc::Level::from_name(source));
+                    let curve = if let Some(preview) = &joint_time {
+                        let rate = preview.sample_rate;
+                        let y = display.time(&preview.channels[axis], rate)?;
                         RealCurve { x: (0..y.len()).map(|i| i as f64 / rate).collect(), y }
+                    } else if let Some((target_axis, source)) = target {
+                        let source_label = target_source_label(target_axis, source);
+                        let result_label = curve_label(&names[axis], label, true);
+                        let Some(curve) = visible_psd_time::synthesize_result(
+                            &basis, &result_label, &source_label, vc_level,
+                        ) else { continue; };
+                        curve
                     } else {
                         let Some((rate, count)) = time_grid::preview_grid(&psd.x) else { continue; };
                         scalar_preview(&psd, rate, count, seed.wrapping_add(axis as u64))?
                     };
-                    let (x, y): (Vec<_>, Vec<_>) = psd.x.into_iter().zip(psd.y)
-                        .filter(|(f, power)| *f > 0. && *power > 0.).unzip();
-                    if x.len() >= 2 {
-                        time_psd = Some(RealCurve { x, y });
+                    if basis.x.len() >= 2 {
+                        time_psd = Some(TimePsd { spectrum: basis, vc_level });
                     }
                     (curve, display.conversion.unit)
                 }
@@ -280,6 +301,14 @@ impl PlotData {
             self.curves.push(PlotCurve { label: title, unit, data, reference, time_psd });
         }
         Ok(())
+    }
+}
+
+fn target_source_label(target_axis: &str, source: &str) -> String {
+    match target_axis.split_once(' ') {
+        Some(("基底", axis)) => format!("目标地基响应{axis}: {source}"),
+        Some(("顶部", axis)) => format!("目标顶部响应{axis}: {source}"),
+        _ => format!("目标{target_axis}响应: {source}"),
     }
 }
 
@@ -314,15 +343,6 @@ fn scalar_preview(psd: &RealCurve, rate: f64, count: usize, seed: u64) -> Result
     vna_core::resample::synthesize(psd, rate, count, seed)
 }
 
-fn joint_preview(spectrum: &MatrixSpectrum, seed: u64, cancel: &AtomicBool) -> Option<(f64, Vec<Vec<f64>>)> {
-    // The original infers the joint grid from the first channel's positive diagonal.
-    let first: Vec<_> = spectrum.frequencies.iter().copied().zip(&spectrum.values)
-        .filter_map(|(f, bin)| (bin[0][0].re > 0.).then_some(f)).collect();
-    let (rate, count) = time_grid::preview_grid(&first)?;
-    let samples = vna_core::mimo::synthesize(spectrum, rate, count, seed, cancel, &mut |_, _| {}).ok()?;
-    Some((rate, samples))
-}
-
 fn export_label(label: &str) -> String {
     let header: String = label
         .chars()
@@ -345,7 +365,7 @@ pub(super) fn write(
     let curves: Vec<_> = plot.curves.iter().map(|curve| ExportCurve {
         label: &curve.label, unit: &curve.unit, x: &curve.data.x, y: &curve.data.y,
     }).collect();
-    write_curves(path, plot.options.mode, &curves, cancel)
+    write_curves(path, plot.options.mode, &curves, XAxisUnit::Native, cancel)
 }
 
 pub struct ExportCurve<'a> {
@@ -356,7 +376,7 @@ pub struct ExportCurve<'a> {
 }
 
 pub fn write_curves(
-    path: &Path, mode: ResultMode, curves: &[ExportCurve<'_>], cancel: &AtomicBool,
+    path: &Path, mode: ResultMode, curves: &[ExportCurve<'_>], x_unit: XAxisUnit, cancel: &AtomicBool,
 ) -> Result<()> {
     let rows = curves.iter().map(|curve| curve.x.len().min(curve.y.len())).max().unwrap_or(0);
     if rows == 0 || cancel.load(Ordering::Relaxed) {
@@ -390,7 +410,7 @@ pub fn write_curves(
             for curve in curves {
                 if let Some((x, y)) = curve.x.get(index).zip(curve.y.get(index))
                     .filter(|(x, y)| x.is_finite() && y.is_finite()) {
-                    row.push_field(&x.to_string());
+                    row.push_field(&x_unit.canonical(*x).to_string());
                     row.push_field(&y.to_string());
                 } else {
                     row.push_field("");

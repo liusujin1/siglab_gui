@@ -10,6 +10,7 @@ import tempfile
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from python_vna.analysis_data import load_continuous_channels, load_continuous_recording
 from python_vna.continuous_recording import ContinuousDatWriter, iter_dat_frames
 from python_vna.daq.base import BackendFrame
 from python_vna.daq.replay import ReplaySource
@@ -143,6 +144,30 @@ def main():
                     np.testing.assert_allclose(restored[:, 1:].T, expected[:, start:start + count],
                                                rtol=1e-6, atol=1e-10)
                     checks += 1
+            if storage == "text" and compressed:
+                manifest_path = path / "manifest.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                segment = manifest["segments"][1]
+                np.asarray(expected[:, 16:32].T, dtype="<f8").tofile(path / "mixed.BIN")
+                segment["path"] = "mixed.BIN"
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                source = load_continuous_recording(manifest_path)
+                for lower, upper, start, end in [
+                    (14.75, 18.25, 15, 20),
+                    (30.75, 33.25, 30, 34),
+                ]:
+                    time, samples = load_continuous_channels(
+                        source, names, start_s=lower / 1024., end_s=upper / 1024.,
+                    )
+                    np.testing.assert_array_equal(time, np.arange(start, end) / 1024.)
+                    subprocess.run([str(checker), "--recording-range", str(path),
+                                    "--start-sample", str(start), "--end-sample", str(end),
+                                    "--output", str(result), "--no-dialog"], check=True, timeout=30)
+                    dataset = json.loads(result.read_text(encoding="utf-8"))
+                    assert dataset["metadata"]["recording_binary_spans"] == [[16, 32]]
+                    np.testing.assert_allclose(dataset["values"], [samples[name] for name in names],
+                                               rtol=1e-6, atol=1e-10)
+                    checks += 1
         frame_path = root / "native-frame.json"
         session_path = root / "native-session.json"
         native_record = root / "native-text"
@@ -168,7 +193,7 @@ def main():
         np.testing.assert_equal(np.concatenate(output, axis=1), original)
         checks += 1
         checks += check_dasp(checker, root)
-    print(f"{checks} Python binary/plain/ZIP/gzip/DASP recording range/export checks passed.")
+    print(f"{checks} Python binary/plain/ZIP/gzip/mixed/DASP recording range/export checks passed.")
 
 
 if __name__ == "__main__":

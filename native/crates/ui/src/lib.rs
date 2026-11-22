@@ -21,6 +21,8 @@ mod mimo_window;
 pub mod mimo_display;
 pub mod workspace_display;
 pub mod workspace_export;
+pub mod workspace_input;
+mod workspace_input_labels;
 mod mimo_transfer;
 pub mod foundation;
 mod recipe_import;
@@ -36,6 +38,10 @@ mod import_window;
 pub mod image_export;
 mod shape_window;
 pub use shape_window::Scene as ModalShapeScene;
+pub use vna_daq::{
+    netdaq::{channel_controls as netdaq_channel_controls, preview_profile as preview_netdaq_profile, validate_address as validate_netdaq_address},
+    usb::{read_profile as read_usb_profile, dasp::{build as build_dasp_usb_profile, save as save_dasp_usb_profile}},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Product { Test, Analysis }

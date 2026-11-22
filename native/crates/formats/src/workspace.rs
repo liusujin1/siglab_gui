@@ -1,7 +1,8 @@
 use crate::{format_error,session};
 use serde::{Deserialize,Serialize};
 use std::{fs::{self, File},io::{BufRead,BufReader,Write},path::{Path, PathBuf}};
-use vna_core::{curves::{DerivationOptions, Direction, OutputQuantity}, ground::{Quantity, RealCurve},
+use vna_core::{curves::{DerivationOptions, DerivationScalar, Direction, OutputQuantity, ResultPsdProfile}, ground::{Quantity, RealCurve},
+    resample::InterpolationDefaults,
     workspace::{Command,CurveData,Document,Provenance,PsdResult,Workspace,WorkspaceCurve},
     traces::TraceKind,Error,Result};
 
@@ -20,16 +21,26 @@ pub fn load(path:&Path)->Result<Document>{
 pub struct CurveReference {
     pub name: String,
     pub unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vc_level: Option<vna_core::vc::Level>,
 }
 
 impl CurveReference {
     pub fn from_curve(curve: &WorkspaceCurve) -> Self {
-        Self { name: curve.name.clone(), unit: curve.unit.clone() }
+        let vc_level = curve.vc_reference_level().filter(|_| curve.db_control_points().is_none());
+        Self { name: curve.name.clone(), unit: curve.unit.clone(), vc_level }
     }
 
     pub fn resolve(&self, workspace: &Document, trace: TraceKind) -> Result<u64> {
-        workspace.curves.iter().find(|curve| curve.name == self.name && curve.unit == self.unit && curve.trace == trace)
+        workspace.curves.iter().find(|curve| curve.trace == trace && self.matches(curve))
             .map(|curve| curve.id).ok_or_else(|| Error::Invalid(format!("工作区缺少配方所需的曲线 {}", self.name)))
+    }
+
+    fn matches(&self, curve: &WorkspaceCurve) -> bool {
+        match self.vc_level {
+            Some(level) => curve.trace == TraceKind::Psd && curve.vc_reference_level() == Some(level),
+            None => curve.name == self.name && curve.unit == self.unit,
+        }
     }
 }
 
@@ -47,6 +58,8 @@ pub struct DerivationRecipe {
     pub name_template: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export_name_template: Option<String>,
+    #[serde(default, skip_serializing_if = "InterpolationDefaults::is_empty")]
+    pub interpolation: InterpolationDefaults,
     pub output_unit: String,
     pub batch: bool,
 }
@@ -63,18 +76,22 @@ impl DerivationRecipe {
 
     pub fn resolve_targets(&self, workspace: &Document) -> Result<Vec<u64>> {
         self.targets.iter().map(|target| {
-            workspace.curves.iter().find(|curve| curve.name == target.name && curve.unit == target.unit
-                && self.accepts_target(curve.trace)).map(|curve| curve.id)
+            workspace.curves.iter().find(|curve| target.matches(curve) && self.accepts_target(curve.trace))
+                .map(|curve| curve.id)
                 .ok_or_else(|| Error::Invalid(format!("工作区缺少配方所需的曲线 {}", target.name)))
         }).collect()
     }
 
     fn validate(&self) -> Result<()> {
         self.options.validate()?;
+        self.interpolation.validate()?;
         if self.format != "pythonvna-native-derivation" || self.version != 1
             || !matches!(self.trace, TraceKind::Psd | TraceKind::Time)
             || (self.trace != TraceKind::Psd && self.result != PsdResult::Psd)
             || self.options.coherence.is_some() || (self.trace == TraceKind::Time && self.coherence.is_some())
+            || self.transfer.vc_level.is_some()
+            || self.coherence.as_ref().is_some_and(|curve| curve.vc_level.is_some())
+            || (self.trace != TraceKind::Psd && self.targets.iter().any(|target| target.vc_level.is_some()))
             || self.targets.is_empty() || self.targets.len() > 128 || (!self.batch && self.targets.len() != 1)
             || self.name_template.len() > 1024 || self.output_unit.trim().is_empty() || self.output_unit.len() > 1024
             || self.export_name_template.as_ref().is_some_and(|value| value.len() > 1024)
@@ -109,11 +126,20 @@ impl DerivationRecipe {
     pub fn prepare(path: &Path, workspace: &Document,
         mut series: impl FnMut(&str, TraceKind) -> Result<Option<WorkspaceCurve>>) -> Result<PreparedRecipe> {
         let document = Self::read_json(path)?;
-        let prepared = if document.get("format").is_some() {
-            PreparedRecipe { recipe: serde_json::from_value(document)?, curves: vec![] }
-        } else {
-            LegacyRecipe::prepare(serde_json::from_value(document)?, workspace, &mut series)?
-        };
+        if document.get("format").is_some() {
+            let recipe: Self = serde_json::from_value(document)?;
+            recipe.validate()?;
+            let mut curves = Vec::new();
+            for level in recipe.targets.iter().filter_map(|target| target.vc_level) {
+                let exists = workspace.curves.iter().chain(&curves)
+                    .any(|curve| curve.trace == TraceKind::Psd && curve.vc_reference_level() == Some(level));
+                if !exists {
+                    curves.push(WorkspaceCurve::vc_reference(level, level.acceleration_psd()));
+                }
+            }
+            return Ok(PreparedRecipe { recipe, curves });
+        }
+        let prepared = LegacyRecipe::prepare(serde_json::from_value(document)?, workspace, &mut series)?;
         prepared.recipe.validate()?;
         Ok(prepared)
     }
@@ -140,12 +166,17 @@ struct LegacyRecipe {
     regularization_floor: f64,
     quantity: String,
     result_mode: String,
+    #[serde(default = "legacy_coherence_enabled")]
     coherence_correction: bool,
     allow_dimensionless: bool,
     output_name_template: String,
     #[serde(default)]
+    interpolation: InterpolationDefaults,
+    #[serde(default)]
     curve_edits: LegacyEdits,
 }
+
+fn legacy_coherence_enabled() -> bool { true }
 
 #[derive(Default, Deserialize)]
 struct LegacyEdits {
@@ -160,8 +191,14 @@ struct LegacyEdits {
 }
 
 fn resolve_legacy_curve<'a>(workspace: &'a Document, key: &LegacyCurve, trace: TraceKind) -> Result<&'a WorkspaceCurve> {
+    if key.curve_type == "vc_reference" {
+        let level = vna_core::vc::Level::from_name(&key.name);
+        return workspace.curves.iter().find(|curve| {
+            curve.trace == trace && level.is_some() && curve.vc_reference_level() == level
+        }).ok_or_else(|| Error::Invalid(format!("工作区缺少 VC 参考线 {}", key.name)));
+    }
     let canonical = |unit: &str| unit.replace('²', "^2").replace(' ', "");
-    let specified_unit = if key.curve_type == "vc_reference" { "" } else { &key.unit };
+    let specified_unit = &key.unit;
     let matching_unit = |curve: &&WorkspaceCurve| curve.trace == trace &&
         (specified_unit.is_empty() || canonical(specified_unit) == canonical(&curve.unit)
             || (trace == TraceKind::Psd && canonical(&vna_core::units::density(specified_unit)) == canonical(&curve.unit)));
@@ -183,17 +220,14 @@ fn ensure_series(workspace: &mut Workspace, key: &LegacyCurve, trace: TraceKind,
         return Ok(());
     }
     let loaded = if key.curve_type == "vc_reference" && trace == TraceKind::Psd {
-        vna_core::vc::LEVELS.into_iter().find(|level| level.name() == key.name)
-            .map(|level| -> Result<_> { Ok(WorkspaceCurve {
-                id: 0, name: key.name.clone(), trace, unit: "(m/s^2)^2/Hz".into(),
-                data: CurveData::real(level.acceleration_on_grid(vc_grid)?),
-                provenance: Provenance { description: "VC 加速度 PSD".into(),
-                    metadata: [("vc_reference".into(), key.name.clone().into())].into(), ..Default::default() },
-                nonpositive_clipped: false,
-            }) }).transpose()?
+        vna_core::vc::Level::from_name(&key.name)
+            .map(|level| level.acceleration_on_grid(vc_grid).map(|psd| WorkspaceCurve::vc_reference(level, psd)))
+            .transpose()?
     } else if key.curve_type == "vc_reference" { None } else { series(&key.name, trace)? };
     if let Some(mut curve) = loaded {
-        curve.provenance.metadata.insert("python_series_label".into(), key.name.clone().into());
+        if trace != TraceKind::Frf {
+            curve.provenance.metadata.insert("python_series_label".into(), key.name.clone().into());
+        }
         workspace.execute(Command::Add { curve })?;
     }
     Ok(())
@@ -214,9 +248,6 @@ impl LegacyRecipe {
             let legacy_points = self.curve_edits.mode == "transfer"
                 && !(self.curve_edits.frequency_hz.is_empty() && self.curve_edits.values_db.is_empty());
             let command = if is_manual {
-                if !legacy_points && !self.curve_edits.mode.is_empty() && self.curve_edits.mode != "transfer" {
-                    return Err(Error::Invalid("旧配方未记录手工传递率的控制点".into()));
-                }
                 let control = if legacy_points {
                     RealCurve { x: std::mem::take(&mut self.curve_edits.frequency_hz),
                         y: std::mem::take(&mut self.curve_edits.values_db) }
@@ -240,6 +271,8 @@ impl LegacyRecipe {
                 .ok_or_else(|| Error::Invalid("无法恢复旧配方的传递率".into()))?;
             let created = candidate.curve(id)?;
             self.transfer = LegacyCurve { name: created.name.clone(), unit: created.unit.clone(), curve_type: "transfer".into() };
+        } else {
+            ensure_series(&mut candidate, &self.transfer, TraceKind::Frf, &[], series)?;
         }
         let transfer = resolve_legacy_curve(&candidate.document, &self.transfer, TraceKind::Frf)?;
         let try_time = self.result_mode == "近似时域" && transfer.has_transfer_phase();
@@ -273,12 +306,16 @@ impl LegacyRecipe {
         if self.targets.is_empty() || self.targets.len() > 128 {
             return Err(Error::Invalid("旧配方目标数量无效".into()));
         }
-        let transfer_profile = if self.curve_edits.frequency_hz.is_empty() && self.curve_edits.values_db.is_empty() {
-            None
-        } else if self.curve_edits.mode == "transfer" {
-            Some(RealCurve { x: self.curve_edits.frequency_hz, y: self.curve_edits.values_db })
-        } else {
-            return Err(Error::Invalid("旧配方包含单独的 PSD 编辑结果，请先将该曲线导入工作区".into()));
+        let (transfer_profile, result_psd_profile) = match self.curve_edits {
+            LegacyEdits { frequency_hz, values_db, .. } if frequency_hz.is_empty() || values_db.is_empty() => (None, None),
+            LegacyEdits { mode, frequency_hz, values_db, .. } if mode == "transfer" =>
+                (Some(RealCurve { x: frequency_hz, y: values_db }), None),
+            LegacyEdits { mode, identity, frequency_hz, values_db } if mode == "psd" => {
+                let label = identity.as_str().filter(|value| !value.is_empty())
+                    .ok_or_else(|| Error::Invalid("PSD 编辑缺少曲线标识".into()))?;
+                (None, Some(ResultPsdProfile::from_legacy(label.into(), frequency_hz, values_db)?))
+            }
+            _ => return Err(Error::Invalid("旧配方包含未知的曲线编辑模式".into())),
         };
         if !matches!(transfer.data, CurveData::Complex { .. }) {
             return Err(Error::Invalid("旧配方需要工作区传递率曲线".into()));
@@ -312,7 +349,7 @@ impl LegacyRecipe {
                 return Err(Error::Invalid(format!("旧配方方向需要输入单位 {expected}")));
             }
             output
-        } else if matches!(ratio.as_str(), "" | "1" | "无量纲") && self.allow_dimensionless {
+        } else if vna_core::units::is_dimensionless(&ratio) {
             input
         } else {
             match self.direction {
@@ -327,33 +364,41 @@ impl LegacyRecipe {
             "force" => Quantity::Force,
             _ => return Err(Error::Invalid("旧配方包含不支持的物理量".into())),
         };
-        let output_quantity = OutputQuantity { source_unit: output.into(), quantity };
+        let source_unit = if self.allow_dimensionless && vna_core::units::is_dimensionless(output) {
+            if quantity == Quantity::Force { "N" } else { "m/s^2" }
+        } else {
+            output
+        };
+        // Python applies its acceleration-based display conversion to the stored numeric values.
+        let source_unit = if quantity != Quantity::Force && vna_core::units::motion(source_unit).is_some() {
+            "m/s^2"
+        } else {
+            source_unit
+        };
+        let output_quantity = OutputQuantity { source_unit: source_unit.into(), quantity };
         let output = output_quantity.conversion()?.unit;
         let output_unit = if trace == TraceKind::Psd { vna_core::units::density(&output) } else { output };
-        let coherence = if self.coherence_correction && trace == TraceKind::Psd && transfer.has_transfer_phase() {
-            let mut matching = workspace.curves.iter().filter(|curve| {
-                curve.trace == TraceKind::Coherence && !transfer.provenance.source_files.is_empty()
-                    && curve.provenance.source_files == transfer.provenance.source_files
-            });
-            let selected = matching.next();
-            if matching.next().is_some() {
-                return Err(Error::Invalid("有多条相干性曲线，请在原生配方中明确选择".into()));
-            }
-            selected.map(CurveReference::from_curve)
-        } else { None };
+        // The Python recipe loader writes the bounds through a six-significant-digit text field.
+        let legacy_frequency = |value: f64| format!("{value:.5e}").parse().unwrap_or(value);
         Ok(DerivationRecipe {
             format: "pythonvna-native-derivation".into(), version: 1, trace, result,
             options: DerivationOptions {
-                direction: self.direction, transfer_factor: self.transfer_factor, input_factor: self.input_factor,
-                frequency_min_hz: self.frequency_min_hz, frequency_max_hz: self.frequency_max_hz,
-                output_quantity: Some(output_quantity), transfer_profile,
-                regularization_floor: self.regularization_floor, ..Default::default()
+                direction: self.direction,
+                transfer_factor: DerivationScalar::Factor.committed(self.transfer_factor),
+                input_factor: DerivationScalar::Factor.committed(self.input_factor),
+                frequency_min_hz: self.frequency_min_hz.map(legacy_frequency),
+                frequency_max_hz: self.frequency_max_hz.map(legacy_frequency),
+                output_quantity: Some(output_quantity), transfer_profile, result_psd_profile,
+                allow_dimensionless: self.allow_dimensionless,
+                automatic_coherence: self.coherence_correction,
+                regularization_floor: DerivationScalar::ReverseFloor.committed(self.regularization_floor),
+                ..Default::default()
             },
             transfer: CurveReference::from_curve(transfer),
             batch: true,
             targets: targets.into_iter().map(CurveReference::from_curve).collect(),
-            coherence, name_template: self.output_name_template.clone(),
-            export_name_template: Some(self.output_name_template), output_unit,
+            coherence: None, name_template: self.output_name_template.clone(),
+            export_name_template: Some(self.output_name_template), interpolation: self.interpolation, output_unit,
         })
     }
 }
@@ -561,6 +606,7 @@ mod tests{
         let imported = DerivationRecipe::open(&path, &workspace.document).unwrap();
         assert_eq!(imported.output_unit, "(um/s)^2/Hz");
         assert!(imported.batch);
+        assert!(!imported.options.allow_dimensionless);
         assert!(imported.options.transfer_profile.is_some());
         for (label, expected) in [("CumPSD", PsdResult::Cumulative), ("地基振动", PsdResult::Foundation),
             ("近似时域", PsdResult::ApproximateTime)] {
@@ -596,9 +642,15 @@ mod tests{
         };
         let mut recipe = DerivationRecipe {
             format: "pythonvna-native-derivation".into(), version: 1, trace: TraceKind::Psd, result: PsdResult::Cumulative,
-            options: DerivationOptions { input_factor: 3., frequency_min_hz: Some(1.), ..Default::default() },
+            options: DerivationOptions {
+                input_factor: 3.125, frequency_min_hz: Some(1.23456789), allow_dimensionless: false,
+                ..Default::default()
+            },
             transfer: CurveReference::from_curve(&transfer), targets: vec![CurveReference::from_curve(&target)],
             coherence: None, name_template: "{name} · {mode}".into(), export_name_template: Some("试验_{mode}".into()),
+            interpolation: InterpolationDefaults {
+                frequency_resolution_hz: Some(2.5), time_resolution_s: Some(0.025),
+            },
             output_unit: "V^2/Hz".into(), batch: false,
         };
         recipe.save(&path).unwrap();
@@ -608,9 +660,12 @@ mod tests{
         assert_eq!(std::fs::read(&path).unwrap(), original);
         let restored = DerivationRecipe::open(&path, &Document::default()).unwrap();
         assert_eq!(restored.result, PsdResult::Cumulative);
-        assert_eq!(restored.options.input_factor, 3.);
+        assert_eq!(restored.options.input_factor, 3.125);
+        assert_eq!(restored.options.frequency_min_hz, Some(1.23456789));
+        assert!(!restored.options.allow_dimensionless);
         assert_eq!(restored.name_template, "{name} · {mode}");
         assert_eq!(restored.export_name_template.as_deref(), Some("试验_{mode}"));
+        assert_eq!(restored.interpolation, recipe.interpolation);
         let mut workspace = Workspace::default();
         workspace.add_curves(vec![target, transfer]).unwrap();
         assert_eq!(restored.transfer.resolve(&workspace.document, TraceKind::Frf).unwrap(), 2);
@@ -618,6 +673,11 @@ mod tests{
         assert!(restored.targets[0].resolve(&workspace.document, TraceKind::Time).is_err());
         workspace.document.curves[0].unit = "N^2/Hz".into();
         assert!(restored.targets[0].resolve(&workspace.document, TraceKind::Psd).is_err());
+
+        let mut old = serde_json::to_value(&restored).unwrap();
+        old["options"].as_object_mut().unwrap().remove("allow_dimensionless");
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(DerivationRecipe::open(&path, &Document::default()).unwrap().options.allow_dimensionless);
     }
 
     #[test]
@@ -670,6 +730,50 @@ mod tests{
         assert_eq!(synthetic.provenance.metadata["synthetic"], true);
         workspace.execute(Command::Undo).unwrap();
         assert_eq!(workspace.document.curves.len(), ids.len());
+    }
+
+    #[test]
+    fn native_vc_recipe_restores_preset_even_when_a_user_curve_has_the_same_name() {
+        use vna_core::vc::Level;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("vc-recipe.json");
+        let preset = WorkspaceCurve::vc_reference(Level::C, Level::C.acceleration_psd());
+        let mut same_name = preset.clone();
+        same_name.provenance = Default::default();
+        let mut workspace = Workspace::default();
+        let ordinary_id = workspace.add_curves(vec![same_name]).unwrap()[0];
+        let transfer = serde_json::from_value(serde_json::json!({"name": "FRF", "unit": "1"})).unwrap();
+        let recipe = DerivationRecipe {
+            format: "pythonvna-native-derivation".into(),
+            version: 1,
+            trace: TraceKind::Psd,
+            result: PsdResult::ApproximateTime,
+            options: DerivationOptions::default(),
+            transfer,
+            targets: vec![CurveReference::from_curve(&preset)],
+            coherence: None,
+            name_template: "{name}_{mode}".into(),
+            export_name_template: None,
+            interpolation: InterpolationDefaults::default(),
+            output_unit: "(m/s^2)^2/Hz".into(),
+            batch: false,
+        };
+        recipe.save(&path).unwrap();
+        assert!(DerivationRecipe::open(&path, &workspace.document).is_err());
+        let prepared = DerivationRecipe::prepare(&path, &workspace.document, |_, _| Ok(None)).unwrap();
+        assert_eq!(prepared.curves.len(), 1);
+        let preset_id = workspace.add_curves(prepared.curves).unwrap()[0];
+        assert_ne!(workspace.curve(preset_id).unwrap().name, preset.name);
+        assert_eq!(prepared.recipe.resolve_targets(&workspace.document).unwrap(), [preset_id]);
+        let restored = DerivationRecipe::open(&path, &workspace.document).unwrap();
+        assert_eq!(restored.resolve_targets(&workspace.document).unwrap(), [preset_id]);
+
+        let mut old = serde_json::to_value(&recipe).unwrap();
+        old["targets"][0].as_object_mut().unwrap().remove("vc_level");
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let restored = DerivationRecipe::open(&path, &workspace.document).unwrap();
+        assert_eq!(restored.resolve_targets(&workspace.document).unwrap(), [ordinary_id]);
     }
 
     #[test]

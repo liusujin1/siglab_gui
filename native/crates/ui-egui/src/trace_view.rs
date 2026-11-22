@@ -1131,7 +1131,7 @@ impl View {
                         .add_enabled(tab.populated[index], egui::Button::new(label))
                         .clicked()
                     {
-                        tab.panels[index].open_workspace_window(p.dark);
+                        tab.panels[index].open_diagnostic_window(p.dark);
                     }
                 }
             },
@@ -1491,7 +1491,7 @@ mod tests {
         assert_eq!(export_index(Tab::HacTrans, tab), Some(MAGNITUDE));
         tab.active_plot = Some(PHASE);
         assert_eq!(export_index(Tab::HacTrans, tab), Some(PHASE));
-        tab.panels[PHASE].open_workspace_window(false);
+        tab.panels[PHASE].open_diagnostic_window(false);
         let mut exported = Vec::new();
         tab.panels[PHASE]
             .write_host_frequency_csv(&mut exported, false)

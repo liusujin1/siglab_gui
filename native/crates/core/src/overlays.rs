@@ -12,6 +12,8 @@ pub struct Capture {
     pub integration_index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xy_axis: Option<(String, ValueMode)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_unit: Option<String>,
     pub name: String,
     pub color: usize,
     pub x: Vec<f64>,
@@ -30,7 +32,8 @@ impl Capture {
             if planar && !valid { *coordinate = 0.; }
             valid.then_some(value)
         }).collect();
-        let capture = Self { trace, mode: display.mode, integration_index: display.integration_index, xy_axis, name, color, x, y };
+        let capture = Self { trace, mode: display.mode, integration_index: display.integration_index, xy_axis,
+            physical_unit: None, name, color, x, y };
         capture.validate()?;
         if capture.y.iter().all(Option::is_none) {
             return Err(Error::Invalid("没有可叠加的有效曲线".into()));
@@ -51,6 +54,7 @@ impl Capture {
         if !(1..=5).contains(&self.integration_index) || self.name.is_empty() || self.name.len() > 4096 || self.x.is_empty()
             || self.x.len() != self.y.len() || self.x.len() > 2_097_152 || self.color > 1024
             || self.x.iter().any(|v| !v.is_finite())
+            || self.physical_unit.as_ref().is_some_and(|unit| unit.len() > 1024)
             || self.xy_axis.as_ref().is_some_and(|(channel, mode)| {
                 !matches!(self.trace, TraceKind::Xy | TraceKind::Fft) || channel.is_empty() || channel.len() > 2048
                     || !matches!(mode, ValueMode::Real | ValueMode::Mag | ValueMode::Imag)

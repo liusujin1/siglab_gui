@@ -1,10 +1,10 @@
 use crate::{format_error,session};
 use ndarray::{ArrayD,IxDyn};
-use ndarray_npy::{ReadNpyExt,WriteNpyExt};
+use ndarray_npy::WriteNpyExt;
 use num_complex::Complex64;
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
-use std::{collections::{BTreeMap,HashSet},fs::File,io::{Cursor,Read,Write},path::Path,sync::Arc};
+use std::{collections::{BTreeMap,HashSet},fs::File,io::{Read,Write},path::Path,sync::Arc};
 use vna_core::{modal::{self,candidates,shape::{Camera, Point, Shape},Identification,Input,LocalPreview,Measurement,Settings},Error,Result};
 
 #[path = "modal_file_options.rs"]
@@ -17,6 +17,11 @@ mod source_name;
 mod python_groups;
 #[path = "modal_python_sources.rs"]
 mod python_sources;
+#[path = "modal_python_result.rs"]
+mod python_result;
+#[path = "modal_numpy.rs"]
+mod numpy;
+use numpy::read_array;
 #[path = "modal_analysis_sources.rs"]
 mod analysis_sources;
 pub use analysis_sources::AnalysisDataset;
@@ -720,7 +725,16 @@ pub fn save_with_analysis(path: &Path, document: &Document, sources: &[AnalysisA
     let mut native_document = document.clone();
     native_document.embedded_sources = Default::default();
     native_document.embedded_autospectra = Default::default();
-    let mut native = encoder.value(&serde_json::to_value(native_document)?);
+    let identified = native_document.identified.take();
+    let mut native_fields = python_result::fields(&mut encoder, native_document)?;
+    let legacy_identification = if let Some(identified) = identified {
+        let (native_result, legacy_result) = python_result::encode(&mut encoder, identified)?;
+        native_fields.insert("identified".into(), native_result);
+        legacy_result
+    } else {
+        Value::Null
+    };
+    let mut native = encoder.object(native_fields);
     if !document.embedded_sources.is_empty() {
         native["value"].as_array_mut().ok_or_else(invalid)?
             .push(json!(["embedded_sources", encoder.source_catalog(&document.embedded_sources)?]));
@@ -888,7 +902,11 @@ pub fn save_with_analysis(path: &Path, document: &Document, sources: &[AnalysisA
             result.stale = true;
             result
         })}});
-    let mut state=state.as_object().unwrap().iter().map(|(k,v)|(k.clone(),encoder.value(v))).collect::<BTreeMap<_,_>>();
+    let mut identification = python_result::fields(&mut encoder, &state["identification"])?;
+    identification.insert("result".into(), legacy_identification);
+    let identification = encoder.object(identification);
+    let mut state=python_result::fields(&mut encoder, state)?;
+    state.insert("identification".into(), identification);
     state.insert("datasets".into(),json!({"type":"list","value":datasets}));
     state.insert("native_state".into(),native);
     if let Some(last_mode) = last_mode { state.insert("last_mode".into(), last_mode); }
@@ -900,56 +918,6 @@ pub fn save_with_analysis(path: &Path, document: &Document, sources: &[AnalysisA
         for (name,data) in &encoder.arrays{archive.start_file(name,options).map_err(format_error)?;archive.write_all(data)?;}
         archive.finish().map_err(format_error)?;Ok(())
     })
-}
-fn nested<T>(shape:&[usize],values:&[T],convert:&impl Fn(&T)->Value)->Value{
-    if shape.is_empty(){return convert(&values[0]);}
-    let stride=shape[1..].iter().product::<usize>();
-    Value::Array((0..shape[0]).map(|i|nested(&shape[1..],&values[i*stride..(i+1)*stride],convert)).collect())
-}
-fn read_array(data:&[u8])->Result<Value>{
-    if data.len()<10||&data[..6]!=b"\x93NUMPY"{return Err(invalid());}
-    let (offset,header_len)=match data[6]{
-        1=>(10,usize::from(u16::from_le_bytes([data[8],data[9]]))),
-        2|3 if data.len()>=12=>(12,u32::from_le_bytes(data[8..12].try_into().unwrap())as usize),
-        _=>return Err(invalid()),
-    };
-    if header_len>65536||offset+header_len>data.len(){return Err(invalid());}
-    let header:py_literal::Value=std::str::from_utf8(&data[offset..offset+header_len]).map_err(format_error)?.trim().parse().map_err(format_error)?;
-    let py_literal::Value::Dict(fields)=header else{return Err(invalid())};
-    let field=|key:&str|fields.iter().find_map(|(k,v)|if k.as_string().map(String::as_str)==Some(key){Some(v)}else{None});
-    let Some(py_literal::Value::Tuple(shape))=field("shape")else{return Err(invalid())};
-    if shape.len()>8{return Err(invalid());}
-    let count=shape.iter().try_fold(1usize,|n,v|->Result<usize>{
-        let py_literal::Value::Integer(value)=v else{return Err(invalid())};
-        n.checked_mul(value.to_string().parse::<usize>().map_err(format_error)?).ok_or_else(invalid)
-    })?;
-    let descriptor=field("descr").and_then(|v|v.as_string()).ok_or_else(invalid)?;
-    let item_size=match descriptor.as_str(){
-        "<f8"|">f8"|"=f8"|"<i8"|">i8"|"=i8"|"<u8"|">u8"|"=u8"=>8,
-        "<c16"|">c16"|"=c16"=>16,
-        "|b1"|"|u1"|"|i1"=>1,
-        "<f4"|">f4"|"=f4"|"<i4"|">i4"|"=i4"|"<u4"|">u4"|"=u4"=>4,
-        _=>return Err(Error::Invalid(format!("不支持的模态数组类型：{descriptor}"))),
-    };
-    if count>8_000_000||count.checked_mul(item_size)!=Some(data.len()-offset-header_len){return Err(invalid());}
-    if let Ok(array)=ArrayD::<f64>::read_npy(Cursor::new(data)){
-        return Ok(nested(array.shape(),&array.iter().copied().collect::<Vec<_>>(),&|v|json!(v)));
-    }
-    if let Ok(array)=ArrayD::<Complex64>::read_npy(Cursor::new(data)){
-        return Ok(nested(array.shape(),&array.iter().copied().collect::<Vec<_>>(),&|v|
-            if v.re.is_finite()&&v.im.is_finite(){json!([v.re,v.im])}else{Value::Null}));
-    }
-    if let Ok(array)=ArrayD::<bool>::read_npy(Cursor::new(data)){
-        return Ok(nested(array.shape(),&array.iter().copied().collect::<Vec<_>>(),&|v|json!(v)));
-    }
-    if let Ok(array)=ArrayD::<i64>::read_npy(Cursor::new(data)){
-        return Ok(nested(array.shape(),&array.iter().copied().collect::<Vec<_>>(),&|v|json!(v)));
-    }
-    macro_rules! read_number{($t:ty)=>{if let Ok(array)=ArrayD::<$t>::read_npy(Cursor::new(data)){
-        return Ok(nested(array.shape(),&array.iter().copied().collect::<Vec<_>>(),&|v|json!(v)));
-    }};}
-    read_number!(f32);read_number!(i32);read_number!(u32);read_number!(u64);read_number!(u8);read_number!(i8);
-    Err(Error::Invalid("模态会话数组类型不支持，禁止加载 Python 对象数组".into()))
 }
 fn decode(value:&Value,arrays:&BTreeMap<String,Vec<u8>>,depth:usize)->Result<Value>{
     if depth>64{return Err(invalid());}
@@ -1342,8 +1310,11 @@ fn python_point_row(fields: &[Value]) -> Result<crate::point_map::Row> {
     let mut channels = [0; 3];
     let mut factors = [1.; 3];
     let mut coordinates = [0.; 3];
+    let file_name = fields[2].as_str().unwrap_or_default().trim();
     for axis in 0..3 {
-        let channel = number(3 + axis, 0.)?;
+        // The Python table uses X=1, Y=2, Z=3 when a bound row leaves a cell blank.
+        let default_channel = if file_name.is_empty() { 0. } else { (axis + 1) as f64 };
+        let channel = number(3 + axis, default_channel)?;
         if !(0. ..=u32::MAX as f64).contains(&channel) || channel.fract() != 0. { return Err(invalid()); }
         channels[axis] = channel as usize;
         factors[axis] = number(6 + axis, 1.)?;
@@ -1351,7 +1322,7 @@ fn python_point_row(fields: &[Value]) -> Result<crate::point_map::Row> {
     }
     Ok(crate::point_map::Row {
         point: fields[1].as_str().ok_or_else(invalid)?.trim().into(),
-        file_name: fields[2].as_str().unwrap_or_default().trim().into(),
+        file_name: file_name.into(),
         enabled: fields[0].as_bool().ok_or_else(invalid)?,
         channels, factors, coordinates,
     })
@@ -1525,10 +1496,20 @@ mod tests{
         let mut bytes=b"\x93NUMPY\x01\x00".to_vec();
         bytes.extend_from_slice(&(header.len()as u16).to_le_bytes());bytes.extend_from_slice(header);
         assert!(read_array(&bytes).is_err());
+        let header=b"{'descr': '<f2', 'fortran_order': False, 'shape': (8000001, 0), }\n";
+        let mut bytes=b"\x93NUMPY\x01\x00".to_vec();
+        bytes.extend_from_slice(&(header.len()as u16).to_le_bytes());bytes.extend_from_slice(header);
+        assert!(read_array(&bytes).is_err());
         use ndarray::ShapeBuilder;
         let values=ndarray::Array::from_shape_vec((2,2).f(),vec![1.,3.,2.,4.]).unwrap();
         let mut bytes=vec![];values.write_npy(&mut bytes).unwrap();
         assert_eq!(read_array(&bytes).unwrap(),json!([[1.,2.],[3.,4.]]));
+        let mut bytes=vec![];
+        ndarray::arr1(&[i16::MIN, -1, i16::MAX]).write_npy(&mut bytes).unwrap();
+        assert_eq!(read_array(&bytes).unwrap(),json!([-32768, -1, 32767]));
+        bytes.clear();
+        ndarray::arr1(&[0u16, u16::MAX]).write_npy(&mut bytes).unwrap();
+        assert_eq!(read_array(&bytes).unwrap(),json!([0, 65535]));
     }
     #[test]
     fn native_modal_archive_preserves_raw_phase_mapping_candidates_and_failed_save(){

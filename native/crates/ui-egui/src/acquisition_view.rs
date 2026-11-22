@@ -1,4 +1,4 @@
-use crate::{dialogs, theme::{self, Palette}};
+use crate::{channel_hardware::{self, HardwareControls, Input}, dialogs, theme::{self, Palette}};
 use egui::Color32;
 use std::{collections::{BTreeMap, HashSet}, path::{Path, PathBuf}};
 use vna_core::{
@@ -12,6 +12,12 @@ use vna_ui::{
     runtime::{Mode, Request, Runtime, Snapshot},
 };
 
+pub(crate) fn usb_profile_path() -> vna_core::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let directory = exe.parent().ok_or_else(|| vna_core::Error::Invalid("找不到程序安装目录".into()))?;
+    Ok(directory.join("profiles").join("USB2404_DASP_modes.json"))
+}
+
 pub(crate) fn start_request(
     backend: &str,
     device: &str,
@@ -23,11 +29,10 @@ pub(crate) fn start_request(
     let invalid = |message: &str| vna_core::Error::Invalid(message.into());
     let device = device.trim();
     let profile = match backend {
-        "usb" => {
-            let exe = std::env::current_exe()?;
-            let directory = exe.parent().ok_or_else(|| invalid("找不到程序安装目录"))?;
-            Some(directory.join("profiles").join("USB2404_DASP_modes.json"))
-        }
+        "usb" => Some(match source {
+            Some(path) => path.to_path_buf(),
+            None => usb_profile_path()?,
+        }),
         "replay" => Some(source.ok_or_else(|| invalid("请先选择回放文件或记录目录"))?.to_path_buf()),
         "netdaq" => {
             if device.is_empty() {
@@ -127,12 +132,16 @@ impl UsbDisplayRanges {
         &mut self,
         ui: &mut egui::Ui,
         session: &mut SessionConfig,
+        hardware: &HardwareControls,
         active: bool,
     ) {
         ui.horizontal_wrapped(|ui| {
+            let selectable = |channel: &&vna_core::ChannelConfig| {
+                channel.enabled && hardware.input(channel).is_some_and(Input::software_range)
+            };
             let selected = self.focus.as_ref()
-                .and_then(|name| session.ai_channels.iter().find(|channel| &channel.name == name))
-                .or_else(|| session.ai_channels.iter().find(|channel| channel.enabled));
+                .and_then(|name| session.ai_channels.iter().filter(selectable).find(|channel| &channel.name == name))
+                .or_else(|| session.ai_channels.iter().find(selectable));
             let Some(channel) = selected else { return };
             let mut name = channel.name.clone();
             ui.label("显示量程");
@@ -140,7 +149,7 @@ impl UsbDisplayRanges {
                 .selected_text(channel.display_name())
                 .width(75.)
                 .show_ui(ui, |ui| {
-                    for channel in session.ai_channels.iter().filter(|channel| channel.enabled) {
+                    for channel in session.ai_channels.iter().filter(selectable) {
                         if ui.selectable_value(&mut name, channel.name.clone(), channel.display_name()).clicked() {
                             self.focus = Some(name.clone());
                         }
@@ -256,6 +265,8 @@ mod tests {
         let profile_path = Path::new(r"D:\设备配置\verified.json");
         let Request::Start { profile, device, .. } =
             start("usb", " USB2404 ", Some(profile_path)).unwrap() else { unreachable!() };
+        assert_eq!(profile.as_deref().map(Path::new), Some(profile_path));
+        let Request::Start { profile, .. } = start("usb", "0", None).unwrap() else { unreachable!() };
         assert!(Path::new(profile.as_deref().unwrap()).ends_with(r"profiles\USB2404_DASP_modes.json"));
         assert_eq!(device.as_deref(), Some("USB2404"));
 
@@ -492,6 +503,10 @@ impl Default for AcquisitionViewState {
 }
 
 impl AcquisitionViewState {
+    pub(crate) fn has_dasp_preview(&self) -> bool {
+        self.dasp_preview.is_some()
+    }
+
     pub(crate) fn choose_dasp(&mut self, session: &SessionConfig, status: &mut Option<String>) {
         let Some(path) = dialogs::open_file("导入 DASP 通道参数", &[("DASP 参数 (*.ini;*.par)", "*.ini;*.par")]) else {
             return;
@@ -672,6 +687,7 @@ pub fn render_acquisition_settings_page(
     state: &mut AcquisitionViewState,
     session: &mut SessionConfig,
     backend_id: &str,
+    hardware: &HardwareControls,
     device_text: &str,
     snapshot: &Snapshot,
     runtime: &Runtime,
@@ -713,7 +729,7 @@ pub fn render_acquisition_settings_page(
     ui.add_space(8.0);
 
     ui.add_enabled_ui(idle, |ui| match state.tab {
-        AcqTab::Channels => render_channels_tab(ui, session, (backend_id == "usb").then_some(&state.usb_ranges), p),
+        AcqTab::Channels => render_channels_tab(ui, session, backend_id, hardware, &state.usb_ranges, p),
         AcqTab::TriggerAvg => render_trigger_avg_tab(ui, session, p),
         AcqTab::SmartHit => render_smart_hit_tab(ui, session, p),
         AcqTab::ExcitationRecord => render_excitation_record_tab(ui, session, p, status_toast),
@@ -721,7 +737,11 @@ pub fn render_acquisition_settings_page(
     });
 }
 
-fn render_channels_tab(ui: &mut egui::Ui, session: &mut SessionConfig, usb: Option<&UsbDisplayRanges>, p: Palette) {
+fn render_channels_tab(
+    ui: &mut egui::Ui, session: &mut SessionConfig, backend: &str,
+    hardware: &HardwareControls, ranges: &UsbDisplayRanges, p: Palette,
+) {
+    let uses_profile = matches!(backend, "usb" | "netdaq");
     theme::card_frame(p).show(ui, |ui| {
         theme::section_title(ui, "输入通道与传感器校准", Some("显示名仅用于图例与归档，采集仍按原物理通道执行"), p);
         ui.add_space(6.0);
@@ -749,25 +769,26 @@ fn render_channels_tab(ui: &mut egui::Ui, session: &mut SessionConfig, usb: Opti
                     }
                     ui.label(&ch.name);
                     ui.add(egui::TextEdit::singleline(&mut ch.label).desired_width(82.0).hint_text(&ch.name));
-                    egui::ComboBox::from_id_source(("ch_coup", i))
-                        .width(66.0)
-                        .selected_text(&ch.coupling)
-                        .show_ui(ui, |ui| {
-                            if usb.is_none() {
-                                ui.selectable_value(&mut ch.coupling, "ac".into(), "AC");
-                            }
-                            if ui.selectable_value(&mut ch.coupling, "dc".into(), "DC").changed() && usb.is_some() {
-                                ch.iepe_enabled = false;
-                            }
-                            if ui.selectable_value(&mut ch.coupling, "bias".into(), "IEPE/Bias").changed() && usb.is_some() {
-                                ch.iepe_enabled = true;
-                                ch.iepe_current_ma = 0.;
+                    if uses_profile {
+                        ui.push_id(("hardware_channel", i), |ui| {
+                            let input = hardware.input(ch);
+                            channel_hardware::render_device_coupling(ui, ch, input, true, 66.);
+                            ui.label(input.map_or_else(|| "—".into(), |input| input.iepe_label(ch)));
+                            if input.is_some_and(Input::software_range) {
+                                ui.label(crate::channel_range::label(ranges.full_scale(ch)));
+                            } else {
+                                channel_hardware::render_device_range(ui, ch, input, true, 66.);
                             }
                         });
-                    if let Some(ranges) = usb {
-                        ui.label(if ch.coupling == "bias" { "设备固定" } else { "—" });
-                        ui.label(crate::channel_range::label(ranges.full_scale(ch)));
                     } else {
+                        egui::ComboBox::from_id_source(("ch_coup", i))
+                            .width(66.0)
+                            .selected_text(&ch.coupling)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut ch.coupling, "ac".into(), "AC");
+                                ui.selectable_value(&mut ch.coupling, "dc".into(), "DC");
+                                ui.selectable_value(&mut ch.coupling, "bias".into(), "IEPE/Bias");
+                            });
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut ch.iepe_enabled, "");
                             ui.add_enabled(ch.iepe_enabled, egui::DragValue::new(&mut ch.iepe_current_ma).speed(0.1).clamp_range(0.0..=10.0));

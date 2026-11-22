@@ -5,7 +5,35 @@ use std::f64::consts::PI;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Level { A, B, C, D, E, F }
 pub const LEVELS: [Level; 6] = [Level::A, Level::B, Level::C, Level::D, Level::E, Level::F];
+
+pub(crate) fn velocity_from_density(frequencies: &[f64], acceleration_psd: &[f64]) -> RealCurve {
+    let mut result = RealCurve { x: Vec::new(), y: Vec::new() };
+    let Some((&first, &last)) = frequencies.first().zip(frequencies.last()) else { return result };
+    let bands = ground::third_octave_bands(first, last);
+    for (&frequency, &density) in frequencies.iter().zip(acceleration_psd) {
+        if frequency <= 0. || density <= 0. || !density.is_finite() {
+            continue;
+        }
+        let nearest = bands.centers.iter().enumerate().min_by(|(_, a), (_, b)| {
+            (*a - frequency).abs().total_cmp(&(*b - frequency).abs())
+        });
+        if let Some((index, _)) = nearest {
+            let width = bands.upper[index] - bands.lower[index];
+            let velocity = (density * width / (2. * PI * frequency).powi(2)).sqrt() * 1e6;
+            if velocity.is_finite() && velocity > 0. {
+                result.x.push(frequency);
+                result.y.push(velocity);
+            }
+        }
+    }
+    result
+}
+
 impl Level {
+    pub fn from_name(name: &str) -> Option<Self> {
+        LEVELS.into_iter().find(|level| level.name() == name)
+    }
+
     pub fn name(self) -> &'static str {
         match self { Self::A => "VC A", Self::B => "VC B", Self::C => "VC C",
             Self::D => "VC D", Self::E => "VC E", Self::F => "VC F" }
@@ -34,6 +62,39 @@ impl Level {
             .map(|(i, (f, velocity))| (velocity / 1e6).powi(2) / (upper[i] - lower[i])
                 * (2. * PI * f).powi(2)).collect();
         RealCurve { x: source.x, y }
+    }
+
+    pub(crate) fn frequency_cells(self, frequencies: &[f64]) -> Vec<[f64; 2]> {
+        let centers = self.velocity().x;
+        let (lower, upper) = self.band_edges();
+        let mut last = vec![None::<usize>; centers.len()];
+        let mut cells = Vec::<[f64; 2]>::with_capacity(frequencies.len());
+        let mut bounds = Vec::with_capacity(frequencies.len());
+        for (index, &frequency) in frequencies.iter().enumerate() {
+            // A frequency in overlapping bands uses the nearest center. In a gap, use the
+            // nearest center across all bands, then keep its actual edges.
+            let band = (0..centers.len()).min_by(|&a, &b| {
+                let rank = |band| !(lower[band]..=upper[band]).contains(&frequency);
+                rank(a).cmp(&rank(b)).then_with(|| {
+                    (centers[a] - frequency).abs().total_cmp(&(centers[b] - frequency).abs())
+                })
+            }).unwrap_or_default();
+            let edges = [lower[band], upper[band]];
+            let mut cell = edges;
+            if let Some(previous) = last[band].replace(index) {
+                let boundary = 0.5 * (frequencies[previous] + frequency);
+                cells[previous][1] = edges[1].min(boundary);
+                cell[0] = edges[0].max(boundary);
+            }
+            cells.push(cell);
+            bounds.push(edges);
+        }
+        for (cell, edges) in cells.iter_mut().zip(bounds) {
+            if cell[0] >= cell[1] {
+                *cell = edges;
+            }
+        }
+        cells
     }
 
     pub fn workspace_reference(

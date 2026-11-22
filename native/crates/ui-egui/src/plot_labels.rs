@@ -1,7 +1,10 @@
-use egui::{FontId, Id, Key, Pos2, Rect, Sense, TextStyle, Ui, Vec2};
+use egui::{Id, Key, Pos2, Rect, Sense, Ui, Vec2};
 use vna_formats::project::{LegendSize, PlotLabels, LEGEND_POINT_RANGE};
 
+use crate::theme;
+
 pub(super) const DEFAULT_LEGEND_POINTS: u8 = 7;
+pub(super) const ACQUISITION_LEGEND_POINTS: u8 = 8;
 
 pub(super) fn legend_points(size: LegendSize) -> u8 {
     match size {
@@ -11,10 +14,6 @@ pub(super) fn legend_points(size: LegendSize) -> u8 {
         LegendSize::Large => 15,
         LegendSize::Points(points) => points.clamp(*LEGEND_POINT_RANGE.start(), *LEGEND_POINT_RANGE.end()),
     }
-}
-
-pub(super) fn legend_font(points: u8) -> FontId {
-    FontId::proportional(f32::from(points) * (96. / 72.))
 }
 
 pub(super) fn scroll_legend(input: &mut egui::InputState, size: &mut LegendSize) {
@@ -74,7 +73,7 @@ impl Editor {
 pub(super) fn edit_axis_on_double_click(
     ui: &Ui, id: Id, plot: Rect, frame: Rect, labels: [&str; 2], editor: &mut Option<Editor>,
 ) {
-    let font = TextStyle::Body.resolve(ui.style());
+    let font = theme::plot_font(ui.ctx(), theme::PLOT_AXIS_POINTS);
     for (target, text) in [TextTarget::X, TextTarget::Y].into_iter().zip(labels) {
         let size = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), ui.visuals().text_color()).size();
         // egui_plot places the labels at the outer left and bottom of its default axes.

@@ -58,7 +58,7 @@ impl ResultView {
         self.controls(ui, |ui, mode, scope| {
             let enabled = !snapshot.busy
                 && preview(options(mode, scope)).is_some_and(|plot| !plot.curves.is_empty());
-            action = workspace_plot_buttons(ui, enabled, true);
+            action = workspace_plot_buttons(ui, enabled, true, true);
         });
         let options = options(self.mode, self.scope);
         if let Some(data) = preview(options) {

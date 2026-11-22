@@ -1,6 +1,7 @@
 use crate::{
     analysis::AnalysisResult,
     curves::{self, ComplexCurve, DerivationOptions},
+    transfer_coherence::{self, PROFILE_KEY},
     ground::RealCurve, traces::{PowerDisplay, TraceKind, ValueMode}, Error, Result,
 };
 use num_complex::Complex64;
@@ -11,6 +12,12 @@ use std::collections::{BTreeMap, HashSet};
 pub mod verification;
 #[path = "workspace_batch.rs"]
 pub mod batch;
+pub mod power_operation;
+
+const RESULT_PSD_CONTROL: &str = "result_psd_control_points";
+const RESULT_PSD_LABEL: &str = "result_psd_profile_label";
+const MAX_WORKSPACE_CURVES: usize = 1024;
+const MAX_WORKSPACE_POINTS: usize = 16_000_000;
 
 #[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
 #[serde(tag="kind",rename_all="snake_case")]
@@ -112,6 +119,31 @@ struct DbProfileSource {
 }
 
 impl WorkspaceCurve {
+    pub fn vc_reference(level: crate::vc::Level, spectrum: RealCurve) -> Self {
+        Self {
+            id: 0,
+            name: level.name().into(),
+            trace: TraceKind::Psd,
+            unit: "(m/s^2)^2/Hz".into(),
+            data: CurveData::real(spectrum),
+            provenance: Provenance {
+                description: "VC 加速度 PSD".into(),
+                metadata: [("vc_reference".into(), level.name().into())].into(),
+                ..Default::default()
+            },
+            nonpositive_clipped: false,
+        }
+    }
+
+    pub fn vc_reference_level(&self) -> Option<crate::vc::Level> {
+        crate::vc::Level::from_name(self.provenance.metadata.get("vc_reference")?.as_str()?)
+    }
+
+    pub fn vc_level(&self) -> Option<crate::vc::Level> {
+        let metadata = &self.provenance.metadata;
+        self.vc_reference_level().or_else(|| crate::vc::Level::from_name(metadata.get("vc_derived_from")?.as_str()?))
+    }
+
     pub fn derivation_view_mode(&self) -> Option<PsdResult> {
         self.provenance.metadata.get("derived_psd_result")
             .and_then(|value| serde_json::from_value(value.clone()).ok())
@@ -130,6 +162,16 @@ impl WorkspaceCurve {
     pub fn db_control_points(&self) -> Option<RealCurve> {
         self.transfer_control_points().or_else(|| self.provenance.metadata.get("db_control_points")
             .and_then(|points| serde_json::from_value(points.clone()).ok()))
+            .or_else(|| self.result_psd_control_points())
+    }
+
+    pub fn result_psd_control_points(&self) -> Option<RealCurve> {
+        self.provenance.metadata.get(RESULT_PSD_CONTROL)
+            .and_then(|points| serde_json::from_value(points.clone()).ok())
+    }
+
+    pub fn result_psd_profile_label(&self) -> Option<&str> {
+        self.provenance.metadata.get(RESULT_PSD_LABEL)?.as_str()
     }
 
     pub fn db_profile_source(&self) -> Result<Option<CurveData>> {
@@ -143,6 +185,7 @@ impl WorkspaceCurve {
 
     pub fn can_reset_db_profile(&self) -> bool {
         self.provenance.metadata.contains_key(DB_PROFILE_SOURCE)
+            || self.result_psd_control_points().is_some()
     }
 
     pub fn apply_edited_transfer_options(&self, options: &mut DerivationOptions) {
@@ -153,10 +196,30 @@ impl WorkspaceCurve {
         }
     }
 
+    pub fn regularizes_transfer(&self, options: &DerivationOptions) -> Result<bool> {
+        if options.direction != curves::Direction::TopToBase || options.regularization_floor <= 0. {
+            return Ok(false);
+        }
+        let mut options = options.clone();
+        self.apply_edited_transfer_options(&mut options);
+        let threshold = options.regularization_floor.max(f64::EPSILON);
+        if options.transfer_profile.is_some() {
+            let transfer = self.data.as_transfer()?;
+            if let Some(edited) = options.edited_transfer(&transfer)? {
+                return Ok(edited.y.iter().any(|value| value.norm() <= threshold));
+            }
+        }
+        let CurveData::Complex { x, y } = &self.data else { return Ok(false); };
+        Ok(x.iter().zip(y).any(|(&frequency, value)| frequency > 0.
+            && value.is_some_and(|value| (value * options.transfer_factor).norm() <= threshold)))
+    }
+
     fn retained_points(&self) -> usize {
         let original = self.provenance.metadata.get(DB_PROFILE_SOURCE)
             .and_then(|source| source["data"]["x"].as_array()).map_or(0, Vec::len);
-        self.data.axis().len().saturating_add(original)
+        let coherence = self.provenance.metadata.get(PROFILE_KEY)
+            .and_then(|profile| profile["curve"]["x"].as_array()).map_or(0, Vec::len);
+        self.data.axis().len().saturating_add(original).saturating_add(coherence)
     }
 
     pub fn psd_ratio_units(&self) -> Option<(&str, &str)> {
@@ -183,7 +246,7 @@ impl Default for Document{
 }
 impl Document{
     pub fn validate(&self)->Result<()>{
-        if self.format!="pythonvna-native-workspace"||self.version!=1||self.curves.len()>1024||self.next_id==0{
+        if self.format!="pythonvna-native-workspace"||self.version!=1||self.curves.len()>MAX_WORKSPACE_CURVES||self.next_id==0{
             return Err(Error::Invalid("Unsupported or oversized workspace document".into()));
         }
         if self.log_sources.len()>1024{return Err(Error::Invalid("工作区日志数据源过多".into()));}
@@ -199,7 +262,7 @@ impl Document{
             }
             curve.data.validate()?;
             total=total.checked_add(curve.retained_points()).ok_or_else(||Error::Invalid("Workspace size overflow".into()))?;
-            if total>16_000_000{return Err(Error::Invalid("Workspace exceeds the in-memory value limit".into()));}
+            if total>MAX_WORKSPACE_POINTS{return Err(Error::Invalid("Workspace exceeds the in-memory value limit".into()));}
         }
         Ok(())
     }
@@ -340,6 +403,13 @@ impl Workspace{
                 metadata:[("sample_rate_hz".into(), result.sample_rate.into())].into()},nonpositive_clipped:false})
     }
     pub fn add_curves(&mut self,curves:Vec<WorkspaceCurve>)->Result<Vec<u64>>{
+        let (document, ids) = self.prepare_curves(curves)?;
+        self.checkpoint();
+        self.document = document;
+        Ok(ids)
+    }
+
+    fn prepare_curves(&self, curves: Vec<WorkspaceCurve>) -> Result<(Document, Vec<u64>)> {
         if curves.is_empty(){return Err(Error::Invalid("没有待导入曲线".into()));}
         let mut document=self.document.clone();let mut ids=vec![];
         let mut names=document.curves.iter().map(|c|c.name.clone()).collect::<HashSet<_>>();
@@ -353,7 +423,8 @@ impl Workspace{
             while names.contains(&name){name=format!("{root} ({index})");index+=1;}
             names.insert(name.clone());curve.name=name;ids.push(curve.id);document.curves.push(curve);
         }
-        document.validate()?;self.checkpoint();self.document=document;Ok(ids)
+        document.validate()?;
+        Ok((document, ids))
     }
     pub fn adjust_source_frequency_axes(&mut self, replacements: &[(u64, WorkspaceCurve)]) -> Result<()> {
         let by_id: std::collections::HashMap<_, _> = replacements.iter().map(|(id, curve)| (*id, curve)).collect();
@@ -430,7 +501,7 @@ impl Workspace{
         files.extend(b.provenance.source_files.clone());files.sort();files.dedup();
         let mut metadata=std::collections::BTreeMap::new();
         let contextual_metadata = |curve: &WorkspaceCurve| curve.provenance.metadata.iter()
-            .filter(|(key, _)| key.as_str() != DB_PROFILE_SOURCE)
+            .filter(|(key, _)| !matches!(key.as_str(), DB_PROFILE_SOURCE | PROFILE_KEY))
             .map(|(key, value)| (key.clone(), value.clone())).collect::<serde_json::Map<_, _>>();
         metadata.insert("parent_metadata".into(),serde_json::json!([contextual_metadata(a),contextual_metadata(b)]));
         Ok(Provenance{description:description.into(),source_files:files,parent_ids:vec![left,right],analysis_options:None,metadata})
@@ -494,6 +565,7 @@ impl Workspace{
         if source.trace != trace || transfer.trace != TraceKind::Frf || output_unit.trim().is_empty() {
             return Err(Error::Invalid("派生需要匹配的输入曲线、复数 FRF 和结果单位".into()));
         }
+        options.input_unit_warning(&derivation_input_unit(source))?;
         if trace == TraceKind::Time && !transfer.has_transfer_phase() {
             return Err(Error::Invalid("时域派生需要带相位的 FRF；此传递率可用于 PSD 派生或近似时域合成".into()));
         }
@@ -510,10 +582,20 @@ impl Workspace{
                 return Err(Error::Invalid(format!("此方向的结果单位应为 {}", crate::units::density(result_unit))));
             }
         }
-        let input = source.data.as_real()?;
+        let vc_input = source.vc_reference_level().filter(|_| {
+            trace == TraceKind::Psd && source.db_control_points().is_none()
+        });
+        let input = if let Some(level) = vc_input {
+            level.acceleration_on_grid(transfer.data.axis())?
+        } else {
+            source.data.as_real()?
+        };
         let description = if transfer.has_transfer_phase() { "复数 FRF 派生" } else { "幅值传递率派生" };
         let transfer_data = transfer.data.as_transfer()?;
         let mut provenance = self.parent(id, transfer_id, description)?;
+        if let Some(level) = source.vc_level() {
+            provenance.metadata.insert("vc_derived_from".into(), level.name().into());
+        }
         let mut options = options.clone();
         if let Some(quantity) = &options.output_quantity {
             let unit = quantity.conversion()?.unit;
@@ -522,15 +604,25 @@ impl Workspace{
                 return Err(Error::Invalid(format!("配方物理量换算的结果单位应为 {expected}")));
             }
         }
-        if let Some(coherence_id) = coherence_id {
+        let automatic_source = if let Some(coherence_id) = coherence_id {
             let coherence = self.curve(coherence_id)?;
             if trace != TraceKind::Psd || coherence.trace != TraceKind::Coherence {
                 return Err(Error::Invalid("PSD 相干性修正需要相干性曲线".into()));
             }
             options.coherence = Some(coherence.data.as_real()?);
+            options.automatic_coherence = false;
             provenance.parent_ids.push(coherence_id);
-        }
-        record_derivation(&mut provenance, &options);
+            None
+        } else if trace == TraceKind::Psd && options.automatic_coherence && options.coherence.is_none() {
+            transfer.provenance.metadata.get(PROFILE_KEY).map(|profile| {
+                let profile: transfer_coherence::Profile = serde_json::from_value(profile.clone())?;
+                options.coherence = Some(profile.curve);
+                Ok::<_, Error>(profile.source)
+            }).transpose()?
+        } else {
+            None
+        };
+        record_derivation(&mut provenance, &options, automatic_source);
         transfer.apply_edited_transfer_options(&mut options);
         if trace == TraceKind::Time {
             if source.provenance.metadata.contains_key("log_source") {
@@ -551,7 +643,11 @@ impl Workspace{
             return Err(Error::Invalid("仅支持 PSD 或时域曲线派生".into()));
         }
 
-        let power = curves::derive_power_if_available(&input, &transfer_data, &options)?;
+        let power = if vc_input.is_some() {
+            curves::derive_power_on_grid(input, &transfer_data, &options, Some(source.data.axis()))?
+        } else {
+            curves::derive_power_if_available(&input, &transfer_data, &options)?
+        };
         let measured = if (projection.mode == PsdResult::ApproximateTime || power.is_none())
             && transfer.has_transfer_phase()
         {
@@ -614,6 +710,90 @@ impl Workspace{
         self.derive_batch_inner(batch, cancelled, true, Some(measured_input), Some(observe))
     }
 
+    pub fn derive_selected_batch(
+        &mut self, batch: BatchDerivation<DerivationTarget>, measured_input: &MeasuredInput<'_>,
+        prepare_input: impl Fn(u64, usize, TraceKind) -> Result<WorkspaceCurve>,
+        cancelled: impl Fn() -> bool, observe: &mut dyn FnMut(usize, batch::BatchStep),
+    ) -> Result<(BatchDerivation, Vec<u64>, BTreeMap<u64, DerivationPsdBasis>)> {
+        if !(1..=128).contains(&batch.targets.len()) {
+            return Err(Error::Invalid("请选择 1 到 128 条曲线进行批量派生".into()));
+        }
+        let mut additions = Vec::new();
+        let mut staged_points = Self::values(&self.document);
+        let mut resolved = Vec::with_capacity(batch.targets.len());
+        let mut failures = BTreeMap::new();
+        for (index, &target) in batch.targets.iter().enumerate() {
+            let existing = target.resolve_for_trace(&self.document.curves, batch.trace);
+            let prepared = match target {
+                DerivationTarget::Curve(_) => None,
+                DerivationTarget::Vc(level) if existing.is_none() => {
+                    Some(Ok(WorkspaceCurve::vc_reference(level, level.acceleration_psd())))
+                }
+                DerivationTarget::Dataset { dataset, channel } if !cancelled() => {
+                    Some(prepare_input(dataset, channel, batch.trace))
+                }
+                _ => None,
+            };
+            match prepared {
+                Some(Ok(curve)) => {
+                    let reused = existing.filter(|id| self.curve(*id).is_ok_and(|current| {
+                        current.unit == curve.unit && current.data == curve.data
+                            && current.provenance.source_files == curve.provenance.source_files
+                            && current.provenance.analysis_options == curve.provenance.analysis_options
+                            && curve.provenance.metadata.get("python_series_label").map_or(true, |label| {
+                                current.provenance.metadata.get("python_series_label") == Some(label)
+                            })
+                    }));
+                    if let Some(id) = reused {
+                        resolved.push(Ok(id));
+                    } else if let Some(position) = additions.iter().position(|(source, _)| *source == target) {
+                        resolved.push(Err(position));
+                    } else {
+                        let points = staged_points.saturating_add(curve.retained_points());
+                        if points <= MAX_WORKSPACE_POINTS
+                            && self.document.curves.len() + additions.len() < MAX_WORKSPACE_CURVES
+                        {
+                            resolved.push(Err(additions.len()));
+                            additions.push((target, curve));
+                            staged_points = points;
+                        } else {
+                            failures.insert(index, "工作区已达容量上限，无法准备此目标".into());
+                            resolved.push(Ok(0));
+                        }
+                    }
+                }
+                Some(Err(error)) => {
+                    failures.insert(index, error.to_string());
+                    resolved.push(Ok(0));
+                }
+                None => resolved.push(Ok(existing.unwrap_or(0))),
+            }
+        }
+        let (mut staged, added_ids) = if additions.is_empty() {
+            (None, Vec::new())
+        } else {
+            let (document, ids) = self.prepare_curves(additions.into_iter().map(|(_, curve)| curve).collect())?;
+            (Some(Self { document, undo: Vec::new(), redo: Vec::new() }), ids)
+        };
+        let batch = batch.with_targets(resolved.into_iter()
+            .map(|id| id.unwrap_or_else(|position| added_ids[position])).collect());
+        let (ids, bases) = staged.as_mut().unwrap_or(self)
+            .derive_batch_interactive(batch.clone(), measured_input, cancelled, &mut |index, step| {
+                let step = match (step, failures.get(&index)) {
+                    (batch::BatchStep::Failed(_), Some(error)) => batch::BatchStep::Failed(error.clone()),
+                    (step, _) => step,
+                };
+                observe(index, step);
+            })?;
+        if let Some(staged) = staged {
+            if !ids.is_empty() {
+                self.checkpoint();
+                self.document = staged.document;
+            }
+        }
+        Ok((batch, ids, bases))
+    }
+
     fn derive_batch_inner(
         &mut self, batch: BatchDerivation, cancelled: impl Fn() -> bool, retain_psd: bool,
         measured_input: Option<&MeasuredInput<'_>>,
@@ -627,7 +807,9 @@ impl Workspace{
         }
         let interactive = observe.is_some();
         let first = if interactive {
-            batch.targets.iter().find_map(|id| self.curve(*id).ok())
+            let mut sources = batch.targets.iter().filter_map(|id| self.curve(*id).ok());
+            sources.clone().find(|source| !crate::units::is_dimensionless(&derivation_input_unit(source)))
+                .or_else(|| sources.next())
         } else {
             Some(self.curve(batch.targets[0])?)
         };
@@ -639,17 +821,22 @@ impl Workspace{
         };
         let input_unit = first.and_then(amplitude_unit);
         let transfer = self.curve(batch.transfer)?;
+        let regularizes = interactive && transfer.regularizes_transfer(&batch.options).unwrap_or(false);
         let mut seen = HashSet::new();
         let mut total_points = 0usize;
         let mut basis_points = 0;
         let result = batch::collect(&batch.targets, cancelled, || Error::Invalid("已取消批量派生".into()), observe, |id| {
             let source = self.curve(id)?;
+            let override_unit = interactive && batch.options.allow_dimensionless
+                && crate::units::is_dimensionless(&derivation_input_unit(source));
             let valid_input = if approximate {
-                input_unit.is_some() && amplitude_unit(source) == input_unit
+                let source_unit = amplitude_unit(source);
+                source_unit.is_some() && (source_unit == input_unit || override_unit)
             } else {
-                source.trace == batch.trace && first.is_some_and(|first| source.unit == first.unit)
+                source.trace == batch.trace && (override_unit || first.is_some_and(|first| source.unit == first.unit))
             };
             if !seen.insert(id) || !valid_input {
+                batch.options.input_unit_warning(&derivation_input_unit(source))?;
                 if approximate {
                     return Err(Error::Invalid("近似时域批量派生需要不同的 PSD 或时程曲线，且物理单位必须相同".into()));
                 }
@@ -662,9 +849,10 @@ impl Workspace{
                 (TraceKind::Psd, PsdResult::ApproximateTime) => "近似时域",
                 _ => "时程",
             };
+            let recipe_label = source.provenance.metadata.get("python_series_label").and_then(serde_json::Value::as_str);
             let template = if batch.name_template.trim().is_empty() { "{name} · {mode}" } else { &batch.name_template };
             let name = template.split("{name}").map(|part| part.replace("{mode}", mode))
-                .collect::<Vec<_>>().join(&source.name);
+                .collect::<Vec<_>>().join(recipe_label.unwrap_or(&source.name));
             let direct_time = approximate && source.trace == TraceKind::Time;
             let (trace, output_unit, coherence_id) = if direct_time {
                 let unit = crate::units::density_base(&batch.output_unit)
@@ -673,9 +861,18 @@ impl Workspace{
             } else {
                 (batch.trace, batch.output_unit.clone(), batch.coherence_id)
             };
-            let (curve, basis) = self.project_derivation(id, batch.transfer, name, output_unit,
+            let (mut curve, basis) = self.project_derivation(id, batch.transfer, name, output_unit,
                 trace, &batch.options, coherence_id,
                 DerivationProjection { mode: batch.result, retain_psd, measured_input })?;
+            let source_label = source.vc_reference_level().map(|level| level.name())
+                .or(recipe_label)
+                .unwrap_or(&source.name);
+            if let Some(profile) = batch.options.result_psd_profile.as_ref().filter(|profile| {
+                profile.matches_target(source_label, batch.options.direction, batch.options.input_factor)
+            }) {
+                curve.provenance.metadata.insert(RESULT_PSD_CONTROL.into(), serde_json::to_value(&profile.control)?);
+                curve.provenance.metadata.insert(RESULT_PSD_LABEL.into(), profile.label.clone().into());
+            }
             let next_basis = basis_points + basis.as_ref().map_or(0, |basis| basis.data.axis().len());
             if next_basis > 16_000_000 {
                 return Err(Error::Invalid("批量派生的 PSD 基准超过容量限制".into()));
@@ -686,7 +883,8 @@ impl Workspace{
             }
             basis_points = next_basis;
             total_points = next_total;
-            let warning = interactive.then(|| batch_warning(&batch, source, transfer)).flatten().map(str::to_owned);
+            let warning = interactive.then(|| batch_warning(&batch, source, transfer, regularizes))
+                .flatten().map(str::to_owned);
             Ok(((curve, basis), warning))
         })?;
         if result.is_empty() {
@@ -791,7 +989,8 @@ impl Workspace{
         };
         let options: DerivationOptions = serde_json::from_value(arguments.clone())?;
         let missing_inline_coherence = arguments.get("coherence_correction").and_then(serde_json::Value::as_bool) == Some(true)
-            && coherence.is_empty() && options.coherence.is_none();
+            && coherence.is_empty() && options.coherence.is_none()
+            && !(options.automatic_coherence && self.curve(*transfer)?.provenance.metadata.contains_key(PROFILE_KEY));
         if missing_inline_coherence {
             return Ok(None);
         }
@@ -804,8 +1003,14 @@ impl Workspace{
             basis = Some(DerivationPsdBasis::from_result(&curve, self.curve(*source)?));
         }
         if trace == TraceKind::Psd && mode.is_none() {
-            if let Some(control) = previous.db_control_points() {
+            if let Some(control) = previous.db_control_points().filter(|_| !metadata.contains_key(RESULT_PSD_CONTROL)) {
                 apply_power_edit(&mut curve, &control)?;
+            }
+        }
+        if let Some(control) = metadata.get(RESULT_PSD_CONTROL) {
+            curve.provenance.metadata.insert(RESULT_PSD_CONTROL.into(), control.clone());
+            if let Some(label) = metadata.get(RESULT_PSD_LABEL) {
+                curve.provenance.metadata.insert(RESULT_PSD_LABEL.into(), label.clone());
             }
         }
         curve.id = previous.id;
@@ -868,6 +1073,12 @@ impl Workspace{
                     return Err(Error::Invalid("需要 2 到 4096 个频率为正的控制点".into()));
                 }
                 let control_metadata = serde_json::to_value(&control)?;
+                if source.provenance.metadata.contains_key(RESULT_PSD_CONTROL) {
+                    self.checkpoint();
+                    let curve = self.document.curves.iter_mut().find(|curve| curve.id == id).unwrap();
+                    curve.provenance.metadata.insert(RESULT_PSD_CONTROL.into(), control_metadata);
+                    return Ok(Some(id));
+                }
                 let original = source.db_profile_source()?;
                 let basis = original.as_ref().unwrap_or(&source.data);
                 let data=match basis{
@@ -900,6 +1111,12 @@ impl Workspace{
                 Some(id)
             }
             Command::ResetDbProfile { id } => {
+                if self.curve(id)?.result_psd_control_points().is_some() {
+                    self.checkpoint();
+                    let curve = self.document.curves.iter_mut().find(|curve| curve.id == id).unwrap();
+                    curve.provenance.metadata.insert(RESULT_PSD_CONTROL.into(), serde_json::Value::Null);
+                    return Ok(Some(id));
+                }
                 let original = self.curve(id)?.saved_db_profile()?
                     .ok_or_else(|| Error::Invalid("当前曲线未保存编辑前的数据".into()))?;
                 original.data.validate()?;
@@ -981,16 +1198,20 @@ impl Workspace{
     }
 }
 
-fn batch_warning(batch: &BatchDerivation, source: &WorkspaceCurve, transfer: &WorkspaceCurve) -> Option<&'static str> {
-    let floor = batch.options.regularization_floor;
-    if batch.options.direction == curves::Direction::TopToBase && floor > 0. {
-        if let CurveData::Complex { x, y } = &transfer.data {
-            if x.iter().zip(y).any(|(&f, value)| f > 0.
-                && value.is_some_and(|value| value.norm() * batch.options.transfer_factor.abs() <= floor.max(f64::EPSILON)))
-            {
-                return Some("近零传递率将按反推下限进行正则化。");
-            }
+fn derivation_input_unit(source: &WorkspaceCurve) -> std::borrow::Cow<'_, str> {
+    if source.trace == TraceKind::Psd {
+        if let Some(unit) = crate::units::density_base(&source.unit) {
+            return unit.into();
         }
+    }
+    source.unit.as_str().into()
+}
+
+fn batch_warning(
+    batch: &BatchDerivation, source: &WorkspaceCurve, transfer: &WorkspaceCurve, regularizes: bool,
+) -> Option<&'static str> {
+    if regularizes {
+        return Some("近零传递率将按反推下限进行正则化。");
     }
     if batch.result == PsdResult::ApproximateTime {
         return Some(if transfer.has_transfer_phase() {
@@ -999,14 +1220,45 @@ fn batch_warning(batch: &BatchDerivation, source: &WorkspaceCurve, transfer: &Wo
             "传递率没有相位，输出为统计近似时域，不代表原始相位。"
         });
     }
-    let unit = crate::units::density_base(&source.unit).unwrap_or_else(|| source.unit.clone());
-    matches!(crate::units::canonical(&unit).as_str(), "" | "1" | "-" | "none" | "无量纲")
-        .then_some("本次按无量纲数据继续，导出元数据会记录此覆盖。")
+    batch.options.input_unit_warning(&derivation_input_unit(source)).ok().flatten()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DerivationTarget {
+    Curve(u64),
+    Vc(crate::vc::Level),
+    Dataset { dataset: u64, channel: usize },
+}
+
+impl DerivationTarget {
+    pub fn from_curve(curve: &WorkspaceCurve) -> Self {
+        curve.vc_reference_level().map_or(Self::Curve(curve.id), Self::Vc)
+    }
+
+    pub fn resolve(self, curves: &[WorkspaceCurve]) -> Option<u64> {
+        match self {
+            Self::Curve(id) => curves.iter().find(|curve| curve.id == id).map(|curve| curve.id),
+            Self::Vc(level) => curves.iter()
+                .find(|curve| curve.trace == TraceKind::Psd && curve.vc_reference_level() == Some(level))
+                .map(|curve| curve.id),
+            Self::Dataset { .. } => None,
+        }
+    }
+
+    pub fn resolve_for_trace(self, curves: &[WorkspaceCurve], trace: TraceKind) -> Option<u64> {
+        let Self::Dataset { dataset, channel } = self else { return self.resolve(curves) };
+        curves.iter().rev().find(|curve| {
+            let metadata = &curve.provenance.metadata;
+            curve.trace == trace
+                && metadata.get("analysis_dataset").and_then(serde_json::Value::as_u64) == Some(dataset)
+                && metadata.get("workspace_dataset_input_index").and_then(serde_json::Value::as_u64) == Some(channel as u64)
+        }).map(|curve| curve.id)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BatchDerivation {
-    pub targets: Vec<u64>,
+pub struct BatchDerivation<T = u64> {
+    pub targets: Vec<T>,
     pub transfer: u64,
     pub name_template: String,
     pub output_unit: String,
@@ -1015,6 +1267,15 @@ pub struct BatchDerivation {
     pub result: PsdResult,
     pub options: DerivationOptions,
     pub coherence_id: Option<u64>,
+}
+
+impl<T> BatchDerivation<T> {
+    pub fn with_targets<U>(self, targets: Vec<U>) -> BatchDerivation<U> {
+        BatchDerivation {
+            targets, transfer: self.transfer, name_template: self.name_template, output_unit: self.output_unit,
+            trace: self.trace, result: self.result, options: self.options, coherence_id: self.coherence_id,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1073,6 +1334,9 @@ impl PsdResult {
             id: curve.id, name: curve.name.clone(), trace: TraceKind::Psd, unit: unit.clone(),
             data: data.clone(), provenance: Default::default(), nonpositive_clipped: false,
         };
+        if let Some(level) = curve.vc_level() {
+            variant.provenance.metadata.insert("vc_derived_from".into(), level.name().into());
+        }
         self.convert(&mut variant, rate.unwrap_or_default())?;
         if variant.provenance.metadata.get("synthetic").is_some_and(|value| value == true) {
             variant.name.push_str(" | PSD合成");
@@ -1115,10 +1379,13 @@ impl PsdResult {
                 if !matches!(physical.kind, crate::units::Kind::Motion(_)) {
                     return Err(Error::Invalid("地基振动需要明确的加速度、速度或位移 PSD 单位".into()));
                 }
-                let rbw = median_spacing(&psd.x);
                 let si: Vec<_> = psd.y.iter().map(|power| power * physical.scale.powi(2)).collect();
                 let acceleration = crate::units::acceleration_psd(&physical, &psd.x, &si);
-                let data = crate::ground::third_octave_velocity(&psd.x, &acceleration, rbw);
+                let data = if curve.vc_level().is_some() {
+                    crate::vc::velocity_from_density(&psd.x, &acceleration)
+                } else {
+                    crate::ground::third_octave_velocity(&psd.x, &acceleration, median_spacing(&psd.x))
+                };
                 (TraceKind::ThirdOctave, "um/s".to_owned(), data)
             }
             Self::ApproximateTime => {
@@ -1129,7 +1396,11 @@ impl PsdResult {
                 let count = (rate / step).round_ties_even().clamp(32., 30_000.) as usize;
                 let count = count + (count % 2);
                 let seed = 0u64;
-                let data = crate::resample::resynthesize_time_plot(&psd, rate, count, seed)?;
+                let data = if let Some(level) = curve.vc_level() {
+                    crate::resample::resynthesize_vc_time_plot(&psd, level, rate, count, seed)?
+                } else {
+                    crate::resample::resynthesize_time_plot(&psd, rate, count, seed)?
+                };
                 curve.provenance.metadata.extend([
                     ("synthetic".into(), true.into()),
                     ("sample_rate_hz".into(), rate.into()),
@@ -1141,6 +1412,7 @@ impl PsdResult {
         if data.x.len() < 2 {
             return Err(Error::Invalid("频率范围不足，无法生成所选结果曲线".into()));
         }
+        curve.provenance.metadata.insert(DERIVED_PSD_UNIT.into(), curve.unit.clone().into());
         curve.trace = trace;
         curve.unit = unit;
         curve.data = CurveData::real(data);
@@ -1155,7 +1427,9 @@ pub(crate) fn median_spacing(frequencies: &[f64]) -> f64 {
     (steps[(steps.len() - 1) / 2] + steps[steps.len() / 2]) / 2.0
 }
 
-fn record_derivation(provenance: &mut Provenance, options: &DerivationOptions) {
+fn record_derivation(
+    provenance: &mut Provenance, options: &DerivationOptions, automatic_source: Option<transfer_coherence::Source>,
+) {
     provenance.metadata.insert("derivation".into(), serde_json::json!({
         "direction": options.direction,
         "input_factor": options.input_factor,
@@ -1164,10 +1438,15 @@ fn record_derivation(provenance: &mut Provenance, options: &DerivationOptions) {
         "frequency_max_hz": options.frequency_max_hz,
         "regularization_floor": options.regularization_floor,
         "coherence_correction": options.coherence.is_some(),
+        "automatic_coherence": options.automatic_coherence,
         "coherence_floor": options.coherence_floor,
-        "coherence": if provenance.parent_ids.len() > 2 { None } else { options.coherence.as_ref() },
+        "applied_coherence_floor": options.coherence.as_ref().map(|_| options.applied_coherence_floor()),
+        "coherence_source": if provenance.parent_ids.len() > 2 { serde_json::json!("workspace_curve") }
+            else { serde_json::json!(automatic_source) },
+        "coherence": if provenance.parent_ids.len() > 2 || automatic_source.is_some() { None } else { options.coherence.as_ref() },
         "transfer_profile": options.transfer_profile,
         "output_quantity": options.output_quantity,
+        "allow_dimensionless": options.allow_dimensionless,
     }));
 }
 
