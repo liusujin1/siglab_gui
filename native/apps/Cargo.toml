@@ -1,0 +1,21 @@
+[package]
+name = "vna-apps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+vna-core.workspace = true
+vna-win32.workspace = true
+vna-acquisition.workspace = true
+vna-formats.workspace = true
+
+[[bin]]
+name = "PythonVNATest"
+path = "src/test.rs"
+
+[[bin]]
+name = "VIanalysis"
+path = "src/analysis.rs"

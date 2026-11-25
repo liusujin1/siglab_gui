@@ -1,0 +1,68 @@
+{
+  "baseline": "3.2.41",
+  "git_head": "2259c283d13f5bfdd4244fce947424ff28dab0e8",
+  "samples": [
+    {
+      "path": "dsa/vna/default.vna",
+      "bytes": 532976,
+      "sha256": "287cc53f7880ec24634d84d4a967a190e90d83ebc1663218a68641812268f20b",
+      "native_read": "not_implemented",
+      "win7_read": "not_tested"
+    },
+    {
+      "path": "dsa/vna/default_original.vna",
+      "bytes": 58568,
+      "sha256": "4a7ecf10a9d48affe5ef84a99b7e239ed41a8ab63b12e5180d29917ba6fa1de6",
+      "native_read": "not_implemented",
+      "win7_read": "not_tested"
+    },
+    {
+      "path": "dsa/vna/floor_stiffness.vna",
+      "bytes": 138800,
+      "sha256": "0dfe7ba85343c73d5ee9f6fc49b0ddb47b20961d2881c5031492072175c3330a",
+      "native_read": "not_implemented",
+      "win7_read": "not_tested"
+    },
+    {
+      "path": "dsa/vna/floor_stiffness_bighammer_01.vna",
+      "bytes": 145612,
+      "sha256": "1d714e72f17ade871f142e305017ad09ae451f8fea4c59ad9753c4507a49ab9e",
+      "native_read": "not_implemented",
+      "win7_read": "not_tested"
+    },
+    {
+      "path": "dsa/vna/floor_stiffness_bighammer_101_dsa.vna",
+      "bytes": 293796,
+      "sha256": "1dbb2c3052fbdaa106265a1ba2c8f0319ddad0a56bc5482f0ee768e74f5b0641",
+      "native_read": "not_implemented",
+      "win7_read": "not_tested"
+    },
+    {
+      "path": "dsa/vna/sample.vna",
+      "bytes": 374912,
+      "sha256": "2fb792ea933c34fc3b2859b80d9d78de2982ea250c99bc3bac30bdd56ea54e7b",
+      "native_read": "not_implemented",
+      "win7_read": "not_tested"
+    },
+    {
+      "path": "dsa/vna/test111.vna",
+      "bytes": 233852,
+      "sha256": "cb1642182353723bf442133f54da252cdf4a6e834f567fc045533b2b625d7cbb",
+      "native_read": "not_implemented",
+      "win7_read": "not_tested"
+    },
+    {
+      "path": "dsa/vna/vnadef.mat",
+      "bytes": 58568,
+      "sha256": "4a7ecf10a9d48affe5ef84a99b7e239ed41a8ab63b12e5180d29917ba6fa1de6",
+      "native_read": "not_implemented",
+      "win7_read": "not_tested"
+    }
+  ],
+  "missing_sample_categories": [
+    "continuous_recording",
+    "sensor_logs",
+    "Excel",
+    "vnamodal"
+  ]
+}

@@ -1,0 +1,52 @@
+id,product,feature,python_source,stage,status,evidence
+CORE-01,both,raw volts actual rate channel order metadata,python_vna/daq/base.py,B,implemented_unit_tested,vna-core tests and binary IPC roundtrip
+CORE-02,both,calibration distinct engineering data,python_vna/models.py,B,implemented_unit_tested,vna-core conversion test
+CORE-03,both,full channel session trigger average models,python_vna/models.py,B,pending,
+DSP-01,both,RMS FFT frequency axis and windows,python_vna/signal_pipeline.py,B,implemented_reference_tested,python_parity 10 golden cases
+DSP-02,both,one sided PSD odd and even N,python_vna/analysis_algorithms.py,B,implemented_reference_tested,python_parity 10 golden cases
+DSP-03,both,average cross spectra FRF H1 coherence,python_vna/signal_pipeline.py,B,implemented_reference_tested,python_parity 5 frames
+DSP-04,both,Welch tfestimate cross and coherence,python_vna/analysis_algorithms.py,C,pending,
+DSP-05,both,filter integration quantity conversions,python_vna/analysis_algorithms.py,C,pending,
+DSP-06,test,correlations impulse response legacy autospectra,python_vna/signal_pipeline.py,D,pending,
+DSP-07,both,DC removal and filter state,python_vna/daq/dc_removal.py,C,pending,
+UI-01,both,Win32 windows GDI time PSD shared controls,python_vna/ui/main_window.py,B,preview_implemented,target machine screenshots pending
+UI-02,both,peak preserving display decimation,python_vna/ui/main_window.py,B,implemented_unit_tested,vna-core envelope hit preservation
+UI-03,both,cursors annotations context menu and export images,python_vna/ui/plot_interactions.py,B,pending,
+UI-04,analysis,skeleton software projection rotate pan zoom,python_vna/diagnostic/pages.py,B,pending,
+UI-05,analysis,mode shape software animation,python_vna/diagnostic/pages.py,D,pending,
+UI-06,both,960x600 and high DPI scrollable controls,python_vna/ui/main_window.py,B,partial,target screenshots pending
+DAQ-01,test,isolated host versioned bounded IPC,python_vna/controller.py,B,implemented_unit_tested,protocol version truncation length tests
+DAQ-02,test,simulated instantaneous and average,python_vna/daq/simulated.py,B,preview_implemented,host smoke pending
+DAQ-03,test,NI minimum read and stop on Win7,python_vna/daq/ni.py,A,pending,driver presence probe does not establish acquisition
+DAQ-04,test,qualified USB minimum read and stop on Win7,python_vna/daq/usbdaq.py,A,pending,preserve existing qualification restrictions
+DAQ-05,test,NI full channels coupling IEPE outputs,python_vna/daq/ni.py,C,pending,
+DAQ-06,test,USB full channels calibrated configuration,python_vna/daq/netdaq.py,C,pending,
+DAQ-07,test,trigger pretrigger arm and timeout,python_vna/daq/software_trigger.py,C,pending,
+DAQ-08,test,continuous raw recording complete sample counts,python_vna/continuous_recording.py,C,pending,
+DAQ-09,test,first hit range bootstrap,python_vna/impact_selection.py,D,pending,
+DAQ-10,test,smart hit double hit overload filtering,python_vna/impact_selection.py,D,pending,
+DAQ-11,test,excitation waveform output,python_vna/daq/ni.py,D,pending,
+DAQ-12,test,overlay labels conditions notes,python_vna/condition_notes.py,D,pending,
+DAQ-13,test,TCP backend and qualifications,python_vna/daq/netdaq.py,D,pending,
+DAQ-14,test,offline recording replay,python_vna/daq/replay.py,B,pending,preview CSV import is not timed recording replay
+FMT-01,both,native raw CSV snapshot roundtrip,python_vna/storage.py,B,implemented_unit_tested,unicode quoted header calibration order nonoverwrite tests
+FMT-02,both,matio HDF5 build and Win7 read write,python_vna/storage.py,A,pending,see format-abi.md
+FMT-03,both,legacy VNA MAT4 MAT5 MAT73 read write,python_vna/storage.py,C,pending,historical-files.json
+FMT-04,both,NPZ and HDF5 measurement files,python_vna/storage.py,C,pending,
+FMT-05,both,continuous text binary gzip segments,python_vna/continuous_recording.py,C,pending,
+FMT-06,analysis,Excel maps input export,python_vna/diagnostic/pages.py,C,pending,
+FMT-07,analysis,vnamodal import export,python_vna/diagnostic/modal_session.py,D,pending,
+ANA-01,analysis,workspace import editing derivation,python_vna/ui/analysis_viewer.py,C,pending,
+ANA-02,analysis,ground vibration third octave cumulative spectrum,python_vna/diagnostic/pages.py,C,pending,
+ANA-03,analysis,sensor SN logs and time alignment,python_vna/diagnostic/pages.py,C,pending,
+ANA-04,analysis,IDE HAC Cangfu Trace and Trans,python_vna/diagnostic/pages.py,D,pending,
+ANA-05,analysis,three axis MIMO coupling,python_vna/analysis_algorithms.py,D,pending,
+ANA-06,analysis,modal identification candidate fitting matching reconstruction,python_vna/diagnostic/modal_identification.py,D,pending,
+UPD-01,both,HTTPS manifest ZIP hash progress cancel,python_vna/update_client.py,E,pending,do not point previews at production feed
+UPD-02,both,replace rollback lock recovery exit bypass,python_vna/updater.py,E,pending,
+UPD-03,both,LAN distribution each file at most 49000000 bytes,python_vna/lan_update.py,E,pending,preview archive size gate only
+REL-01,both,locked toolchain static CRT version icons,scripts/build_vna_suite.ps1,B,implemented,build_native_preview.ps1
+REL-02,both,all runtime archive extraction built in,python_vna/updater.py,E,pending,
+ACC-01,both,Win7 Win10 Win11 local shared P95 3s,none,E,not_tested,actual machines required
+ACC-02,test,4 channels trigger average disconnect 100 starts,none,E,not_tested,real NI and USB separately
+ACC-03,test,13h highest actual rate sample counts memory stop,none,E,not_tested,device side continuity evidence required

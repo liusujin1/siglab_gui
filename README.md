@@ -133,3 +133,13 @@ Only use the legacy migration command after reviewing its preview:
 & '.\scripts\sync_worktrees_and_build_suite.ps1'
 & '.\scripts\sync_worktrees_and_build_suite.ps1' -LegacyMigration -Apply
 ```
+
+## Native Rust Preview
+
+The independent Rust migration workspace is in [native/](native/README.md).
+Build its two Win32 preview applications with `build_native_preview.bat`.
+They are written to `dist/PythonVNA_Native_Preview_v0.1.0`, with a separate
+preview version and no production update configuration. The current preview
+provides simulated acquisition, raw CSV snapshots, time plots and PSD, and
+does not replace the Python products. Feature mapping and acceptance gates
+are tracked in `native/docs/`.

@@ -1,0 +1,14 @@
+[package]
+name = "vna-win32"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+vna-core.workspace = true
+vna-dsp.workspace = true
+vna-formats.workspace = true
+vna-acquisition.workspace = true
+windows-sys.workspace = true
+serde_json.workspace = true
