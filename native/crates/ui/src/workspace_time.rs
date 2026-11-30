@@ -1,4 +1,5 @@
 use crate::runtime::DatasetEntry;
+use serde::Deserialize;
 use vna_core::{
     analysis,
     curves::{self, DerivationOptions},
@@ -8,6 +9,27 @@ use vna_core::{
     workspace::{CurveData, DerivationPsdBasis, Document, WorkspaceCurve},
     Result,
 };
+
+const RECIPE_MEASURED_INPUT: &str = "recipe_measured_input";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct RecipeMeasuredInput {
+    time: RealCurve,
+    rate: f64,
+}
+
+pub(super) fn embed_recipe_input(
+    curve: &mut WorkspaceCurve, document: &Document, datasets: &[DatasetEntry],
+) -> Result<()> {
+    if curve.provenance.metadata.contains_key(RECIPE_MEASURED_INPUT) {
+        return Ok(());
+    }
+    if let Some((time, rate, _)) = measured_input(curve, document, datasets)? {
+        curve.provenance.metadata.insert(RECIPE_MEASURED_INPUT.into(),
+            serde_json::to_value(RecipeMeasuredInput { time, rate })?);
+    }
+    Ok(())
+}
 
 pub(super) fn measured_input(
     input: &WorkspaceCurve,
@@ -21,6 +43,14 @@ pub(super) fn measured_input(
         return Ok(None);
     };
     let metadata = &input.provenance.metadata;
+    if let Some(saved) = metadata.get(RECIPE_MEASURED_INPUT) {
+        let RecipeMeasuredInput { time, rate } = RecipeMeasuredInput::deserialize(saved)?;
+        time.validate()?;
+        if time.x.len() < 2 || !rate.is_finite() || rate <= 0. {
+            return Err(vna_core::Error::Invalid("配方内嵌时域数据无效".into()));
+        }
+        return Ok(Some((time, rate, unit)));
+    }
     let (entry, channel) = if let (Some(dataset), Some(channel)) = (
         metadata
             .get("analysis_dataset")

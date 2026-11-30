@@ -23,12 +23,11 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 pub(crate) struct Tray(HWND);
 
 impl Tray {
-    pub(crate) fn install(frame: &eframe::Frame) -> Option<Self> {
-        let RawWindowHandle::Win32(handle) = frame.window_handle().ok()?.as_raw() else {
+    pub(crate) fn install_hwnd(hwnd: HWND) -> Option<Self> {
+        if hwnd == 0 {
             return None;
-        };
-        let hwnd = handle.hwnd.get();
-        // SAFETY: Eframe invokes this on the owning UI thread with a live HWND.
+        }
+        // SAFETY: Caller invokes this on the owning UI thread with a live HWND.
         // The subclass data is a message number and does not borrow Rust memory.
         unsafe {
             let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
@@ -39,12 +38,19 @@ impl Tray {
         }
     }
 
+    pub(crate) fn hwnd_from_frame(frame: &eframe::Frame) -> Option<HWND> {
+        let RawWindowHandle::Win32(handle) = frame.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        Some(handle.hwnd.get())
+    }
+
     pub(crate) fn minimize(&self) -> bool {
         let mut data = icon_data(self.0);
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = NIIF_INFO;
         data.Anonymous.uTimeout = 2500;
-        copy_text(&mut data.szInfoTitle, "Python VNA");
+        copy_text(&mut data.szInfoTitle, "VNA");
         copy_text(&mut data.szInfo, "程序仍在运行，双击托盘图标可恢复主界面。");
         // SAFETY: This is the live owner-thread HWND. The Shell copies NOTIFYICONDATAW.
         unsafe {
@@ -108,7 +114,7 @@ unsafe fn add_icon(hwnd: HWND) -> bool {
         data.hIcon = LoadIconW(0, IDI_APPLICATION);
     }
     if GetWindowTextW(hwnd, data.szTip.as_mut_ptr(), data.szTip.len() as i32) == 0 {
-        copy_text(&mut data.szTip, "Python VNA");
+        copy_text(&mut data.szTip, "VNA");
     }
     if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
         return false;

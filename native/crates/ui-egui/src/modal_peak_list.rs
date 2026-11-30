@@ -13,6 +13,10 @@ impl ModalViewState {
             .min_scrolled_height(50.)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let row_h = ui.spacing().interact_size.y.max(20.0);
+                let row_w = ui.available_width().max(80.0);
+                let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
                 for (position, row) in rows.iter().enumerate() {
                     let frequency = row.frequency;
                     let number = format_frequency(frequency);
@@ -34,9 +38,26 @@ impl ModalViewState {
                             .map(String::as_str).collect::<Vec<_>>().join("\n");
                         tooltip = format!("{state} | {methods}\n连续稳定阶次：{}\n{channels}", candidate.stable_orders);
                     }
-                    let response = ui.add_enabled(!snapshot.busy, egui::SelectableLabel::new(current == Some(position), text));
+                    let is_selected = current == Some(position);
+                    let (rect, response) = ui.allocate_exact_size(egui::vec2(row_w, row_h), if snapshot.busy { egui::Sense::hover() } else { egui::Sense::click() });
+                    let visuals = ui.style().interact_selectable(&response, is_selected);
+                    if is_selected || response.hovered() {
+                        ui.painter().rect(rect, visuals.rounding, visuals.weak_bg_fill, visuals.bg_stroke);
+                    } else if position % 2 != 0 {
+                        ui.painter().rect_filled(rect, 0.0, ui.visuals().faint_bg_color);
+                    }
+                    if position + 1 < rows.len() {
+                        ui.painter().hline(rect.x_range(), rect.bottom(), egui::Stroke::new(0.75, border));
+                    }
+                    ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).text(
+                        rect.left_center() + egui::vec2(6.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        &text,
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        if snapshot.busy { ui.visuals().weak_text_color() } else { visuals.text_color() },
+                    );
                     let response = if tooltip.is_empty() { response } else { response.on_hover_text(tooltip) };
-                    if response.clicked() && current != Some(position) {
+                    if !snapshot.busy && response.clicked() && !is_selected {
                         selected = Some(frequency);
                     }
                 }

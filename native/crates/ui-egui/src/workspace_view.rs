@@ -31,7 +31,8 @@ use vna_ui::{
     workspace_export::Prepared,
     workspace_input::{manual_transfer_command, BatchSettings, DerivationSource, InputChoice, MANUAL_TRANSFER_NAME},
 };
-use vna_formats::workspace::{CurveReference, DerivationRecipe};
+use vna_formats::workspace::DerivationRecipe;
+use vna_formats::project::WorkspaceControls;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WsRightTab {
@@ -59,6 +60,62 @@ mod tests {
     use super::*;
     use vna_core::workspace::DerivationTarget::{Curve, Vc};
     use vna_ui::runtime::MimoDatasetPsd;
+
+    #[test]
+    fn workspace_curve_table_selects_whole_rows_and_keeps_source_header_when_scrolling() {
+        let curves: Vec<_> = (1..=20).map(|id| WorkspaceCurve {
+            id,
+            name: format!("Curve {id}"),
+            trace: TraceKind::Time,
+            unit: "V".into(),
+            data: CurveData::real(RealCurve { x: vec![0., 1.], y: vec![0., 1.] }),
+            provenance: vna_core::workspace::Provenance {
+                source_files: vec![format!("Source {id}.vna")],
+                ..Default::default()
+            },
+            nonpositive_clipped: false,
+        }).collect();
+        let snapshot = Snapshot::default();
+        let runtime = Runtime::start(vna_ui::Product::Analysis);
+        let ctx = egui::Context::default();
+        let mut state = WorkspaceViewState::default();
+        let draw = |state: &mut WorkspaceViewState, events| {
+            ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_max_width(300.);
+                    render_workspace_curve_table(ui, state, &curves, &snapshot, &runtime, Palette::of(false));
+                });
+            }).shapes
+        };
+        draw(&mut state, vec![]);
+        let shapes = draw(&mut state, vec![]);
+        let header = plot_position(&shapes, "来源");
+        let source = plot_position(&shapes, "Source 1.vna");
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: source, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut state, vec![egui::Event::PointerMoved(source), pointer(true)]);
+        draw(&mut state, vec![pointer(false)]);
+        assert_eq!(state.selected_ids, BTreeSet::from([1]));
+        draw(&mut state, vec![]);
+        let key = |key, modifiers| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers,
+        };
+        draw(&mut state, vec![key(egui::Key::ArrowDown, egui::Modifiers::SHIFT)]);
+        assert_eq!(state.selected_ids, BTreeSet::from([1, 2]));
+        draw(&mut state, vec![key(egui::Key::End, egui::Modifiers::NONE)]);
+        assert_eq!(state.curve_table_selection.current_id(), Some(&2));
+        draw(&mut state, vec![key(egui::Key::End, egui::Modifiers::COMMAND)]);
+        assert_eq!(state.curve_table_selection.current_id(), Some(&20));
+        assert_eq!(state.selected_ids, BTreeSet::from([1, 2]));
+        let end = draw(&mut state, vec![]);
+        assert_eq!(plot_position(&end, "来源"), header);
+        assert!(plot_position(&end, "Curve 20").y > header.y);
+    }
+
+    fn plot_position(shapes: &[egui::epaint::ClippedShape], label: &str) -> egui::Pos2 {
+        crate::plot::tests::shape_label(shapes, label).unwrap_or_else(|| panic!("Missing {label}"))
+    }
 
     #[test]
     fn current_selection_buttons_apply_the_search_result_and_allow_cancellation() {
@@ -199,7 +256,8 @@ mod tests {
                 });
             })
         };
-        let position = |output: egui::FullOutput, label: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+        // The foreground dialog and the workspace underneath can show the same filename.
+        let position = |output: egui::FullOutput, label: &str| output.shapes.iter().rev().find_map(|shape| match &shape.shape {
             egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos + text.galley.size() / 2.),
             _ => None,
         }).unwrap_or_else(|| panic!("label not drawn: {label}"));
@@ -440,6 +498,12 @@ mod tests {
         report.cancel_requested = true;
         paint(&report, vec![pointer(true)]);
         assert!(!paint(&report, vec![pointer(false)]).1);
+        report.rows[1].status = BatchStep::Complete;
+        report.rows[2].status = BatchStep::Cancelled;
+        let (frame, _) = paint(&report, vec![]);
+        assert!(frame.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "2/3"
+        )));
         report.cancel_requested = false;
         report.rows[2].status = BatchStep::Complete;
         assert!(!report.can_cancel());
@@ -568,6 +632,7 @@ mod tests {
 
         let report = Arc::new(LoadReport {
             total: 3, finished: true, refreshing: false, skipped: vec!["待处理.vna".into()],
+            stopped_on_error: false,
             outcomes: vec![
                 LoadOutcome { path: "样本.vna".into(), result: Ok(()) },
                 LoadOutcome { path: "损坏.mat".into(), result: Err("格式无效".into()) },
@@ -634,6 +699,12 @@ mod tests {
                     workspace.render_detached(ctx, palette, &mut None);
                 });
                 assert!(actual.right() <= screen.right(), "{width} DIP, frame {frame_number}: {actual:?}");
+                if frame_number == 4 {
+                    let transfer = workspace.transfer_plot.workspace_transform().unwrap().frame();
+                    let conversion = workspace.conversion_plot.workspace_transform().unwrap().frame();
+                    assert!((transfer.height() - conversion.height()).abs() <= 1.5,
+                        "{width} DIP: {transfer:?} vs {conversion:?}");
+                }
                 output
             };
             let locations = |output: &egui::FullOutput, label| {
@@ -652,7 +723,8 @@ mod tests {
             for label in ["打开工作区", "导入曲线", "保存工作区"] {
                 assert!(locations(&output, label).is_empty(), "{label} at {width} DIP");
             }
-            for label in ["图窗", "插值", "导出数据"] {
+            let compact = width < 800.0;
+            for label in if compact { &["..."][..] } else { &["图窗", "插值", "导出数据"][..] } {
                 assert_eq!(locations(&output, label).len(), 2, "{label} at {width} DIP");
             }
             for label in ["参数", "曲线编辑", "工作区运算", "时域与滤波"] {
@@ -660,6 +732,14 @@ mod tests {
             }
             assert_eq!(locations(&output, "批量待换算目标").len(), 1);
             let accordion = locations(&output, "VC参考线")[0];
+            let settings_card = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(card) if card.fill == palette.card_bg && card.rect.contains(accordion)
+                    && card.rect.height() > 96. => Some(card.rect),
+                _ => None,
+            }).expect("parameter card");
+            let header_center = locations(&output, "参数")[0];
+            assert!((settings_card.center().x - header_center.x).abs() <= 1.5,
+                "parameter card {settings_card:?} does not fill its header at {header_center:?}");
             let visible_unit_checkbox = |output: &egui::FullOutput| {
                 output.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) if text.galley.job.text == "单位未知时按无量纲继续" => {
@@ -697,7 +777,7 @@ mod tests {
             assert!(!locations(&editor, "Hz").is_empty() && !locations(&editor, "dB").is_empty());
             assert!(locations(&editor, "应用 dB 包络").is_empty());
             assert!(locations(&editor, "重新采样控制点").is_empty());
-            assert_eq!(locations(&editor, "图窗").len(), 2);
+            assert_eq!(locations(&editor, if compact { "..." } else { "图窗" }).len(), 2);
             let points = |output: &egui::FullOutput| output.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Circle(circle) if circle.radius == 4.5 && circle.stroke.width == 1.4 => Some(circle.center),
                 _ => None,
@@ -711,7 +791,9 @@ mod tests {
             };
             paint(vec![egui::Event::PointerMoved(start), point_button(start, true)]);
             paint(vec![egui::Event::PointerMoved(end)]);
-            assert!(points(&paint(vec![])).iter().any(|center| center.distance(end) < 1.));
+            let updated = points(&paint(vec![]));
+            assert!(updated.iter().any(|center| center.distance(end) < 1.),
+                "{width} DIP: moving {start:?} to {end:?}, points {centers:?} -> {updated:?}");
             paint(vec![point_button(end, false)]);
             let pos = locations(&editor, "参数")[0];
             let pointer = |pressed| egui::Event::PointerButton {
@@ -724,12 +806,21 @@ mod tests {
                 ("图窗", 1, "换算图窗"),
                 ("插值", 0, "曲线插值"),
             ] {
-                let pos = locations(&paint(vec![]), label)[row];
-                let pointer = |pressed| egui::Event::PointerButton {
+                let pointer = |pos, pressed| egui::Event::PointerButton {
                     pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
                 };
-                paint(vec![egui::Event::PointerMoved(pos), pointer(true)]);
-                paint(vec![pointer(false)]);
+                let pos = if compact {
+                    let menu = locations(&paint(vec![]), "...")[row];
+                    paint(vec![egui::Event::PointerMoved(menu), pointer(menu, true)]);
+                    paint(vec![pointer(menu, false)]);
+                    let open = paint(vec![]);
+                    assert_eq!(locations(&open, "导出数据").len(), 1);
+                    locations(&open, label)[0]
+                } else {
+                    locations(&paint(vec![]), label)[row]
+                };
+                paint(vec![egui::Event::PointerMoved(pos), pointer(pos, true)]);
+                paint(vec![pointer(pos, false)]);
                 let output = paint(vec![]);
                 if label == "图窗" {
                     assert!(output.viewport_output.values().any(|window| window.builder.title.as_deref() == Some(resulting_title)));
@@ -903,7 +994,7 @@ mod tests {
         }
         std::fs::write(&path, text).unwrap();
         let runtime = Runtime::start_three_plot_analysis();
-        let request = |command| {
+        let request = |runtime: &Runtime, command| {
             let revision = runtime.snapshot().revision;
             runtime.request(command);
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -917,18 +1008,18 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        let initial = request(Request::Load { path: path.clone() });
-        std::fs::remove_file(path).unwrap();
+        let initial = request(&runtime, Request::Load { path: path.clone() });
+        std::fs::remove_file(&path).unwrap();
         let source = initial.workspace_transfer_choices()[0].0;
         let (ready, received) = mpsc::channel();
-        let selected = request(Request::Workspace(WorkspaceRequest::SelectDerivationSource { source, ready }));
+        let selected = request(&runtime, Request::Workspace(WorkspaceRequest::SelectDerivationSource { source, ready }));
         let (_, id) = received.try_recv().unwrap();
         let mut analysis = selected.datasets[0].options.clone();
         analysis.time_window_seconds = Some([Some(0.125), Some(0.375)]);
         let target = DerivationTarget::Dataset { dataset: selected.datasets[0].id, channel: 0 };
         let mut state = WorkspaceViewState {
             left_target: Some(target), right_id: Some(id), dataset_transfer: Some((source, id)),
-            analysis_options: Some(analysis.clone()), op_name: "{name}".into(),
+            analysis_options: Some(analysis.clone()), op_name: "{name}".into(), derive_result: PsdResult::ApproximateTime,
             op_unit: vna_core::units::density("m/s^2"),
             recipe_options: Some((id, DeriveDir::BaseToTop, DerivationOptions {
                 output_quantity: Some(curves::OutputQuantity {
@@ -938,8 +1029,8 @@ mod tests {
             })),
             ..Default::default()
         };
-        let batch = state.derivation_draft(&selected.workspace.curves, PsdResult::Psd).unwrap();
-        let result = request(Request::Workspace(WorkspaceRequest::RunBatchWithSettings {
+        let batch = state.derivation_draft(&selected.workspace.curves, state.derive_result).unwrap();
+        let result = request(&runtime, Request::Workspace(WorkspaceRequest::RunBatchWithSettings {
             batch, settings: BatchSettings { analysis, transfer: Some(source) },
         }));
         let current_transfer = result.fresh_derivation().unwrap().transfer;
@@ -947,6 +1038,38 @@ mod tests {
         state.sync_derivation(&result);
         assert_eq!(state.right_id, Some(current_transfer));
         assert!(state.freshness_matches(&result));
+
+        let find = |snapshot: &Snapshot, id| {
+            snapshot.workspace.curves.iter().find(|curve| curve.id == id).unwrap().clone()
+        };
+        let original = find(&result, result.last_derivation_ids[0]);
+        assert_eq!(original.trace, TraceKind::Time);
+        assert_ne!(original.provenance.metadata.get("synthetic"), Some(&true.into()));
+        let recipe = state.derivation_recipe(&result, result.fresh_derivation().unwrap().clone()).unwrap();
+        let recipe_path = path.with_extension("json");
+        recipe.save(&recipe_path).unwrap();
+
+        let replay = Runtime::start_three_plot_analysis();
+        let mut different_transfer = find(&result, current_transfer);
+        different_transfer.data = CurveData::Complex {
+            x: vec![1., 512.], y: vec![Some(num_complex::Complex64::from(0.01)); 2],
+        };
+        request(&replay, Request::Workspace(WorkspaceRequest::AddCurves(vec![different_transfer])));
+        let restored = request(&replay, Request::Workspace(WorkspaceRequest::OpenRecipe { path: recipe_path.clone() }));
+        assert!(restored.datasets.is_empty());
+        assert_eq!(restored.workspace.curves.len(), 3);
+        let mut replay_state = WorkspaceViewState::default();
+        replay_state.restore_recipe(restored.restored_derivation_recipe.as_ref().unwrap(), &restored).unwrap();
+        assert_ne!(replay_state.right_id, Some(1));
+        let restored_again = request(&replay, Request::Workspace(WorkspaceRequest::OpenRecipe { path: recipe_path.clone() }));
+        assert_eq!(restored_again.workspace.curves.len(), restored.workspace.curves.len());
+        std::fs::remove_file(recipe_path).unwrap();
+        let replay_batch = replay_state.derivation_draft(&restored.workspace.curves, replay_state.derive_result).unwrap();
+        let computed = request(&replay, Request::Workspace(WorkspaceRequest::RunBatch(replay_batch)));
+        let actual = find(&computed, computed.last_derivation_ids[0]);
+        assert_eq!(actual.trace, original.trace);
+        assert_eq!(actual.unit, original.unit);
+        assert_eq!(actual.data, original.data);
     }
 
     #[test]
@@ -1057,9 +1180,8 @@ mod tests {
         let stale_frame = paint(vec![]);
         let stale_exports = export_colors(&stale_frame);
         assert_eq!(stale_exports.len(), 2);
-        for (ready, stale) in ready_exports.into_iter().zip(stale_exports) {
-            assert_ne!(ready, stale);
-        }
+        assert_eq!(ready_exports[0], stale_exports[0], "the transfer export stays active");
+        assert_ne!(ready_exports[1], stale_exports[1], "only the derived export becomes stale");
         paint(vec![egui::Event::PointerMoved(coherence), pointer(coherence, true)]);
         paint(vec![pointer(coherence, false)]);
         paint(vec![]);
@@ -1258,6 +1380,7 @@ mod tests {
 
 pub struct WorkspaceViewState {
     pub selected_ids: BTreeSet<u64>,
+    curve_table_selection: TargetSelection<u64>,
     data_manager: Option<crate::analysis_data_manager::DataManager>,
     slot_picker: Option<SlotPicker<SlotChoice>>,
     transfer_pending: Option<PendingTransfer>,
@@ -1316,6 +1439,7 @@ pub struct WorkspaceViewState {
     export_ready: Option<mpsc::Receiver<Prepared>>,
     export_confirmation: Option<(std::path::PathBuf, Prepared)>,
     load_details: Option<Arc<LoadReport>>,
+    toolbox_width: Option<f32>,
 }
 
 enum VisibleTime {
@@ -1377,6 +1501,7 @@ impl Default for WorkspaceViewState {
     fn default() -> Self {
         Self {
             selected_ids: BTreeSet::new(),
+            curve_table_selection: TargetSelection::default(),
             data_manager: None,
             slot_picker: None,
             transfer_pending: None,
@@ -1434,6 +1559,7 @@ impl Default for WorkspaceViewState {
             export_ready: None,
             export_confirmation: None,
             load_details: None,
+            toolbox_width: None,
         }
     }
 }
@@ -1441,6 +1567,37 @@ impl Default for WorkspaceViewState {
 impl WorkspaceViewState {
     pub(crate) fn set_analysis_options(&mut self, options: &AnalysisOptions) {
         self.analysis_options = Some(options.clone());
+    }
+
+    pub(crate) fn project_controls(
+        &self, snapshot: &Snapshot, analysis: &AnalysisOptions, show_page: bool,
+    ) -> WorkspaceControls {
+        let draft = self.derivation_draft(&snapshot.workspace.curves, self.derive_result)
+            .filter(|draft| draft.targets.len() <= 128 && draft.options.validate().is_ok());
+        WorkspaceControls {
+            analysis: analysis.clone(), draft, export_template: self.export_template.clone(), show_page,
+        }
+    }
+
+    pub(crate) fn restore_project_controls(&mut self, controls: &WorkspaceControls, snapshot: &Snapshot) {
+        self.target_generation = snapshot.workspace_generation;
+        self.set_analysis_options(&controls.analysis);
+        self.export_template.clone_from(&controls.export_template);
+        let Some(draft) = &controls.draft else { return };
+        self.observed_derivation.clone_from(&snapshot.last_derivation_ids);
+        let curve = snapshot.workspace.curves.iter()
+            .find(|curve| curve.id == draft.transfer && curve.trace == TraceKind::Frf);
+        self.right_id = curve.map(|curve| curve.id);
+        self.dataset_transfer = curve.and_then(|curve| snapshot.source_for_transfer_curve(curve)
+            .map(|source| (source, curve.id)));
+        self.implicit_manual_transfer = draft.transfer == 0;
+        self.left_target = draft.targets.first().copied();
+        self.batch_targets.replace(draft.targets.clone());
+        self.op_name.clone_from(&draft.name_template);
+        self.op_unit.clone_from(&draft.output_unit);
+        self.derive_trace = draft.trace;
+        self.derive_result = draft.result;
+        self.apply_derivation_options(draft.transfer, &draft.options, draft.coherence_id);
     }
 
     pub(crate) fn share_analysis_interaction(&mut self, mode: &AnalysisPlotMode) {
@@ -1536,31 +1693,7 @@ impl WorkspaceViewState {
             }));
             self.batch_targets.focus(&ids);
             let before = self.batch_targets.current_index(&ids);
-            let events = ui.input_mut(|input| {
-                let mut events = Vec::new();
-                input.events.retain(|event| {
-                    if let egui::Event::Key { key, pressed: true, modifiers, .. } = event {
-                        let action = match key {
-                            egui::Key::ArrowUp => TargetKey::Up,
-                            egui::Key::ArrowDown => TargetKey::Down,
-                            egui::Key::Home => TargetKey::Home,
-                            egui::Key::End => TargetKey::End,
-                            egui::Key::PageUp => TargetKey::PageUp,
-                            egui::Key::PageDown => TargetKey::PageDown,
-                            egui::Key::Space => TargetKey::Space,
-                            egui::Key::A if modifiers.command && !modifiers.shift => TargetKey::All,
-                            _ => return true,
-                        };
-                        if !modifiers.alt {
-                            events.push((action, *modifiers));
-                            return false;
-                        }
-                    }
-                    true
-                });
-                events
-            });
-            for (key, modifiers) in events {
+            for (key, modifiers) in take_table_keys(ui) {
                 if self.batch_targets.key(&ids, key, page, modifiers.command, modifiers.shift) {
                     self.sync_batch_target();
                 }
@@ -1588,6 +1721,15 @@ impl WorkspaceViewState {
                     let visuals = ui.style().interact_selectable(&response, checked);
                     if checked || response.hovered() {
                         ui.painter().rect(rect, visuals.rounding, visuals.weak_bg_fill, visuals.bg_stroke);
+                    } else if index % 2 != 0 {
+                        ui.painter().rect_filled(rect, 0.0, ui.visuals().faint_bg_color);
+                    }
+                    if index + 1 < candidates.len() {
+                        ui.painter().hline(
+                            rect.x_range(),
+                            rect.bottom() + ui.spacing().item_spacing.y * 0.5,
+                            egui::Stroke::new(0.75, ui.visuals().widgets.noninteractive.bg_stroke.color),
+                        );
                     }
                     let padding = ui.spacing().button_padding.x;
                     let text = single_line(ui, label, (width - 2. * padding).max(0.), egui::TextStyle::Body);
@@ -1633,7 +1775,7 @@ impl WorkspaceViewState {
             }, choice.label.clone())
         }).collect();
         let mut workspace_rows: Vec<_> = curves.iter()
-            .filter(|curve| curve.vc_reference_level().is_none()
+            .filter(|curve| (curve.vc_reference_level().is_none() || curve.provenance.metadata.contains_key("recipe_embedded"))
                 && self.accepts_derivation_target(curve, has_phase)
                 && !(curve.provenance.metadata.contains_key("workspace_dataset_input")
                     && source_labels.contains(curve.name.as_str())))
@@ -1771,43 +1913,44 @@ impl WorkspaceViewState {
             report.finished && (!report.outcomes.is_empty() || !report.skipped.is_empty())
         });
         let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
-        let button = |label| egui::Button::new(label).min_size(egui::vec2(width, 24.));
+        let size = egui::vec2(width, 24.);
+        let button = egui::Button::new;
         ui.horizontal(|ui| {
-            if ui.add_enabled(idle && batch.is_some(), button("全部计算")).clicked() {
+            if theme::centered_button(ui, size, idle && batch.is_some(), button("全部计算")).clicked() {
                 if let Some(batch) = batch.clone() {
                     *status = None;
                     self.pending_batch = Some(batch);
                 }
             }
-            if ui.add_enabled(idle && self.freshness_matches(snapshot), button("全部导出")).clicked() {
+            if theme::centered_button(ui, size, idle && self.freshness_matches(snapshot), button("全部导出")).clicked() {
                 self.start_export(snapshot, runtime, status);
             }
         });
         ui.horizontal(|ui| {
             let can_cancel = snapshot.derivation_report.as_ref().is_some_and(|report| report.can_cancel());
-            if ui.add_enabled(can_cancel, button("取消任务").fill(p.danger))
+            if theme::centered_button(ui, size, can_cancel, button("取消任务").fill(p.danger))
                 .on_hover_text("在当前目标完成后取消剩余任务").clicked()
             {
                 *status = None;
                 runtime.request(Request::CancelDerivationBatch);
             }
-            if ui.add_enabled(load_report.is_some(), button("加载详情")).clicked() {
+            if theme::centered_button(ui, size, load_report.is_some(), button("加载详情")).clicked() {
                 self.load_details = load_report.cloned();
             }
         });
         ui.horizontal(|ui| {
-            if ui.add_enabled(idle, button("保存配方")).clicked() {
+            if theme::centered_button(ui, size, idle, button("保存配方")).clicked() {
                 if let Some(mut batch) = snapshot.fresh_derivation().cloned().filter(|_| self.freshness_matches(snapshot)) {
                     batch.targets.retain(|id| *id != 0);
                     if batch.trace == TraceKind::Psd {
                         batch.result = self.derive_result;
                     }
-                    self.save_derivation_recipe(curves, batch, status);
+                    self.save_derivation_recipe(snapshot, batch, status);
                 } else {
                     *status = Some("请先完成一次有效计算，再保存处理配方".into());
                 }
             }
-            if ui.add_enabled(idle, button("加载配方")).clicked() {
+            if theme::centered_button(ui, size, idle, button("加载配方")).clicked() {
                 if let Some(path) = dialogs::open_file("加载处理配方", &[("JSON", "*.json")]) {
                     runtime.request(Request::Workspace(WorkspaceRequest::OpenRecipe { path }));
                 }
@@ -2073,33 +2216,43 @@ impl WorkspaceViewState {
             .and_then(|curve| snapshot.source_for_transfer_curve(curve))
             .map(|source| (source, transfer));
         let targets: Vec<_> = targets.into_iter().filter_map(|id| snapshot.workspace.curves.iter()
-            .find(|curve| curve.id == id).map(DerivationTarget::from_curve)).collect();
+            .find(|curve| curve.id == id).map(|curve| {
+                if curve.provenance.metadata.contains_key("recipe_embedded") {
+                    DerivationTarget::Curve(id)
+                } else {
+                    DerivationTarget::from_curve(curve)
+                }
+            })).collect();
         self.left_target = targets.first().copied();
         self.batch_targets.replace(if recipe.batch {
             targets
         } else {
             self.left_target.into_iter().collect()
         });
-        self.coh_id = coherence;
-        self.coherence_enabled = recipe.options.automatic_coherence || coherence.is_some();
         self.op_name.clone_from(&recipe.name_template);
         self.export_template = recipe.export_name_template.clone().unwrap_or_else(|| "{name}_{mode}".into());
         self.op_unit.clone_from(&recipe.output_unit);
         self.derive_trace = recipe.trace;
         self.derive_result = recipe.result;
-        self.derive_dir = recipe.options.direction;
-        self.derive_floor = recipe.options.regularization_floor;
-        self.derive_input_factor = recipe.options.input_factor;
-        self.derive_transfer_factor = recipe.options.transfer_factor;
-        self.allow_dimensionless = recipe.options.allow_dimensionless;
-        let frequency_text = |value: Option<f64>| value.map_or_else(String::new, |value| value.to_string());
-        self.derive_fmin = frequency_text(recipe.options.frequency_min_hz);
-        self.derive_fmax = frequency_text(recipe.options.frequency_max_hz);
-        self.recipe_options = Some((transfer, self.derive_dir, recipe.options.clone()));
+        self.apply_derivation_options(transfer, &recipe.options, coherence);
         self.conversion_plot.restore_interpolation_defaults(recipe.interpolation);
         self.transfer_plot.restore_interpolation_defaults(recipe.interpolation);
         self.right_tab = WsRightTab::Parameters;
         Ok(())
+    }
+
+    fn apply_derivation_options(&mut self, transfer: u64, options: &DerivationOptions, coherence: Option<u64>) {
+        self.coh_id = coherence;
+        self.coherence_enabled = options.automatic_coherence || coherence.is_some();
+        self.derive_dir = options.direction;
+        self.derive_floor = options.regularization_floor;
+        self.derive_input_factor = options.input_factor;
+        self.derive_transfer_factor = options.transfer_factor;
+        self.allow_dimensionless = options.allow_dimensionless;
+        let frequency_text = |value: Option<f64>| value.map_or_else(String::new, |value| value.to_string());
+        self.derive_fmin = frequency_text(options.frequency_min_hz);
+        self.derive_fmax = frequency_text(options.frequency_max_hz);
+        self.recipe_options = Some((transfer, self.derive_dir, options.clone()));
     }
 
     fn derivation_options(&self, transfer: u64) -> Result<DerivationOptions, FrequencyError> {
@@ -2167,22 +2320,26 @@ impl WorkspaceViewState {
         })
     }
 
-    fn save_derivation_recipe(&self, curves: &[WorkspaceCurve], batch: BatchDerivation, status: &mut Option<String>) {
-        let reference = |id| curves.iter().find(|curve| curve.id == id)
-            .map(CurveReference::from_curve).ok_or_else(|| vna_core::Error::Invalid("所选曲线已更改".into()));
-        let recipe = (|| -> vna_core::Result<_> {
-            Ok(DerivationRecipe {
-                format: "pythonvna-native-derivation".into(), version: 1,
-                trace: batch.trace, result: batch.result, transfer: reference(batch.transfer)?,
-                targets: batch.targets.iter().map(|&id| reference(id)).collect::<vna_core::Result<_>>()?,
-                coherence: batch.coherence_id.map(reference).transpose()?,
-                options: batch.options, output_unit: batch.output_unit, name_template: batch.name_template,
-                export_name_template: Some(self.export_template.clone()), batch: batch.targets.len() > 1,
-                interpolation: self.conversion_plot.interpolation_defaults(),
-            })
-        })();
+    fn derivation_recipe(&self, snapshot: &Snapshot, batch: BatchDerivation) -> vna_core::Result<DerivationRecipe> {
+        let curve = |id| snapshot.workspace.curves.iter().find(|curve| curve.id == id)
+            .ok_or_else(|| vna_core::Error::Invalid("所选曲线已更改".into()));
+        let transfer = curve(batch.transfer)?;
+        let measured = transfer.has_transfer_phase();
+        Ok(DerivationRecipe {
+            format: "pythonvna-native-derivation".into(), version: 1,
+            trace: batch.trace, result: batch.result, transfer: snapshot.recipe_curve_reference(transfer, false)?,
+            targets: batch.targets.iter().map(|&id| snapshot.recipe_curve_reference(curve(id)?, measured))
+                .collect::<vna_core::Result<_>>()?,
+            coherence: batch.coherence_id.map(|id| snapshot.recipe_curve_reference(curve(id)?, false)).transpose()?,
+            options: batch.options, output_unit: batch.output_unit, name_template: batch.name_template,
+            export_name_template: Some(self.export_template.clone()), batch: batch.targets.len() > 1,
+            interpolation: self.conversion_plot.interpolation_defaults(),
+        })
+    }
+
+    fn save_derivation_recipe(&self, snapshot: &Snapshot, batch: BatchDerivation, status: &mut Option<String>) {
         if let Some(path) = dialogs::save_file("保存派生配方", "derivation.json", "json", &[("JSON", "*.json")]) {
-            *status = Some(match recipe.and_then(|recipe| recipe.save(&path)) {
+            *status = Some(match self.derivation_recipe(snapshot, batch).and_then(|recipe| recipe.save(&path)) {
                 Ok(()) => format!("已保存 {}", path.display()),
                 Err(error) => error.to_string(),
             });
@@ -2238,6 +2395,198 @@ fn single_line(ui: &egui::Ui, text: &str, width: f32, style: egui::TextStyle) ->
     ui.fonts(|fonts| fonts.layout_job(job))
 }
 
+fn take_table_keys(ui: &egui::Ui) -> Vec<(TargetKey, egui::Modifiers)> {
+    ui.input_mut(|input| {
+        let mut events = Vec::new();
+        input.events.retain(|event| {
+            let egui::Event::Key { key, pressed: true, modifiers, .. } = event else {
+                return true;
+            };
+            if modifiers.alt {
+                return true;
+            }
+            let key = match key {
+                egui::Key::ArrowUp => TargetKey::Up,
+                egui::Key::ArrowDown => TargetKey::Down,
+                egui::Key::Home => TargetKey::Home,
+                egui::Key::End => TargetKey::End,
+                egui::Key::PageUp => TargetKey::PageUp,
+                egui::Key::PageDown => TargetKey::PageDown,
+                egui::Key::Space => TargetKey::Space,
+                egui::Key::A if modifiers.command && !modifiers.shift => TargetKey::All,
+                _ => return true,
+            };
+            events.push((key, *modifiers));
+            false
+        });
+        events
+    })
+}
+
+fn render_workspace_curve_table(
+    ui: &mut egui::Ui, state: &mut WorkspaceViewState, curves: &[WorkspaceCurve],
+    snapshot: &Snapshot, runtime: &Runtime, p: Palette,
+) {
+    const BODY_HEIGHT: f32 = 152.;
+    const ROW_HEIGHT: f32 = 22.;
+    let ids: Vec<_> = curves.iter().map(|curve| curve.id).collect();
+    state.selected_ids.retain(|id| ids.contains(id));
+    let mut selection = std::mem::take(&mut state.curve_table_selection);
+    selection.retain(&ids);
+    if selection.selected().len() != state.selected_ids.len()
+        || selection.selected().iter().any(|id| !state.selected_ids.contains(id))
+    {
+        selection.replace(state.selected_ids.iter().copied().collect());
+    }
+    let focus = ui.make_persistent_id("workspace_curve_table");
+    let focused = ui.memory(|memory| memory.has_focus(focus))
+        && state.slot_picker.is_none() && state.data_manager.is_none()
+        && state.load_details.is_none() && state.export_confirmation.is_none() && !snapshot.busy;
+    let mut scroll_to = None;
+    if focused {
+        ui.memory_mut(|memory| memory.set_focus_lock_filter(focus, egui::EventFilter {
+            horizontal_arrows: true, vertical_arrows: true, ..Default::default()
+        }));
+        selection.focus(&ids);
+        let before = selection.current_index(&ids);
+        for (key, modifiers) in take_table_keys(ui) {
+            // Qt's table keeps the current row for plain Home/End.
+            if matches!(key, TargetKey::Home | TargetKey::End) && !modifiers.command {
+                continue;
+            }
+            selection.key(&ids, key, (BODY_HEIGHT / ROW_HEIGHT) as usize - 1,
+                modifiers.command, modifiers.shift);
+        }
+        scroll_to = selection.current_index(&ids).filter(|index| Some(*index) != before);
+    }
+    let width = ui.available_width();
+    let columns = [width * 0.46, width * 0.21, width * 0.33];
+    let (header, _) = ui.allocate_exact_size(egui::vec2(width, 24.), egui::Sense::hover());
+    ui.painter().rect(header, 2., p.cell_bg, egui::Stroke::new(0.8, p.border));
+    let mut left = header.left();
+    for (col_idx, (label, col_w)) in ["名称", "类型", "来源"].into_iter().zip(columns).enumerate() {
+        if col_idx > 0 {
+            ui.painter().vline(left, header.y_range(), egui::Stroke::new(0.8, p.border));
+        }
+        ui.painter().text(egui::pos2(left + col_w / 2., header.center().y),
+            egui::Align2::CENTER_CENTER, label, egui::TextStyle::Body.resolve(ui.style()), p.text);
+        left += col_w;
+    }
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.;
+        egui::ScrollArea::vertical().id_source("ws_curve_list").max_height(BODY_HEIGHT).animated(false)
+            .auto_shrink([false, false]).show_rows(ui, ROW_HEIGHT, curves.len(), |ui, visible| {
+                ui.interact(ui.clip_rect(), focus, egui::Sense::focusable_noninteractive());
+                if let Some(index) = scroll_to {
+                    let top = ui.max_rect().top() + (index as f32 - visible.start as f32) * ROW_HEIGHT;
+                    let row = egui::Rect::from_min_size(egui::pos2(ui.max_rect().left(), top),
+                        egui::vec2(width, ROW_HEIGHT));
+                    if row.top() < ui.clip_rect().top() || row.bottom() > ui.clip_rect().bottom() {
+                        ui.scroll_to_rect(row, Some(egui::Align::Center));
+                    }
+                }
+                for index in visible {
+                    let curve = &curves[index];
+                    let selected = selection.selected().contains(&curve.id);
+                    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT),
+                        egui::Sense { focusable: false, ..egui::Sense::click() });
+                    if selected || response.hovered() {
+                        ui.painter().rect_filled(rect, 0., p.accent_soft);
+                    } else if index % 2 != 0 {
+                        ui.painter().rect_filled(rect, 0., p.panel_bg);
+                    }
+                    ui.painter().hline(rect.x_range(), rect.bottom(), egui::Stroke::new(0.75, p.subtle_border));
+                    if focused && selection.current_id() == Some(&curve.id) {
+                        ui.painter().rect_stroke(rect.shrink(1.), 0., ui.visuals().selection.stroke);
+                    }
+                    let trace = format!("{:?}", curve.trace);
+                    let source = curve.provenance.source_files.first()
+                        .and_then(|path| std::path::Path::new(path).file_name())
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(&curve.provenance.description);
+                    let mut left = rect.left();
+                    for (col_idx, (value, col_w)) in [curve.name.as_str(), &trace, source].into_iter().zip(columns).enumerate() {
+                        if col_idx > 0 {
+                            ui.painter().vline(left, rect.y_range(), egui::Stroke::new(0.75, p.subtle_border));
+                        }
+                        let text = single_line(ui, value, col_w - 12., egui::TextStyle::Body);
+                        ui.painter().galley(egui::pos2(left + 5., rect.center().y - text.size().y / 2.),
+                            text, p.text);
+                        left += col_w;
+                    }
+                    if response.is_pointer_button_down_on()
+                        && !ui.memory(|memory| memory.has_focus(focus))
+                    {
+                        ui.memory_mut(|memory| memory.request_focus(focus));
+                    }
+                    if response.clicked() {
+                        let modifiers = ui.input(|input| input.modifiers);
+                        selection.click(&ids, index, modifiers.command, modifiers.shift);
+                    }
+                    response.on_hover_text(format!("{}\n{} · {} 点\n{}", curve.name, trace,
+                        curve.data.axis().len(), source)).context_menu(|ui| {
+                            let ids = if selection.selected().contains(&curve.id) {
+                                selection.selected().to_vec()
+                            } else { vec![curve.id] };
+                            workspace_curve_menu(ui, curve.id, &ids, selection.selected().contains(&curve.id),
+                                snapshot, runtime);
+                        });
+                }
+            });
+    });
+    for id in selection.selected().iter().filter(|id| !state.selected_ids.contains(id)) {
+        let Some(curve) = curves.iter().find(|curve| curve.id == *id) else { continue; };
+        if state.left_target.is_none() {
+            state.left_target = Some(DerivationTarget::from_curve(curve));
+        } else if state.right_id.is_none() && state.left_curve_id(curves) != Some(curve.id) {
+            state.right_id = Some(curve.id);
+        }
+    }
+    state.selected_ids = selection.selected().iter().copied().collect();
+    state.curve_table_selection = selection;
+}
+
+fn workspace_curve_menu(
+    ui: &mut egui::Ui, curve: u64, ids: &[u64], selected: bool, snapshot: &Snapshot, runtime: &Runtime,
+) {
+    for (label, slot) in [("投送上图", PlotSlot::Upper), ("投送下图", PlotSlot::Lower), ("投送图窗 3", PlotSlot::Third)] {
+        if ui.add_enabled(!snapshot.busy, egui::Button::new(label)).clicked() {
+            runtime.request(Request::Workspace(WorkspaceRequest::Plot { ids: ids.to_vec(), slot }));
+            ui.close_menu();
+        }
+    }
+    let can_clear = PlotSlot::ALL.into_iter().any(|slot| !snapshot.plot_curves(slot).is_empty());
+    if ui.add_enabled(!snapshot.busy && can_clear, egui::Button::new("清除投送")).clicked() {
+        for slot in PlotSlot::ALL {
+            runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot }));
+        }
+        ui.close_menu();
+    }
+    ui.add_enabled_ui(!snapshot.busy, |ui| {
+        ui.menu_button("导出单条", |ui| {
+            for (label, extension, name, filter) in [
+                ("CSV", "csv", "curve.csv", CURVE_FILTERS[0]),
+                ("Excel", "xlsx", "curve.xlsx", CURVE_FILTERS[1]),
+            ] {
+                if ui.button(label).clicked() {
+                    if let Some(path) = dialogs::save_file("导出单条曲线", name, extension, &[filter]) {
+                        runtime.request(Request::Workspace(WorkspaceRequest::ExportCurve { id: curve, path }));
+                    }
+                    ui.close_menu();
+                }
+            }
+            if selected && ui.button("导出选中曲线").clicked() {
+                if let Some(directory) = dialogs::pick_folder("选择曲线导出目录") {
+                    runtime.request(Request::Workspace(WorkspaceRequest::ExportCurves {
+                        ids: ids.to_vec(), directory,
+                    }));
+                }
+                ui.close_menu();
+            }
+        });
+    });
+}
+
 fn render_batch_status(ui: &mut egui::Ui, report: Option<&BatchReport>) {
     let status_size = ui.fonts(|fonts|
         fonts.layout_no_wrap("计算中".into(), egui::TextStyle::Small.resolve(ui.style()), ui.visuals().text_color())
@@ -2283,13 +2632,13 @@ impl BatchProgress {
 }
 
 pub(crate) fn batch_progress_dialog(ctx: &egui::Context, report: &BatchReport, p: Palette) -> bool {
-    let completed = report.rows.iter().filter(|row| {
-        !matches!(row.status, BatchStep::Waiting | BatchStep::Running)
+    let processed = report.rows.iter().filter(|row| {
+        matches!(row.status, BatchStep::Complete | BatchStep::Warning(_) | BatchStep::Failed(_))
     }).count();
     let total = report.rows.len();
     let label = if report.cancel_requested {
         "将在当前目标完成后取消剩余任务".into()
-    } else if completed == total {
+    } else if processed == total {
         "正在汇总换算结果…".into()
     } else if let Some(index) = report.rows.iter().position(|row| row.status == BatchStep::Running) {
         format!("正在计算 {}/{total}", index + 1)
@@ -2310,8 +2659,8 @@ pub(crate) fn batch_progress_dialog(ctx: &egui::Context, report: &BatchReport, p
                     ui.set_width((width - 28.).max(0.));
                     ui.label(egui::RichText::new("正在批量换算…").color(p.text).strong());
                     ui.label(label);
-                    ui.add(egui::ProgressBar::new(completed as f32 / total as f32)
-                        .text(format!("{completed}/{total}")));
+                    ui.add(egui::ProgressBar::new(processed as f32 / total as f32)
+                        .text(format!("{processed}/{total}")));
                     let cancel = ui.add_enabled(report.can_cancel(), egui::Button::new("取消"));
                     cancel.clicked() || (report.can_cancel() && ui.input_mut(|input|
                         input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
@@ -2320,7 +2669,7 @@ pub(crate) fn batch_progress_dialog(ctx: &egui::Context, report: &BatchReport, p
         }).inner
 }
 
-fn curve_combo(ui: &egui::Ui, id: &'static str, label: &str, width: f32) -> egui::ComboBox {
+pub(crate) fn curve_combo(ui: &egui::Ui, id: &'static str, label: &str, width: f32) -> egui::ComboBox {
     let spacing = ui.spacing();
     let text_width = width - spacing.button_padding.x * 2. - spacing.icon_spacing - spacing.icon_width;
     egui::ComboBox::from_id_source(id)
@@ -2336,10 +2685,14 @@ fn render_dataset_curve_picker(ui: &mut egui::Ui, state: &mut WorkspaceViewState
     let label = |id: u64| snapshot.datasets.iter().find(|entry| entry.id == id)
         .map(|entry| format!("#{} {}", entry.id, entry.dataset.title));
     ui.add_enabled_ui(!snapshot.busy, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
+            ui.set_min_height(ui.spacing().interact_size.y.max(
+                ui.text_style_height(&egui::TextStyle::Button) + 2. * ui.spacing().button_padding.y,
+            ));
             ui.label("数据源");
             let selected = state.add_dataset.and_then(label).unwrap_or_else(|| "当前数据源".into());
-            curve_combo(ui, "ws_add_dataset", &selected, 148.)
+            let width = ui.available_width().min(148.);
+            curve_combo(ui, "ws_add_dataset", &selected, width)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut state.add_dataset, None, "当前数据源");
                     for entry in &snapshot.datasets {
@@ -2626,94 +2979,13 @@ pub fn render_workspace_page(
         theme::group_box_frame(p).show(ui, |ui| {
             render_dataset_curve_picker(ui, state, snapshot, runtime);
             theme::white_list_frame(p).show(ui, |ui| {
-                egui::ScrollArea::vertical().id_source("ws_curve_list").max_height(175.0).auto_shrink([false, false]).show(ui, |ui| {
-                    if curves.is_empty() {
-                        ui.label(egui::RichText::new("工作区为空，可从分析加入或打开文件。").size(11.0).color(p.muted_text));
-                    } else {
-                        let name_width = (ui.available_width() - 121.).max(36.);
-                        egui::Grid::new("ws_table").striped(true).spacing([5.0, 4.0]).show(ui, |ui| {
-                            ui.strong("选");
-                            ui.strong("名称");
-                            ui.strong("类型");
-                            ui.strong("点数");
-                            ui.end_row();
-                            for c in curves {
-                                let mut checked = state.selected_ids.contains(&c.id);
-                                if ui.checkbox(&mut checked, "").changed() {
-                                    if checked {
-                                        state.selected_ids.insert(c.id);
-                                        if state.left_target.is_none() {
-                                            state.left_target = Some(DerivationTarget::from_curve(c));
-                                        } else if state.right_id.is_none() && state.left_curve_id(curves) != Some(c.id) {
-                                            state.right_id = Some(c.id);
-                                        }
-                                    } else {
-                                        state.selected_ids.remove(&c.id);
-                                    }
-                                }
-                                let name = format!("#{} {}", c.id, c.name);
-                                ui.add(egui::Label::new(single_line(ui, &name, name_width, egui::TextStyle::Body))
-                                    .sense(egui::Sense::click()))
-                                    .on_hover_text(name)
-                                    .context_menu(|ui| {
-                                        for (label, slot) in [
-                                            ("投送上图", PlotSlot::Upper),
-                                            ("投送下图", PlotSlot::Lower),
-                                            ("投送图窗 3", PlotSlot::Third),
-                                        ] {
-                                            if ui.add_enabled(!snapshot.busy, egui::Button::new(label)).clicked() {
-                                                let ids = if checked { state.selected_ids.iter().copied().collect() }
-                                                    else { vec![c.id] };
-                                                runtime.request(Request::Workspace(WorkspaceRequest::Plot { ids, slot }));
-                                                ui.close_menu();
-                                            }
-                                        }
-                                        if ui.add_enabled(
-                                            !snapshot.busy && PlotSlot::ALL.into_iter().any(|slot| !snapshot.plot_curves(slot).is_empty()),
-                                            egui::Button::new("清除投送"),
-                                        ).clicked() {
-                                            for slot in PlotSlot::ALL {
-                                                runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot }));
-                                            }
-                                            ui.close_menu();
-                                        }
-                                        ui.add_enabled_ui(!snapshot.busy, |ui| {
-                                            ui.menu_button("导出单条", |ui| {
-                                                for (label, extension, name, filter) in [
-                                                    ("CSV", "csv", "curve.csv", CURVE_FILTERS[0]),
-                                                    ("Excel", "xlsx", "curve.xlsx", CURVE_FILTERS[1]),
-                                                ] {
-                                                    if ui.button(label).clicked() {
-                                                        if let Some(path) = dialogs::save_file("导出单条曲线", name, extension, &[filter]) {
-                                                            runtime.request(Request::Workspace(WorkspaceRequest::ExportCurve { id: c.id, path }));
-                                                        }
-                                                        ui.close_menu();
-                                                    }
-                                                }
-                                            });
-                                            if checked && ui.button("导出选中曲线").clicked() {
-                                                if let Some(directory) = dialogs::pick_folder("选择曲线导出目录") {
-                                                    runtime.request(Request::Workspace(WorkspaceRequest::ExportCurves {
-                                                        ids: state.selected_ids.iter().copied().collect(), directory,
-                                                    }));
-                                                }
-                                                ui.close_menu();
-                                            }
-                                        });
-                                    });
-                                let trace = format!("{:?}", c.trace);
-                                ui.label(single_line(ui, &trace, 56., egui::TextStyle::Small)).on_hover_text(trace);
-                                ui.label(egui::RichText::new(c.data.axis().len().to_string()).small());
-                                ui.end_row();
-                            }
-                        });
-                    }
-                });
+                render_workspace_curve_table(ui, state, curves, snapshot, runtime, p);
             });
             ui.add_space(4.0);
             let has_sel = !state.selected_ids.is_empty();
             ui.columns(2, |cols| {
-                if cols[0].add_enabled(has_sel, egui::Button::new("绘制选中").min_size(egui::vec2(cols[0].available_width(), 24.0))).clicked() {
+                let size = egui::vec2(cols[0].available_width(), 24.);
+                if theme::centered_button(&mut cols[0], size, has_sel, egui::Button::new("绘制选中")).clicked() {
                     state.visible_time = None;
                     state.conversion_selection = Some(state.selected_ids.iter().copied().collect());
                     if matches!(state.derive_result, PsdResult::Cumulative | PsdResult::Foundation) {
@@ -2721,7 +2993,7 @@ pub fn render_workspace_page(
                     }
                     mimo.hide_workspace_result();
                 }
-                if cols[1].add_enabled(has_sel && !snapshot.busy, egui::Button::new("删除选中").min_size(egui::vec2(cols[1].available_width(), 24.0))).clicked() {
+                if theme::centered_button(&mut cols[1], size, has_sel && !snapshot.busy, egui::Button::new("删除选中")).clicked() {
                     let ids: Vec<_> = state.selected_ids.iter().copied().collect();
                     state.selected_ids.clear();
                     runtime.request(Request::Workspace(WorkspaceRequest::Execute(WsCommand::Delete { ids })));
@@ -2742,11 +3014,16 @@ pub fn render_workspace_page(
         theme::group_label_above(ui, "处理流程", p);
         theme::group_box_frame(p).show(ui, |ui| {
             let width = ui.available_width();
-            ui.horizontal(|ui| {
+            ui.set_width(width);
+            let transfer = curves.iter().find(|c| Some(c.id) == state.right_id && c.trace == TraceKind::Frf);
+            let has_phase = transfer.is_some_and(WorkspaceCurve::has_transfer_phase);
+            let targets = state.derivation_targets(curves, has_phase);
+            ui.horizontal_wrapped(|ui| {
                 theme::gray_cell_label(ui, "传递率", p);
                 let label = transfer_label(state);
-                let width = (ui.available_width() - 2.).clamp(80., 180.);
-                curve_combo(ui, "wf_transfer_combo", &label, width)
+                let transfer_width = if width >= 620. { width - 350. }
+                    else { (ui.available_width() - 8.).clamp(80., 240.) };
+                curve_combo(ui, "wf_transfer_combo", &label, transfer_width)
                     .show_ui(ui, |ui| {
                         let current = state.current_transfer(snapshot);
                         let enabled = !snapshot.busy && state.transfer_pending.is_none() && state.manual_transfer_pending.is_none();
@@ -2764,11 +3041,7 @@ pub fn render_workspace_page(
                             ui.close_menu();
                         }
                     }).response.on_hover_text(label);
-            });
-            let transfer = curves.iter().find(|c| Some(c.id) == state.right_id && c.trace == TraceKind::Frf);
-            let has_phase = transfer.is_some_and(WorkspaceCurve::has_transfer_phase);
-            let targets = state.derivation_targets(curves, has_phase);
-            ui.horizontal_wrapped(|ui| {
+                if width < 620. { ui.end_row(); }
                 theme::gray_cell_label(ui, "方向", p);
                 curve_combo(ui, "wf_dir", match state.derive_dir {
                         DeriveDir::BaseToTop => "地基 -> 顶部",
@@ -2804,7 +3077,7 @@ pub fn render_workspace_page(
                     } else {
                         target_label(targets.first().copied())
                     };
-                let width = (ui.available_width() - 2.).clamp(80., 240.);
+                let width = (ui.available_width() - 12.).max(80.);
                 let rows = state.derivation_rows(curves, &sources, has_phase);
                 curve_combo(ui, "wf_target_combo", &label, width)
                     .show_ui(ui, |ui| state.render_derivation_targets(ui, &rows))
@@ -2845,19 +3118,41 @@ pub fn render_workspace_page(
     };
 
     let render_center_plots = |ui: &mut egui::Ui, state: &mut WorkspaceViewState, mimo: &mut MimoViewState,
-                               plot_each_h: f32, status_toast: &mut Option<String>| {
+                               height: f32, status_toast: &mut Option<String>| {
+        let compact = ui.available_width() < 160.0;
+        let compact_toolbar = |ui: &mut egui::Ui| {
+            if compact {
+                let spacing = ui.spacing_mut();
+                spacing.item_spacing = egui::vec2(2.0, 2.0);
+                spacing.button_padding = egui::vec2(1.0, 2.0);
+                spacing.interact_size = egui::vec2(0.0, 18.0);
+            }
+        };
+        let start = ui.next_widget_position().y;
+        let row_gap = ui.spacing().item_spacing.y;
+        let compact_mode_height = ui.text_style_height(&egui::TextStyle::Button)
+            .max(ui.spacing().icon_width).ceil() + 4.0;
+        let between_plots = if compact {
+            compact_mode_height + row_gap
+        } else {
+            6.0
+        };
+        let first_bottom = start + (height - between_plots - row_gap) * 0.5;
+        let bottom = start + height;
         let transfer_ids = state.right_id.as_slice();
         let has_curves = |ids: &[u64]| ids.iter().any(|id| curves.iter().any(|curve| curve.id == *id));
         state.transfer_plot.install_workspace_preview(&snapshot.workspace, transfer_ids, TraceKind::Frf);
         let fresh = state.freshness_matches(snapshot);
         let transfer_action = ui.horizontal_wrapped(|ui| {
-            ui.strong("传递率曲线");
-            workspace_plot_buttons(ui, has_curves(transfer_ids), state.transfer_plot.workspace_can_interpolate(), fresh)
+            compact_toolbar(ui);
+            ui.label(egui::RichText::new("传递率曲线").strong().color(p.text));
+            workspace_plot_buttons(ui, has_curves(transfer_ids), state.transfer_plot.workspace_can_interpolate(), true, compact)
         }).inner;
         if let Some(action) = transfer_action {
             state.transfer_plot.apply_workspace_plot_action(action, p.dark, status_toast);
         }
-        state.transfer_plot.render_workspace_plot(ui, p, plot_each_h, status_toast);
+        let height = (first_bottom - ui.next_widget_position().y).max(66.0);
+        state.transfer_plot.render_workspace_plot(ui, p, height, status_toast, true);
         if state.right_tab == WsRightTab::DbEditor && state.right_id == state.edit_curve_id {
             if let Some(transform) = state.transfer_plot.workspace_transform() {
                 render_editor_points(ui, transform, false, &state.editor_frequencies, &mut state.draft,
@@ -2865,9 +3160,11 @@ pub fn render_workspace_page(
             }
         }
 
-        ui.add_space(6.0);
+        if !compact {
+            ui.add_space(6.0);
+        }
 
-        if mimo.show_workspace_result(ui, snapshot, runtime, p, display, plot_each_h) {
+        if mimo.show_workspace_result(ui, snapshot, runtime, p, display, bottom, state.transfer_pending.is_none()) {
             return;
         }
         let selected = state.conversion_selection.as_deref().unwrap_or(&snapshot.last_derivation_ids);
@@ -2900,11 +3197,10 @@ pub fn render_workspace_page(
         let plot_has_data = if frozen { state.conversion_plot.has_workspace_psd() } else { !preview_ids.is_empty() };
         let editing_visible = state.edit_curve_id.is_some_and(|id| preview_ids.contains(&id));
         let can_change_mode = !snapshot.busy && !matches!(state.visible_time, Some(VisibleTime::Pending(_)));
-        let conversion_action = ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("换算图窗").strong().color(p.text));
-            let res_label = result_modes().into_iter().find(|(candidate, _)| *candidate == mode).unwrap().1;
+        let res_label = result_modes().into_iter().find(|(candidate, _)| *candidate == mode).unwrap().1;
+        let render_mode = |ui: &mut egui::Ui, state: &mut WorkspaceViewState| {
             ui.add_enabled_ui(can_change_mode, |ui| {
-                curve_combo(ui, "ws_result_plot_mode", res_label, 94.)
+                curve_combo(ui, "ws_result_plot_mode", res_label, if compact { 78.0 } else { 94.0 })
                     .show_ui(ui, |ui| {
                         for (candidate, name) in result_modes() {
                             if ui.selectable_label(mode == candidate, name).clicked() {
@@ -2913,13 +3209,32 @@ pub fn render_workspace_page(
                         }
                     });
             });
+        };
+        let conversion_action = ui.horizontal_wrapped(|ui| {
+            compact_toolbar(ui);
+            ui.label(egui::RichText::new("换算图窗").strong().color(p.text));
+            if !compact {
+                render_mode(ui, state);
+            }
             workspace_plot_buttons(ui, plot_has_data && mode == state.derive_result,
-                state.conversion_plot.workspace_can_interpolate(), fresh || state.conversion_selection.is_some())
+                state.conversion_plot.workspace_can_interpolate(), fresh || state.conversion_selection.is_some(), compact)
         }).inner;
+        if compact {
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), compact_mode_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    compact_toolbar(ui);
+                    ui.set_min_height(compact_mode_height);
+                    render_mode(ui, state);
+                },
+            );
+        }
         if let Some(action) = conversion_action {
             state.conversion_plot.apply_workspace_plot_action(action, p.dark, status_toast);
         }
-        state.conversion_plot.render_workspace_plot(ui, p, plot_each_h, status_toast);
+        let height = (bottom - ui.next_widget_position().y).max(66.0);
+        state.conversion_plot.render_workspace_plot(ui, p, height, status_toast, true);
         if mode == PsdResult::Psd && state.visible_time.is_none() && state.right_tab == WsRightTab::DbEditor
             && editing_visible
         {
@@ -2958,9 +3273,8 @@ pub fn render_workspace_page(
                     .color(if active { p.accent } else { p.text }),
             )
             .fill(if active { p.card_bg } else { p.cell_bg })
-            .stroke(egui::Stroke::new(1.0, p.border))
-            .min_size(egui::vec2(ui.available_width(), 24.0));
-            let response = ui.add(bar);
+            .stroke(egui::Stroke::new(1.0, p.border));
+            let response = ui.add_sized([ui.available_width(), 24.], bar);
             if tab == WsRightTab::Parameters {
                 response.context_menu(|ui| render_recipe_parameters(ui, state, snapshot));
             }
@@ -2969,7 +3283,8 @@ pub fn render_workspace_page(
             }
             if active {
                 theme::group_box_frame(p).show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_source(("ws_acc_scroll", label)).max_height(panel_height).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_source(("ws_acc_scroll", label)).max_height(panel_height)
+                        .auto_shrink([false, true]).show(ui, |ui| {
                         match tab {
                             WsRightTab::Parameters => render_ws_parameters(ui, state, p),
                             WsRightTab::DbEditor => render_ws_db_editor(ui, state, snapshot, runtime, status_toast),
@@ -3006,9 +3321,9 @@ pub fn render_workspace_page(
     let total_w = ui.available_width();
     if total_w >= 680.0 {
         let gap = ui.spacing().item_spacing.x;
-        let left_w = (total_w * 0.31).clamp(228., 276.);
+        let left_w = 326.0;
         let right_area_w = total_w - left_w - gap;
-        let col_h = ui.available_height().clamp(360.0, 960.0);
+        let col_h = ui.available_height();
         ui.horizontal_top(|ui| {
             // Left column: 1.数据 / 2.当前选择 / 3.工作区曲线 / 4.批量与配方
             ui.allocate_ui_with_layout(egui::vec2(left_w, col_h), egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -3020,26 +3335,45 @@ pub fn render_workspace_page(
             ui.allocate_ui_with_layout(egui::vec2(right_area_w, col_h), egui::Layout::top_down(egui::Align::Min), |ui| {
                 render_workflow_card(ui, state, mimo);
                 ui.add_space(6.0);
-                let rem_h = ui.available_height().max(240.0);
-                let toolbox_w = (total_w * 0.33).clamp(220., 270.);
+                let rem_h = ui.available_height().max(230.0);
+                // Keep the Qt tool panes readable at 960 px and leave space for the narrow plots.
+                let max_toolbox_w = (right_area_w - gap - 100.0).min(370.0);
+                let min_toolbox_w = 200.0_f32.min(max_toolbox_w);
+                let toolbox_w = state.toolbox_width.unwrap_or(300.0)
+                    .clamp(min_toolbox_w, max_toolbox_w);
                 let plots_w = right_area_w - toolbox_w - gap;
-                let plot_each_h = ((rem_h - 80.0) * 0.5).clamp(120.0, 320.0);
+                let divider = egui::Rect::from_min_size(
+                    ui.next_widget_position() + egui::vec2(plots_w, 0.),
+                    egui::vec2(gap, rem_h),
+                );
                 ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.;
                     ui.allocate_ui_with_layout(egui::vec2(plots_w, rem_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
                         egui::ScrollArea::vertical().id_source("ws_center_plots_scroll").show(ui, |ui| {
-                            render_center_plots(ui, state, mimo, plot_each_h, status_toast);
+                            render_center_plots(ui, state, mimo, rem_h, status_toast);
                         });
                     });
+                    ui.add_space(gap);
                     ui.allocate_ui_with_layout(egui::vec2(toolbox_w, rem_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
                         render_right_accordion(ui, state, mimo, status_toast);
                     });
                 });
+                let drag = ui.interact(divider, egui::Id::new("workspace_plot_splitter"), egui::Sense::drag())
+                    .on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
+                let delta = crate::trace_view::splitter_delta(ui, &drag).x;
+                if delta != 0. {
+                    state.toolbox_width = Some((toolbox_w - delta).clamp(min_toolbox_w, max_toolbox_w));
+                }
+                ui.painter().vline(divider.center().x, divider.y_range(),
+                    egui::Stroke::new(1., if drag.hovered() || drag.dragged() { p.accent } else { p.border }));
             });
         });
     } else {
         render_workflow_card(ui, state, mimo);
         ui.add_space(6.0);
-        render_center_plots(ui, state, mimo, 160.0, status_toast);
+        render_center_plots(ui, state, mimo, 420.0, status_toast);
         ui.add_space(6.0);
         render_right_accordion(ui, state, mimo, status_toast);
         ui.add_space(6.0);
@@ -3083,10 +3417,13 @@ fn render_ws_parameters(
     p: Palette,
 ) {
     let frequency_error = frequency_limits(&state.derive_fmin, &state.derive_fmax).err();
+    let row_height = ui.spacing().interact_size.y;
+    let label_width = 76.;
+    let field_width = (ui.available_width() - label_width - 6.).max(70.);
     let scalar = |ui: &mut egui::Ui, label, value: &mut f64, scalar: Scalar, step| {
-        ui.label(label);
+        ui.add_sized([label_width, row_height], egui::Label::new(label));
         let decimals = scalar.decimals();
-        ui.add(egui::DragValue::from_get_set(|edited| {
+        ui.add_sized([field_width, row_height], egui::DragValue::from_get_set(|edited| {
             if let Some(edited) = edited {
                 *value = scalar.committed(edited);
             }
@@ -3108,12 +3445,12 @@ fn render_ws_parameters(
             ("频率下限", &mut state.derive_fmin, false),
             ("频率上限", &mut state.derive_fmax, true),
         ] {
-            ui.label(label);
-            let edit = egui::TextEdit::singleline(value).hint_text("auto").desired_width(78.0);
+            ui.add_sized([label_width, row_height], egui::Label::new(label));
+            let edit = egui::TextEdit::singleline(value).hint_text("auto").desired_width((field_width - 8.).max(1.));
             if let Some(error) = frequency_error.filter(|error| error.is_upper() == upper) {
-                ui.add(edit.text_color(p.danger)).on_hover_text(error.message());
+                ui.add_sized([field_width, row_height], edit.text_color(p.danger)).on_hover_text(error.message());
             } else {
-                ui.add(edit);
+                ui.add_sized([field_width, row_height], edit);
             }
             ui.end_row();
         }
@@ -3124,11 +3461,10 @@ fn render_ws_parameters(
         ui.colored_label(p.danger, error.message());
     }
     ui.label("VC参考线");
-    egui::Grid::new("ws_vc_levels").num_columns(3).show(ui, |ui| {
-        for (index, level) in vc::LEVELS.into_iter().enumerate() {
-            ui.checkbox(&mut state.conversion_plot.show_vc[index], level.name());
-            if index % 3 == 2 {
-                ui.end_row();
+    ui.columns(3, |columns| {
+        for (column, ui) in columns.iter_mut().enumerate() {
+            for index in [column, column + 3] {
+                ui.checkbox(&mut state.conversion_plot.show_vc[index], vc::LEVELS[index].name());
             }
         }
     });
@@ -3448,7 +3784,7 @@ fn render_editor_points(
     }
     for index in 0..draft.points.len() {
         let [frequency, db] = draft.points[index];
-        let center = to_screen(frequency, db);
+        let mut center = to_screen(frequency, db);
         let area = clip.intersect(egui::Rect::from_center_size(center, egui::Vec2::splat(14.)));
         if !area.is_positive() { continue; }
         let sense = if enabled { egui::Sense::click_and_drag() } else { egui::Sense::hover() };
@@ -3462,6 +3798,8 @@ fn render_editor_points(
                 let point = transform.value_from_position(clip.clamp(pointer));
                 draft.begin_gesture();
                 move_point(&mut draft.points, index, PlotPoint::new(point.x, point.y * scale));
+                let [frequency, db] = draft.points[index];
+                center = to_screen(frequency, db);
                 ui.ctx().request_repaint();
             }
         }

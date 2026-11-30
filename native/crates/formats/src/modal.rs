@@ -274,6 +274,8 @@ pub struct PreviewViews {
     pub skeleton: Option<Camera>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode_shape: Option<Camera>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_angles: Option<[f64; 2]>,
     pub mode_selected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playback: Option<PreviewPlayback>,
@@ -287,6 +289,8 @@ pub struct PreviewViews {
     pub playback_speed: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_labels: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub historical_cmif: Vec<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,9 +359,10 @@ impl Default for PreviewPlayback {
 
 impl PreviewViews {
     pub fn is_default(&self) -> bool {
-        self.skeleton.is_none() && self.mode_shape.is_none() && !self.mode_selected
+        self.skeleton.is_none() && self.mode_shape.is_none() && self.view_angles.is_none() && !self.mode_selected
             && self.playback.is_none() && self.single_frequency.is_none() && self.result_selection.is_none()
             && self.current_result_row.is_none() && self.playback_speed.is_none() && self.show_labels.is_none()
+            && self.historical_cmif.is_empty()
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -368,13 +373,25 @@ impl PreviewViews {
             !(0.1..=20.).contains(&view.gain) || !(8..=96).contains(&view.gif_frames)
                 || !(0. ..1.).contains(&view.phase_turns)
         }) || self.playback_speed.is_some_and(|speed| !(0.2..=2.5).contains(&speed))
+            || self.view_angles.is_some_and(|[azimuth, elevation]| {
+                !(-180. ..=180.).contains(&azimuth) || !(-89. ..=89.).contains(&elevation)
+            })
             || matches!(self.result_selection, Some(PreviewResult::Fitted(index)) if index >= 40)
             || self.current_result_row.is_some_and(|index| index >= 40) {
             return Err(invalid());
         }
         if let Some(preview) = &self.single_frequency { preview.validate()?; }
+        if !self.historical_cmif.is_empty() && !valid_historical_cmif(&self.historical_cmif) {
+            return Err(invalid());
+        }
         Ok(())
     }
+}
+
+fn valid_historical_cmif(points: &[[f64; 2]]) -> bool {
+    (2..=1_000_000).contains(&points.len())
+        && points.iter().all(|point| point[0] > 0. && finite(point))
+        && points.windows(2).all(|pair| pair[0][0] < pair[1][0])
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -874,6 +891,7 @@ pub fn save_with_analysis(path: &Path, document: &Document, sources: &[AnalysisA
         document.line_rows.iter().map(|row| json!([row.enabled, row.endpoints[0], row.endpoints[1], row.source])).collect()
     };
     let list = document.candidate_list.as_ref();
+    let [azimuth, elevation] = views.view_angles.unwrap_or([35., 24.]);
     let automatic = list.and_then(|list| list.automatic.as_deref()).map_or_else(
         || document.candidates.as_ref().map(|result| result.candidates.iter().map(|candidate| candidate.frequency_hz).collect()).unwrap_or_default(),
         <[f64]>::to_vec,
@@ -882,7 +900,7 @@ pub fn save_with_analysis(path: &Path, document: &Document, sources: &[AnalysisA
         "auto_peaks":automatic,
         "manual_peaks":list.map(|list| list.manual.as_slice()).unwrap_or_default(),
         "active_frequency":list.map_or(document.local_frequency_hz, |list| list.active_hz),"last_mode":null,
-        "controls":{"frequency_edit":list.and_then(|list| list.editor_hz).or(document.local_frequency_hz).unwrap_or(1.),"view_azimuth_spin":-35.,"view_elevation_spin":25.,
+        "controls":{"frequency_edit":list.and_then(|list| list.editor_hz).or(document.local_frequency_hz).unwrap_or(1.),"view_azimuth_spin":azimuth,"view_elevation_spin":elevation,
             "mode_gain_spin":playback.gain,"gif_frame_count_spin":playback.gif_frames},
         "phase_index":phase_index,"preview_tab":usize::from(views.mode_selected),"work_tab":0,"cameras":cameras,
         "identification":{"schema_version":1,"files":options,"controls":{
@@ -972,7 +990,19 @@ pub fn load_for_analysis(path: &Path, cancel: &std::sync::atomic::AtomicBool)
     -> Result<(Document, Vec<AnalysisDataset>)>
 {
     let state = read_archive(path)?;
-    let document = document_from_state(&state)?;
+    let mut document = document_from_state(&state)?;
+    if state.get("native_state").is_none()
+        && state["identification"]["result"]["modes"].as_array().is_some_and(|modes| !modes.is_empty())
+    {
+        if let Some([azimuth, elevation]) = document.preview_views.view_angles {
+            for camera in [&mut document.preview_views.skeleton, &mut document.preview_views.mode_shape]
+                .into_iter().flatten()
+            {
+                camera.azimuth = azimuth;
+                camera.elevation = elevation;
+            }
+        }
+    }
     let datasets = analysis_sources::read(&state["datasets"], cancel)?;
     Ok((document, datasets))
 }
@@ -998,12 +1028,7 @@ fn from_python(state:&Value)->Result<Document>{
     } else {
         None
     };
-    if state["identification"]["stale"].as_bool() == Some(true) {
-        if let Some(mut draft) = draft {
-            draft.warnings.push("Python 会话的历史识别结果已过期，请重新识别".into());
-            return Ok(draft);
-        }
-    }
+    let stale = state["identification"]["stale"].as_bool() == Some(true);
     let mut normalized=source.clone();
     if normalized["diagnostics"].is_object(){normalized["diagnostics"]=source["diagnostics"]["lines"].clone();}
     if normalized["diagnostics"].is_null(){normalized["diagnostics"]=json!([]);}
@@ -1019,6 +1044,11 @@ fn from_python(state:&Value)->Result<Document>{
         return Err(invalid());
     };
     if let Some(mut draft) = draft.take() {
+        if stale {
+            retain_historical_cmif(&mut draft.preview_views, &result);
+            draft.warnings.push("Python 会话的历史识别结果已过期，请重新识别".into());
+            return Ok(draft);
+        }
         let group = ReferenceGroup::configured(draft.measurements.iter().zip(draft.included.iter().copied()),
             draft.driving, draft.reference_axis, Some(&draft.file_options));
         let input = group.identification_request(&draft.settings)
@@ -1036,6 +1066,7 @@ fn from_python(state:&Value)->Result<Document>{
                 draft.warnings.push("历史识别结果校验失败，已恢复原始输入，请重新识别".into());
             }
         } else {
+            retain_historical_cmif(&mut draft.preview_views, &result);
             draft.warnings.push("历史识别结果与当前测点或参数不一致，已恢复原始输入，请重新识别".into());
         }
         return Ok(draft);
@@ -1060,11 +1091,14 @@ fn from_python(state:&Value)->Result<Document>{
     let geometry_points = legacy_geometry(state)?;
     let (line_rows, lines) = legacy_lines(state, &measurements, &geometry_points);
     let candidate_settings=state.get("candidate_search").and_then(|v|v.get("settings")).map(|v|serde_json::from_value(v.clone())).transpose()?.unwrap_or_default();
-    let stale = state["identification"]["stale"].as_bool() == Some(true);
+    let mut preview_views = legacy_preview_views(state)?;
+    if stale {
+        retain_historical_cmif(&mut preview_views, &result);
+    }
     Ok(Document{included:vec![true;measurements.len()],driving:input.driving_index,settings:input.settings.clone(),
         identification_controls:python_identification_controls(state),
         candidate_list:CandidateList::from_python(state),
-        preview_views: legacy_preview_views(state)?,local_frequency_hz: legacy_local_frequency(state),
+        preview_views,local_frequency_hz: legacy_local_frequency(state),
         geometry_points,
         candidate_settings,measurements,lines,line_rows,identified:(!stale).then_some(Identified{input,result}),
         candidates: legacy_candidates(state),
@@ -1073,6 +1107,16 @@ fn from_python(state:&Value)->Result<Document>{
         } else {
             "Python 会话已恢复，历史结果仅供比对；请重新执行识别以校核质量".into()
         }],..Default::default()})
+}
+
+fn retain_historical_cmif(views: &mut PreviewViews, result: &Identification) {
+    if !result.measured.iter().all(|row| !row.is_empty() && complex(row)) {
+        return;
+    }
+    let cmif = result.accelerance_cmif();
+    if valid_historical_cmif(&cmif) {
+        views.historical_cmif = cmif;
+    }
 }
 
 fn matches_python_result(input: &Input, result: &Identification, rows: &[Value]) -> bool {
@@ -1385,6 +1429,9 @@ fn legacy_preview_views(state: &Value) -> Result<PreviewViews> {
     Ok(PreviewViews {
         skeleton: parse("layout_plot"),
         mode_shape: parse("mode_plot"),
+        view_angles: controls["view_azimuth_spin"].as_f64().zip(controls["view_elevation_spin"].as_f64())
+            .filter(|(azimuth, elevation)| (-180. ..=180.).contains(azimuth) && (-89. ..=89.).contains(elevation))
+            .map(|(azimuth, elevation)| [azimuth, elevation]),
         mode_selected: state["preview_tab"].as_u64() == Some(1),
         playback,
         single_frequency,
@@ -1510,6 +1557,38 @@ mod tests{
         bytes.clear();
         ndarray::arr1(&[0u16, u16::MAX]).write_npy(&mut bytes).unwrap();
         assert_eq!(read_array(&bytes).unwrap(),json!([0, 65535]));
+
+        // Non-numeric NumPy string/byte arrays (<U, >U, |S) including Fortran order and oversized guard.
+        let make_npy = |descr: &str, fortran: bool, shape: &str, payload: &[u8]| {
+            let header = format!(
+                "{{'descr': '{descr}', 'fortran_order': {}, 'shape': {shape}, }}\n",
+                if fortran { "True" } else { "False" }
+            );
+            let mut npy = b"\x93NUMPY\x01\x00".to_vec();
+            npy.extend_from_slice(&(header.len() as u16).to_le_bytes());
+            npy.extend_from_slice(header.as_bytes());
+            npy.extend_from_slice(payload);
+            npy
+        };
+        let mut unicode_le = Vec::new();
+        for text in ["测点1", "P2"] {
+            let mut chars: Vec<u32> = text.chars().map(u32::from).collect();
+            chars.resize(4, 0);
+            for code in chars { unicode_le.extend_from_slice(&code.to_le_bytes()); }
+        }
+        assert_eq!(read_array(&make_npy("<U4", false, "(2,)", &unicode_le)).unwrap(), json!(["测点1", "P2"]));
+        let mut unicode_be = Vec::new();
+        for text in ["A", "B", "C", "D"] {
+            let mut chars: Vec<u32> = text.chars().map(u32::from).collect();
+            chars.resize(2, 0);
+            for code in chars { unicode_be.extend_from_slice(&code.to_be_bytes()); }
+        }
+        // Fortran (2, 2) stored column-major: [A, B, C, D] -> [[A, C], [B, D]].
+        assert_eq!(read_array(&make_npy(">U2", true, "(2, 2)", &unicode_be)).unwrap(), json!([["A", "C"], ["B", "D"]]));
+        let byte_strings = b"ai0\0ai1\0";
+        assert_eq!(read_array(&make_npy("|S4", false, "(2,)", byte_strings)).unwrap(), json!(["ai0", "ai1"]));
+        assert!(read_array(&make_npy("|O", false, "(1,)", &[0; 8])).is_err());
+        assert!(read_array(&make_npy("<U9999999", false, "(1000,)", &[])).is_err());
     }
     #[test]
     fn native_modal_archive_preserves_raw_phase_mapping_candidates_and_failed_save(){

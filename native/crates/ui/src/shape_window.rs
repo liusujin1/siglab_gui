@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "legacy-win32-ui"), allow(dead_code))]
 use crate::controls::{self,wide};
 use std::{borrow::Cow, cell::{Cell,RefCell}, ffi::c_void, path::Path,
     sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}, thread::JoinHandle, time::Instant};

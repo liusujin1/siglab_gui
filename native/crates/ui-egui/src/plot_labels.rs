@@ -59,19 +59,21 @@ impl TextTarget {
 }
 
 #[derive(Clone)]
-pub(super) enum Editor {
-    Text { target: TextTarget, draft: String, focus: bool },
-    Legend(u8),
+pub(super) struct Editor {
+    target: TextTarget,
+    draft: String,
+    focus: bool,
 }
 
 impl Editor {
     pub(super) fn text(target: TextTarget, current: &str) -> Self {
-        Self::Text { target, draft: current.to_owned(), focus: true }
+        Self { target, draft: current.to_owned(), focus: true }
     }
 }
 
 pub(super) fn edit_axis_on_double_click(
-    ui: &Ui, id: Id, plot: Rect, frame: Rect, labels: [&str; 2], editor: &mut Option<Editor>,
+    ui: &Ui, id: Id, plot: Rect, frame: Rect, numeric_y_title: Option<Option<Rect>>,
+    labels: [&str; 2], editor: &mut Option<Editor>,
 ) {
     let font = theme::plot_font(ui.ctx(), theme::PLOT_AXIS_POINTS);
     for (target, text) in [TextTarget::X, TextTarget::Y].into_iter().zip(labels) {
@@ -83,10 +85,14 @@ pub(super) fn edit_axis_on_double_click(
                 Pos2::new(frame.center().x - size.x.max(20.) / 2., plot.bottom() - height * 1.25),
                 Vec2::new(size.x.max(20.), height),
             ),
-            TextTarget::Y => Rect::from_center_size(
-                Pos2::new(plot.left() + height / 2., frame.center().y),
-                Vec2::new(height, size.x.max(20.)),
-            ),
+            TextTarget::Y => match numeric_y_title {
+                Some(Some(rect)) => rect,
+                Some(None) => continue,
+                None => Rect::from_center_size(
+                    Pos2::new(plot.left() + height / 2., frame.center().y),
+                    Vec2::new(height, size.x.max(20.)),
+                ),
+            },
             TextTarget::Title => continue,
         };
         let margin = match target {
@@ -103,41 +109,38 @@ pub(super) fn edit_axis_on_double_click(
 }
 
 pub(super) fn render_editor(
-    ui: &Ui, id: Id, editor: &mut Option<Editor>, labels: &mut PlotLabels, legend: &mut LegendSize,
+    ui: &Ui, id: Id, editor: &mut Option<Editor>, labels: &mut PlotLabels,
 ) {
     let Some(mut draft) = editor.take() else { return; };
-    let title = match &draft {
-        Editor::Text { target, .. } => target.name(),
-        Editor::Legend(_) => "图例大小",
-    };
     let mut open = true;
     let mut accepted = false;
     let mut cancelled = false;
-    egui::Window::new(title).id(id).open(&mut open).collapsible(false).resizable(false)
+    let center = ui.ctx().screen_rect().center();
+    egui::Window::new(draft.target.name())
+        .id(id)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .movable(true)
+        .default_pos(center - Vec2::new(155., 50.))
+        .default_width(310.)
+        .max_width(330.)
         .show(ui.ctx(), |ui| {
-            ui.horizontal(|ui| match &mut draft {
-                Editor::Text { draft, focus, .. } => {
-                    ui.label("文字：");
-                    let field = ui.add(egui::TextEdit::singleline(draft).desired_width(240.).char_limit(512));
-                    if std::mem::take(focus) {
-                        field.request_focus();
-                    }
-                }
-                Editor::Legend(points) => {
-                    ui.label("字号 (pt)：");
-                    ui.add(egui::DragValue::new(points).clamp_range(LEGEND_POINT_RANGE));
+            ui.horizontal(|ui| {
+                ui.label("文字：");
+                let field = ui.add(egui::TextEdit::singleline(&mut draft.draft).desired_width(230.).char_limit(512));
+                if std::mem::take(&mut draft.focus) {
+                    field.request_focus();
                 }
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                cancelled = ui.button("取消").clicked() || ui.input(|input| input.key_pressed(Key::Escape));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
                 accepted = ui.button("确定").clicked() || ui.input(|input| input.key_pressed(Key::Enter));
+                cancelled = ui.button("取消").clicked() || ui.input(|input| input.key_pressed(Key::Escape));
             });
         });
     if accepted && !cancelled {
-        match draft {
-            Editor::Text { target, draft, .. } => target.set(labels, draft),
-            Editor::Legend(points) => *legend = LegendSize::Points(points),
-        }
+        draft.target.set(labels, draft.draft);
     } else if open && !cancelled {
         *editor = Some(draft);
     }

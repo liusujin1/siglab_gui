@@ -1,25 +1,51 @@
 use crate::{format_error,tables::{self,Cell,Table}};
 use regex::Regex;
-use std::{collections::BTreeMap,path::Path,sync::atomic::{AtomicBool,Ordering}};
+use std::{collections::BTreeMap,path::Path,sync::{atomic::{AtomicBool,Ordering},OnceLock}};
 use vna_core::{logs::{Group,Source},Error,Result};
 
 fn fields(line:&str)->Result<Vec<String>> {
-    let delimiter=if line.contains(','){Some(b',')}else if line.contains(';'){Some(b';')}else{None};
-    if let Some(delimiter)=delimiter {
-        let mut reader=csv::ReaderBuilder::new().has_headers(false).trim(csv::Trim::All)
-            .delimiter(delimiter).from_reader(line.as_bytes());
-        Ok(reader.records().next().transpose().map_err(format_error)?
-            .map_or_else(Vec::new,|r|r.iter().map(String::from).collect()))
-    }else{Ok(line.split_whitespace().map(String::from).collect())}
+    let mut result = Vec::new();
+    visit_fields(line, |value| {
+        result.push(value.to_owned());
+        Ok(())
+    })?;
+    Ok(result)
+}
+
+fn visit_fields(line: &str, mut visit: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    let delimiter = [',', ';'].into_iter().find(|&delimiter| line.contains(delimiter));
+    match delimiter {
+        Some(delimiter) if line.contains('"') => {
+            let mut reader = csv::ReaderBuilder::new().has_headers(false).trim(csv::Trim::All)
+                .delimiter(delimiter as u8).from_reader(line.as_bytes());
+            let mut record = csv::StringRecord::new();
+            if reader.read_record(&mut record).map_err(format_error)? {
+                for value in &record { visit(value)?; }
+            }
+        }
+        Some(delimiter) => {
+            for value in line.split(delimiter) { visit(value.trim())?; }
+        }
+        None => {
+            for value in line.split_whitespace() { visit(value)?; }
+        }
+    }
+    Ok(())
 }
 fn numeric(token:&str)->Option<f64>{token.trim().parse::<f64>().ok().filter(|v|v.is_finite())}
 fn canonical(header:&str)->Result<String>{
-    let units=Regex::new(r"\[[^]]*\]").map_err(format_error)?;
-    let whitespace=Regex::new(r"\s+").map_err(format_error)?;
-    let separators=Regex::new(r"[-./]+").map_err(format_error)?;
-    let duplicate=Regex::new(r"_+").map_err(format_error)?;
-    let valve=Regex::new(r"(?i)\b(VALUE|VALVE)_(\d+)_").map_err(format_error)?;
-    let sensor=Regex::new(r"^SN_(PS_|VS_|VFS_|TS_|WS\d*_|RS_|AC_|RESERVED)").map_err(format_error)?;
+    static UNITS: OnceLock<Regex> = OnceLock::new();
+    static WHITESPACE: OnceLock<Regex> = OnceLock::new();
+    static SEPARATORS: OnceLock<Regex> = OnceLock::new();
+    static DUPLICATE: OnceLock<Regex> = OnceLock::new();
+    static VALVE: OnceLock<Regex> = OnceLock::new();
+    static SENSOR: OnceLock<Regex> = OnceLock::new();
+    let units = UNITS.get_or_init(|| Regex::new(r"\[[^]]*\]").expect("valid static regex"));
+    let whitespace = WHITESPACE.get_or_init(|| Regex::new(r"\s+").expect("valid static regex"));
+    let separators = SEPARATORS.get_or_init(|| Regex::new(r"[-./]+").expect("valid static regex"));
+    let duplicate = DUPLICATE.get_or_init(|| Regex::new(r"_+").expect("valid static regex"));
+    let valve = VALVE.get_or_init(|| Regex::new(r"(?i)\b(VALUE|VALVE)_(\d+)_").expect("valid static regex"));
+    let sensor = SENSOR.get_or_init(|| Regex::new(r"^SN_(PS_|VS_|VFS_|TS_|WS\d*_|RS_|AC_|RESERVED)").expect("valid static regex"));
     let text=units.replace_all(header.trim().trim_matches('"'),"");
     let text=whitespace.replace_all(&text,"_");let text=separators.replace_all(&text,"_");
     let text=duplicate.replace_all(&text,"_");
@@ -34,23 +60,63 @@ fn auto_prefix(header:&str)->String{
     if prefix.len()<2||prefix=="AUTO"{String::new()}else{prefix}
 }
 pub fn groups(headers:&[String])->Result<Vec<Group>> {
+    static GROUP_RULES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    static CATEGORY_RULES: OnceLock<Vec<(Regex, &'static [&'static str])>> = OnceLock::new();
+    let rules = GROUP_RULES.get_or_init(|| {
+        [
+            ("BF Velocity", r"(?i)^(VEL_BF_|ACC_BF_)"),
+            ("SF Velocity", r"(?i)^(VEL_SF_|ACC_SF_)"),
+            ("PROX Position", r"(?i)^PROX_"),
+            ("PS Motion", r"(?i)^PS_(POS|ACC)_"),
+            ("Valve Output 1", r"(?i)^(VALUE1_|VALVE1_)"),
+            ("Valve Output 2", r"(?i)^(VALUE2_|VALVE2_)"),
+            ("Valve Output 3", r"(?i)^(VALUE3_|VALVE3_)"),
+            ("Valve Output 4", r"(?i)^(VALUE4_|VALVE4_)"),
+            ("Valve Output All", r"(?i)^(VALUE\d+_|VALVE\d+_)"),
+            ("MT Actuator Force", r"(?i)^MT_AM\d+_"),
+            ("MT Temperature", r"(?i)^MT_TM_"),
+            ("INP FF", r"(?i)^INP[XYZ]FF"),
+            ("INP FB", r"(?i)^INP[XYZ]\d+FB|^INP[XYZ][A-Z0-9]*FB"),
+            ("INP PROX", r"(?i)^INP[HV]?PROX"),
+            ("INP Stage", r"(?i)^INP[XY](POS|ACC)"),
+            ("OUT Valve", r"(?i)^OUTV\d+"),
+            ("OUT Force", r"(?i)^OUT[A-Z0-9]+_?N$|^OUT[A-Z0-9]+\(N\)"),
+            ("TEMP", r"(?i)^TEMP($|_)"),
+            ("PS Position", r"(?i)^PS_"),
+            ("VS Velocity", r"(?i)^VS_"),
+            ("VFS Filtered Velocity", r"(?i)^VFS_"),
+            ("TS Temperature", r"(?i)^TS_"),
+            ("WS/RS Stage", r"(?i)^(WS\d*_.*|RS_)"),
+            ("AC Actuator Force", r"(?i)^AC_"),
+            ("Reserved", r"(?i)^RESERVED"),
+        ]
+        .into_iter()
+        .map(|(name, pat)| (name, Regex::new(pat).expect("valid static regex")))
+        .collect()
+    });
+    let categories = CATEGORY_RULES.get_or_init(|| {
+        vec![
+            (
+                Regex::new(r"^(INP|OUT|TEMP_)").expect("valid static regex"),
+                &["INP FF","INP FB","INP PROX","INP Stage","OUT Valve","OUT Force","TEMP"][..],
+            ),
+            (
+                Regex::new(r"^(VEL_BF_|ACC_BF_|VEL_SF_|ACC_SF_|PROX_|VALUE\d+_|VALVE\d+_|MT_)").expect("valid static regex"),
+                &["BF Velocity","SF Velocity","PROX Position","PS Motion","Valve Output 1","Valve Output 2",
+                  "Valve Output 3","Valve Output 4","Valve Output All","MT Actuator Force","MT Temperature"][..],
+            ),
+            (
+                Regex::new(r"^(PS_|VS_|VFS_|TS_|WS\d*_?|RS_|AC_|RESERVED)").expect("valid static regex"),
+                &["PS Position","VS Velocity","VFS Filtered Velocity","TS Temperature","WS/RS Stage","AC Actuator Force","Reserved"][..],
+            ),
+        ]
+    });
     let names=headers.iter().map(|v|canonical(v)).collect::<Result<Vec<_>>>()?;
     let mut result:Vec<Group>=vec![];
-    let mut add=|name:&str,pattern:&str|->Result<()> {
-        let regex=Regex::new(&format!("(?i){pattern}")).map_err(format_error)?;
+    for (name, regex) in rules {
         let indices=names.iter().enumerate().filter_map(|(i,v)|regex.is_match(v).then_some(i)).collect::<Vec<_>>();
-        if !indices.is_empty(){result.push(Group{name:name.into(),labels:indices.iter().map(|i|headers[*i].clone()).collect(),indices});}
-        Ok(())
-    };
-    for (name,pattern) in [("BF Velocity",r"^(VEL_BF_|ACC_BF_)"),("SF Velocity",r"^(VEL_SF_|ACC_SF_)"),
-        ("PROX Position",r"^PROX_"),("PS Motion",r"^PS_(POS|ACC)_")] {add(name,pattern)?;}
-    for index in 1..=4{add(&format!("Valve Output {index}"),&format!(r"^(VALUE{index}_|VALVE{index}_)"))?;}
-    for (name,pattern) in [("Valve Output All",r"^(VALUE\d+_|VALVE\d+_)"),("MT Actuator Force",r"^MT_AM\d+_"),
-        ("MT Temperature",r"^MT_TM_"),("INP FF",r"^INP[XYZ]FF"),("INP FB",r"^INP[XYZ]\d+FB|^INP[XYZ][A-Z0-9]*FB"),
-        ("INP PROX",r"^INP[HV]?PROX"),("INP Stage",r"^INP[XY](POS|ACC)"),("OUT Valve",r"^OUTV\d+"),
-        ("OUT Force",r"^OUT[A-Z0-9]+_?N$|^OUT[A-Z0-9]+\(N\)"),("TEMP",r"^TEMP($|_)"),
-        ("PS Position",r"^PS_"),("VS Velocity",r"^VS_"),("VFS Filtered Velocity",r"^VFS_"),
-        ("TS Temperature",r"^TS_"),("WS/RS Stage",r"^(WS\d*_.*|RS_)"),("AC Actuator Force",r"^AC_"),("Reserved",r"^RESERVED")]{add(name,pattern)?;}
+        if !indices.is_empty(){result.push(Group{name:(*name).into(),labels:indices.iter().map(|i|headers[*i].clone()).collect(),indices});}
+    }
     let generic=names.iter().all(|v|!["INP","OUT","TEMP_","VEL_BF_","ACC_BF_","VEL_SF_","ACC_SF_","PROX_",
         "VALUE","VALVE","MT_","PS_","VS_","VFS_","TS_","WS","RS_","AC_","RESERVED"].iter().any(|prefix|v.starts_with(prefix)));
     if generic&&(headers.len()==34||headers.len()==55) {
@@ -87,19 +153,10 @@ pub fn groups(headers:&[String])->Result<Vec<Group>> {
     for (prefix,indices) in automatic.into_iter().filter(|(_,v)|v.len()>=2){
         result.push(Group{name:format!("Auto {prefix}"),labels:indices.iter().map(|i|headers[*i].clone()).collect(),indices});
     }
-    let categories=[
-        (r"^(INP|OUT|TEMP_)",vec!["INP FF","INP FB","INP PROX","INP Stage","OUT Valve","OUT Force","TEMP"]),
-        (r"^(VEL_BF_|ACC_BF_|VEL_SF_|ACC_SF_|PROX_|VALUE\d+_|VALVE\d+_|MT_)",
-            vec!["BF Velocity","SF Velocity","PROX Position","PS Motion","Valve Output 1","Valve Output 2",
-                "Valve Output 3","Valve Output 4","Valve Output All","MT Actuator Force","MT Temperature"]),
-        (r"^(PS_|VS_|VFS_|TS_|WS\d*_?|RS_|AC_|RESERVED)",
-            vec!["PS Position","VS Velocity","VFS Filtered Velocity","TS Temperature","WS/RS Stage","AC Actuator Force","Reserved"]),
-    ];
     let mut best=0;let mut preferred=&[][..];
-    for (pattern,order) in &categories{
-        let pattern=Regex::new(pattern).map_err(format_error)?;
+    for (pattern,order) in categories{
         let score=names.iter().filter(|name|pattern.is_match(name)).count();
-        if score>best{best=score;preferred=order.as_slice();}
+        if score>best{best=score;preferred=order;}
     }
     let mut ordered=vec![];
     for name in preferred{
@@ -131,16 +188,17 @@ fn grouped_headers(tokens:&[String],count:usize)->Result<Vec<String>> {
     Ok(result.into_iter().map(|tokens|tokens.join("_")).collect())
 }
 pub(crate) fn table(path:&Path,text:&str,cancel:&AtomicBool)->Result<Option<Table>> {
-    let lines=text.lines().map(str::trim).filter(|v|!v.is_empty()&&!v.starts_with('#')).collect::<Vec<_>>();
-    let Some(first)=lines.first()else{return Ok(None)};
-    let timestamp=Regex::new(r"^(?:\d{4}[-/]\d{2}[-/]\d{2}(?:[ T].*)?|\d{2}:\d{2}:\d{2}.*)$").map_err(format_error)?;
+    static TIMESTAMP: OnceLock<Regex> = OnceLock::new();
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).peekable();
+    let Some(&first) = lines.peek() else { return Ok(None); };
+    let timestamp=TIMESTAMP.get_or_init(|| Regex::new(r"^(?:\d{4}[-/]\d{2}[-/]\d{2}(?:[ T].*)?|\d{2}:\d{2}:\d{2}.*)$").expect("valid static regex"));
     let header=fields(first)?;
     if header.first().map_or(false,|v|["timestamp","datetime"].iter().any(|name|v.eq_ignore_ascii_case(name))){
         return Ok(None);
     }
     if header_axis(&header)==0&&!header.first().map_or(false,|v|timestamp.is_match(v)){return Ok(None);}
     let mut initial=None;
-    for (index,line) in lines.iter().enumerate().take(128){
+    for (index,line) in lines.clone().enumerate().take(128){
         let values=fields(line)?;let count=values.iter().rev().take_while(|v|numeric(v).is_some()).count();
         let prefix=values.len()-count;
         if count>0&&prefix>0&&values[..prefix].iter().any(|v|timestamp.is_match(v)){
@@ -158,18 +216,38 @@ pub(crate) fn table(path:&Path,text:&str,cancel:&AtomicBool)->Result<Option<Tabl
         };
     let mut headers=vec!["sample_index".into()];headers.extend(tables::normalize(&raw_headers));
     let mut rows=vec![];let mut times=vec![];
-    for (index,line) in lines.iter().enumerate().skip(start) {
+    for (index,line) in lines.enumerate().skip(start) {
         if cancel.load(Ordering::Relaxed){return Err(Error::Invalid("已取消日志导入".into()));}
-        let values=fields(line)?;
-        if values.len()!=prefix+count{return Err(Error::Invalid(format!("日志第 {} 行列数不一致，未丢弃该行",index+1)));}
-        times.push(values[..prefix].join(" "));
-        let mut row=vec![Cell::Number(rows.len()as f64+1.)];
-        for value in &values[prefix..] {
-            if value.is_empty()||["nan","na","n/a","null"].contains(&value.to_lowercase().as_str()){row.push(Cell::Empty);}
-            else{row.push(Cell::Number(numeric(value).ok_or_else(||Error::Invalid(format!("日志第 {} 行数值无效：{value}",index+1)))?));}
+        if (rows.len() + 1).saturating_mul(headers.len()) > tables::TEXT_TABLE_CELL_LIMIT {
+            return Err(Error::Invalid("单个日志超过 800 万单元格，请拆分原文件".into()));
         }
+        let wrong_width = || Error::Invalid(format!("日志第 {} 行列数不一致，未丢弃该行", index + 1));
+        let mut time = String::new();
+        let mut row = Vec::with_capacity(count + 1);
+        row.push(Cell::Number(rows.len() as f64 + 1.));
+        let mut column = 0;
+        visit_fields(line, |value| {
+            if column < prefix {
+                if column != 0 { time.push(' '); }
+                time.push_str(value);
+            } else {
+                if column >= prefix + count { return Err(wrong_width()); }
+                row.push(if let Some(value) = numeric(value) {
+                    Cell::Number(value)
+                } else if value.is_empty() || ["nan", "na", "n/a", "null"].into_iter()
+                    .any(|missing| value.eq_ignore_ascii_case(missing))
+                {
+                    Cell::Empty
+                } else {
+                    return Err(Error::Invalid(format!("日志第 {} 行数值无效：{value}", index + 1)));
+                });
+            }
+            column += 1;
+            Ok(())
+        })?;
+        if column != prefix + count { return Err(wrong_width()); }
+        times.push(time);
         rows.push(row);
-        if rows.len().saturating_mul(headers.len())>8_000_000{return Err(Error::Invalid("日志超过 800 万单元格".into()));}
     }
     Ok(Some(Table{name:path.file_name().unwrap_or_default().to_string_lossy().into(),headers,rows,
         metadata:BTreeMap::from([("import_kind".into(),"sensor_log".into()),("plot_kind".into(),"log".into()),

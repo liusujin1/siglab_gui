@@ -88,6 +88,14 @@ impl Identification {
         self.historical || self.modes.iter().any(|mode| mode.status == "历史结果，仅供比对，请重新识别")
             || self.poles.iter().any(|pole| pole.stability_reason == "跨实现导入，请重新识别")
     }
+
+    pub fn accelerance_cmif(&self) -> Vec<[f64; 2]> {
+        self.frequency_hz.iter().zip(&self.measured).map(|(&frequency, values)| {
+            let scale = (2. * PI * frequency).powi(2);
+            let norm = values.iter().fold(0_f64, |norm, value| norm.hypot(value.norm()));
+            [frequency, 20. * (scale * norm).max(1e-300).log10()]
+        }).collect()
+    }
 }
 pub fn pole_rows(data:&Input,cancel:&AtomicBool,progress:&mut impl FnMut(usize,&str))->Result<Vec<Pole>> {
     data.validate()?;

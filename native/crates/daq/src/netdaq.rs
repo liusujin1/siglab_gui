@@ -330,7 +330,7 @@ pub struct NetDaq {
     selected: Vec<Selection>,
     pending: Vec<u8>,
     rate: f64,
-    frame_size: usize,
+    read_samples: usize,
     frame_index: u64,
     sample_index: u64,
     start_ns: u64,
@@ -342,7 +342,7 @@ impl NetDaq {
     pub fn open(path: &Path) -> Result<Self> {
         let (profile, descriptor, setup) = Profile::read(path)?;
         Ok(Self { profile, descriptor, setup, endpoint: None, control: None, stream: None, selected: vec![],
-            pending: vec![], rate: 0., frame_size: 0, frame_index: 0, sample_index: 0, start_ns: 0,
+            pending: vec![], rate: 0., read_samples: 0, frame_index: 0, sample_index: 0, start_ns: 0,
             may_be_running: false, uncertain: false })
     }
 
@@ -369,8 +369,12 @@ impl NetDaq {
                 }
                 let mut payload = vec![wire];
                 payload.extend_from_slice(&blob[1..=width]);
+                let coupling_index = item.calibration.coupling_index
+                    .ok_or_else(|| invalid(format!("NetDAQ 通道 {wire} 缺少耦合索引")))?;
+                let gain_index = item.calibration.gain_index
+                    .ok_or_else(|| invalid(format!("NetDAQ 通道 {wire} 缺少增益索引")))?;
                 payload[1] = (payload[1] & !(coupling | gain))
-                    | item.calibration.coupling_index.unwrap() | (item.calibration.gain_index.unwrap() << shift);
+                    | coupling_index | (gain_index << shift);
                 writes.push(payload);
             } else if blob != unhex(item.calibration.configuration_hex.as_deref().unwrap_or(""))? {
                 return Err(failure(format!("NetDAQ 通道 {wire} 的只读配置已变化")));
@@ -394,9 +398,10 @@ impl Backend for NetDaq {
         self.stop()?;
         session.validate()?;
         let acquisition = &session.acquisition;
-        if acquisition.excitation.enabled || trigger::Mode::parse(&acquisition.trigger)? != trigger::Mode::Free {
-            return Err(invalid("NetDAQ TCP 当前只支持无触发采集和连续记录"));
+        if acquisition.excitation.enabled {
+            return Err(invalid("NetDAQ TCP 不支持激励输出"));
         }
+        let triggered = trigger::Mode::parse(&acquisition.trigger)? != trigger::Mode::Free;
         if acquisition.frame_size.saturating_mul(self.profile.channels.len()) > 8_000_000 {
             return Err(invalid("NetDAQ 帧超过 800 万通道样本"));
         }
@@ -410,7 +415,7 @@ impl Backend for NetDaq {
             let iepe = profile.input_mode == "iepe";
             if channel.iepe_enabled != iepe
                 || (iepe && (!channel.iepe_current_ma.is_finite()
-                    || (profile.iepe_current_ma.unwrap() - channel.iepe_current_ma).abs() > 1e-6)) {
+                    || profile.iepe_current_ma.map_or(true, |expected| (expected - channel.iepe_current_ma).abs() > 1e-6))) {
                 return Err(invalid(format!("{} 的 IEPE 模式或电流与只读设备配置不符", channel.name)));
             }
             let calibration = profile.options.iter().find(|value| {
@@ -438,7 +443,12 @@ impl Backend for NetDaq {
         self.setup[self.profile.divisor_offset..self.profile.divisor_offset + 4].copy_from_slice(&divisor.to_le_bytes());
         self.selected = selected;
         self.rate = rate;
-        self.frame_size = acquisition.frame_size;
+        // Send short raw blocks to the shared trigger buffer at the negotiated rate.
+        self.read_samples = if triggered {
+            acquisition.frame_size.min(((rate * 0.05) as usize).max(1))
+        } else {
+            acquisition.frame_size
+        };
         self.frame_index = 0;
         self.sample_index = 0;
         self.endpoint = Some(endpoint);
@@ -460,8 +470,8 @@ impl Backend for NetDaq {
         let format = self.profile.stream_format;
         let width = format.bytes();
         let stride = width * self.profile.channels.len();
-        let needed = self.frame_size * stride;
-        let duration = Duration::try_from_secs_f64(self.frame_size as f64 / self.rate)
+        let needed = self.read_samples * stride;
+        let duration = Duration::try_from_secs_f64(self.read_samples as f64 / self.rate)
             .map_err(|_| invalid("NetDAQ 帧读取时长无效"))?;
         let timeout = self.endpoint.as_ref().map_or(IO_TIMEOUT, |endpoint| endpoint.timeout);
         let deadline = Instant::now().checked_add(duration + timeout)
@@ -506,7 +516,7 @@ impl Backend for NetDaq {
         };
         frame.validate()?;
         self.frame_index += 1;
-        self.sample_index += self.frame_size as u64;
+        self.sample_index += self.read_samples as u64;
         Ok(Some(frame))
     }
 
@@ -516,7 +526,8 @@ impl Backend for NetDaq {
         }
         let stopped = if self.may_be_running {
             let control = self.control.take().map(Ok).unwrap_or_else(|| {
-                let endpoint = self.endpoint.as_ref().unwrap();
+                let endpoint = self.endpoint.as_ref()
+                    .ok_or_else(|| failure("NetDAQ 控制连接端点缺失"))?;
                 endpoint.connect(endpoint.control, STOP_TIMEOUT)
             });
             control.and_then(|mut connection| ack(&mut connection, b'P', &[], STOP_TIMEOUT))

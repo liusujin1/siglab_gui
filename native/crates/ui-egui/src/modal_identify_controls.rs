@@ -2,8 +2,8 @@ use super::{
     frequency_range::{toggle_frequency_range, MAX_FREQUENCY},
     ModalViewState,
 };
-use crate::dialogs;
-use egui::{Align2, Color32, RichText, Vec2};
+use crate::{acquisition_setup, dialogs, theme::{self, Palette}};
+use egui::{Color32, RichText, Vec2};
 use std::collections::BTreeSet;
 use vna_core::modal::candidates::Method as CandidateMethod;
 use vna_formats::modal::IdentificationControls;
@@ -227,50 +227,69 @@ impl ModalViewState {
         let Some(dialog) = self.identify_panel.dialog else {
             return;
         };
-        let (title, width): (&str, f32) = match dialog {
-            SettingsDialog::Sources => ("输入与标定", 840.),
-            SettingsDialog::Frequency => ("分析频段", 430.),
-            SettingsDialog::Algorithm => ("高级设置", 560.),
-            SettingsDialog::Diagnostics => ("诊断详情", 660.),
+        let (title, size) = match dialog {
+            SettingsDialog::Sources => ("输入与标定", Vec2::new(960., 420.)),
+            SettingsDialog::Frequency => ("分析频段", Vec2::new(460., 180.)),
+            SettingsDialog::Algorithm => ("高级设置", Vec2::new(620., 480.)),
+            SettingsDialog::Diagnostics => ("诊断详情", Vec2::new(720., 420.)),
         };
         let screen = ctx.screen_rect();
-        let width = width.min(screen.width() * 0.9);
+        let size = size.min(screen.size() - Vec2::splat(24.));
+        let id = egui::Id::new(("modal_identification", title));
+        let p = Palette::of(ctx.style().visuals.dark_mode);
         let mut open = true;
         let mut done = false;
+        acquisition_setup::modal_backdrop(ctx, id);
         egui::Window::new(title)
+            .id(id)
             .open(&mut open)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_pos(screen.center() - size * 0.5)
+            .movable(true)
             .collapsible(false)
             .resizable(true)
-            .default_width(width)
-            .max_width(screen.width() * 0.92)
-            .max_height(screen.height() * 0.85)
+            .default_size(size - Vec2::new(20., 38.))
+            .max_size(screen.size() - Vec2::new(28., 52.))
+            .frame(egui::Frame::window(&ctx.style()).fill(p.panel_bg)
+                .stroke(egui::Stroke::new(1., p.border))
+                .rounding(egui::Rounding::same(6.)))
             .show(ctx, |ui| {
-                ui.set_min_width(width.min(260.));
-                match dialog {
-                    SettingsDialog::Sources => {
-                        ui.add_enabled_ui(!snapshot.busy, |ui| {
-                            self.render_identify_sources(ui, snapshot, status)
-                        });
-                    }
-                    SettingsDialog::Frequency => {
-                        ui.add_enabled_ui(!snapshot.busy, |ui| self.render_frequency_settings(ui));
-                    }
-                    SettingsDialog::Algorithm => {
-                        self.render_advanced_settings(ui, snapshot, runtime, status)
-                    }
-                    SettingsDialog::Diagnostics => render_diagnostics(
-                        ui,
-                        snapshot,
-                        self.identify_panel.validation_error.as_deref(),
-                    ),
-                }
+                ui.spacing_mut().interact_size.y = 24.;
+                ui.spacing_mut().item_spacing = Vec2::new(8., 6.);
+                // Reserve exact footer height (separator + spacing + 24px button row + slack)
+                // so resizable Window + ScrollArea never enters a per-frame growth feedback loop.
+                let body_h = (ui.available_height() - 44.).max(60.);
+                egui::ScrollArea::both().auto_shrink([false, false])
+                    .max_height(body_h).show(ui, |ui| {
+                        match dialog {
+                            SettingsDialog::Sources => {
+                                ui.add_enabled_ui(!snapshot.busy, |ui| {
+                                    self.render_identify_sources(ui, snapshot, status)
+                                });
+                            }
+                            SettingsDialog::Frequency => {
+                                ui.add_enabled_ui(!snapshot.busy, |ui| self.render_frequency_settings(ui));
+                            }
+                            SettingsDialog::Algorithm => {
+                                self.render_advanced_settings(ui, snapshot, runtime, status)
+                            }
+                            SettingsDialog::Diagnostics => render_diagnostics(
+                                ui,
+                                snapshot,
+                                self.identify_panel.validation_error.as_deref(),
+                            ),
+                        }
+                    });
                 ui.separator();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    done = ui.button("完成").clicked();
-                });
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 24.),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        done = ui.add_sized([72., 24.], egui::Button::new("完成")).clicked();
+                    },
+                );
             });
-        if done || !open || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        if done || !open || (!ctx.memory(|memory| memory.any_popup_open())
+            && ctx.input(|input| input.key_pressed(egui::Key::Escape))) {
             self.identify_panel.dialog = None;
         }
     }
@@ -318,8 +337,9 @@ impl ModalViewState {
         status: &mut Option<String>,
     ) {
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.identify_panel.formal_tab, false, "候选搜索");
-            ui.selectable_value(&mut self.identify_panel.formal_tab, true, "正式识别");
+            let dark = ui.visuals().dark_mode;
+            self.identify_panel.formal_tab = theme::tab_group(ui, self.identify_panel.formal_tab,
+                [(false, "候选搜索"), (true, "正式识别")], Palette::of(dark));
         });
         ui.add_enabled_ui(!snapshot.busy, |ui| {
             if self.identify_panel.formal_tab {
@@ -520,9 +540,65 @@ fn render_diagnostics(ui: &mut egui::Ui, snapshot: &Snapshot, validation_error: 
         snapshot.error.clone().unwrap_or_else(|| "尚未识别".into())
     };
     egui::ScrollArea::vertical()
+        .auto_shrink([false, true])
         .max_height(300.)
         .show(ui, |ui| ui.label(&details));
     if ui.button("复制详情").clicked() {
         ui.output_mut(|output| output.copied_text = details);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modal_identification_dialogs_do_not_stretch_across_frames() {
+        let runtime = Runtime::start(vna_ui::Product::Analysis);
+        let snapshot = Snapshot::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1366., 768.));
+
+        for (dialog, title, expected_size) in [
+            (SettingsDialog::Sources, "输入与标定", Vec2::new(960., 420.)),
+            (SettingsDialog::Frequency, "分析频段", Vec2::new(460., 180.)),
+            (SettingsDialog::Algorithm, "高级设置", Vec2::new(620., 480.)),
+            (SettingsDialog::Diagnostics, "诊断详情", Vec2::new(720., 420.)),
+        ] {
+            let ctx = egui::Context::default();
+            let mut state = ModalViewState::default();
+            state.identify_panel.dialog = Some(dialog);
+            let mut status = None;
+            let id = egui::Id::new(("modal_identification", title));
+            let mut rect_early = None;
+            for frame in 0..20 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        state.render_identification_dialog(ctx, &snapshot, &runtime, &mut status);
+                    },
+                );
+                if frame == 2 {
+                    rect_early = ctx.memory(|m| m.area_rect(id));
+                }
+            }
+            let rect_early = rect_early.expect("early dialog rect");
+            let rect_late = ctx.memory(|m| m.area_rect(id)).expect("late dialog rect");
+            assert!(
+                (rect_late.height() - rect_early.height()).abs() <= 1.0,
+                "{title} stretched vertically: frame2={rect_early:?} vs frame20={rect_late:?}"
+            );
+            assert!(
+                (rect_late.width() - rect_early.width()).abs() <= 1.0,
+                "{title} stretched horizontally: frame2={rect_early:?} vs frame20={rect_late:?}"
+            );
+            assert!(
+                rect_late.height() <= expected_size.y + 40.0,
+                "{title} exceeded expected height {}: got {rect_late:?}",
+                expected_size.y
+            );
+        }
     }
 }

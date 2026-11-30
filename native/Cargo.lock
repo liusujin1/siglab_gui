@@ -5,8 +5,6 @@ version = 3
 [[package]]
 name = "ab_glyph"
 version = "0.2.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79faae4620f45232f599d9bc7b290f88247a0834162c4495ab2f02d60004adfb"
 dependencies = [
  "ab_glyph_rasterizer",
  "owned_ttf_parser",
@@ -617,9 +615,8 @@ dependencies = [
 [[package]]
 name = "egui_glow"
 version = "0.27.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0e5d975f3c86edc3d35b1db88bb27c15dde7c55d3b5af164968ab5ede3f44ca"
 dependencies = [
+ "ab_glyph",
  "bytemuck",
  "egui",
  "glow",
@@ -2299,13 +2296,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "vna-apps"
-version = "0.95.0"
+name = "vna-app-runtime"
+version = "0.1.6"
 dependencies = [
- "csv",
- "num-complex",
- "serde_json",
- "tempfile",
  "vna-core",
  "vna-daq",
  "vna-formats",
@@ -2315,8 +2308,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "vna-apps"
+version = "0.1.6"
+dependencies = [
+ "csv",
+ "num-complex",
+ "serde_json",
+ "tempfile",
+ "vna-app-runtime",
+ "vna-core",
+ "vna-daq",
+ "vna-formats",
+ "vna-ui",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "vna-core"
-version = "0.95.0"
+version = "0.1.6"
 dependencies = [
  "find_peaks",
  "levenberg-marquardt",
@@ -2332,7 +2341,7 @@ dependencies = [
 
 [[package]]
 name = "vna-daq"
-version = "0.95.0"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -2344,7 +2353,7 @@ dependencies = [
 
 [[package]]
 name = "vna-formats"
-version = "0.95.0"
+version = "0.1.6"
 dependencies = [
  "calamine",
  "chrono",
@@ -2369,7 +2378,7 @@ dependencies = [
 
 [[package]]
 name = "vna-ui"
-version = "0.95.0"
+version = "0.1.6"
 dependencies = [
  "clipboard-win",
  "csv",
@@ -2386,19 +2395,24 @@ dependencies = [
 
 [[package]]
 name = "vna-ui-egui"
-version = "0.95.0"
+version = "0.1.6"
 dependencies = [
+ "ab_glyph",
  "clipboard-win",
  "csv",
  "eframe",
  "egui",
+ "egui-winit",
  "egui_plot",
  "num-complex",
  "raw-window-handle 0.6.2",
+ "regex",
  "serde_json",
+ "ttf-parser",
  "vna-core",
  "vna-formats",
  "vna-ui",
+ "winit",
  "windows-sys 0.52.0",
 ]
 

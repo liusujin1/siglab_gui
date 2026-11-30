@@ -2039,6 +2039,34 @@ fn refresh_rebuilds_active_log_selection_from_new_timestamped_rows() {
 }
 
 #[test]
+fn historical_xy_interpolation_keeps_the_first_response_at_repeated_coordinates() {
+    use vna_core::resample::{interpolate_display, PlotGrid};
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bridge = root.join("../target/format-bridge/Release/vna_formats.dll");
+    std::env::set_var("VNA_FORMATS_DLL", bridge);
+    for (name, first, duplicate) in [
+        ("sample.vna", 100, 285),
+        ("floor_stiffness_bighammer_101_dsa.vna", 23, 28),
+        ("test111.vna", 173, 402),
+    ] {
+        let path = root.join("../../dsa/vna").join(name);
+        let dataset = vna_formats::load_dataset(&path, 1000.).unwrap();
+        let [x, y, ..] = dataset.values.as_slice() else { panic!("missing XY channels in {name}") };
+        let repeated = x[first];
+        assert_eq!(x[duplicate], repeated, "{name}");
+        assert_ne!(y[first], y[duplicate], "{name}");
+        assert_eq!(x.iter().position(|&value| value == repeated), Some(first), "{name}");
+
+        let start = x.iter().copied().reduce(f64::min).unwrap();
+        let (_, result) = interpolate_display(x, y,
+            PlotGrid::TimePoints { count: 3, duration_s: 2. * (repeated - start) }, false).unwrap();
+        assert!((result[1] - y[first]).abs() < 1e-8,
+            "{name}: expected the first response {}, got {}", y[first], result[1]);
+    }
+}
+
+#[test]
 fn spectral_and_mixed_vna_reopen_with_archived_channels_and_only_original_time_samples() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let bridge = root.join("../target/format-bridge/Release/vna_formats.dll");
@@ -2731,4 +2759,825 @@ fn project_reopens_modal_draft_and_both_directions_of_workspace_history() {
     reopened.request(Request::Workspace(WorkspaceRequest::Execute(Command::Undo)));
     let empty = idle_after(&reopened, undone.revision);
     assert!(empty.workspace.curves.is_empty());
+}
+
+#[test]
+fn d1_mimo_three_input_families_eligibility_projection_synthesis_and_offline_reopen() {
+    use num_complex::Complex64;
+    use vna_core::{
+        coupling::{Direction, MatrixGroup},
+        curves::Direction as TransferPath,
+        ground::Quantity,
+        mimo::EstimateOptions,
+        units, vc, Dataset, Frame, SessionConfig,
+    };
+    use vna_ui::{
+        mimo_display::{MimoDisplay, PlotOptions, ResultMode, ResultScope},
+        runtime::{MimoDatasetPsd, MimoPsdSource, MimoRequest, MimoTarget},
+    };
+
+    let bridge = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../target/format-bridge/Release/vna_formats.dll");
+    assert!(bridge.is_file());
+    std::env::set_var("VNA_FORMATS_DLL", bridge);
+
+    let folder = tempfile::tempdir().unwrap();
+    // 1. Time-domain 6-channel dataset with complex off-diagonal phase coupling (delayed cross terms).
+    let n = 4096usize;
+    let rate = 512.0;
+    let mut seed = 20261124u32;
+    let mut rand = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed as f64 / u32::MAX as f64 - 0.5
+    };
+    let u0: Vec<f64> = (0..n).map(|_| rand()).collect();
+    let u1: Vec<f64> = (0..n).map(|i| 0.35 * u0[i] + 0.9 * rand()).collect();
+    let u2: Vec<f64> = (0..n).map(|i| -0.25 * u0[i] + 0.3 * u1[i] + 0.85 * rand()).collect();
+    // Phase-shifted linear combination (1-sample lag gives frequency-dependent complex off-diagonal H).
+    let lag = |src: &[f64], i: usize| if i == 0 { src[0] } else { src[i - 1] };
+    let y0: Vec<f64> = (0..n).map(|i| 1.8 * u0[i] + 0.35 * lag(&u1, i) - 0.15 * u2[i]).collect();
+    let y1: Vec<f64> = (0..n).map(|i| -0.2 * u0[i] + 1.4 * u1[i] + 0.3 * lag(&u2, i)).collect();
+    let y2: Vec<f64> = (0..n).map(|i| 0.25 * lag(&u0, i) - 0.3 * u1[i] + 1.6 * u2[i]).collect();
+    let time_path = folder.path().join("mimo_six_axis.json");
+    let dataset = Dataset {
+        title: "三轴时域".into(),
+        sample_rate: rate,
+        channel_names: vec!["BX".into(), "BY".into(), "BZ".into(), "TX".into(), "TY".into(), "TZ".into()],
+        values: vec![u0, u1, u2, y0, y1, y2],
+        units: vec!["m/s^2".into(); 6],
+        metadata: Default::default(),
+    };
+    std::fs::write(&time_path, serde_json::to_vec(&dataset).unwrap()).unwrap();
+
+    // 2. Archived 2-channel VNA with autospectra & complex cross-spectrum (one intentionally non-PSD bin).
+    let archive_path = folder.path().join("mimo_archived_2ch.vna");
+    let frame = Frame {
+        sample_rate: 512.0,
+        channel_names: vec!["ai0".into(), "ai1".into()],
+        volts: vec![vec![0.1; 128]; 2],
+        frame_index: 0,
+        start_unix_ns: 0,
+        metadata: Default::default(),
+    };
+    let mut session = SessionConfig::default();
+    session.ai_channels.truncate(2);
+    for ch in &mut session.ai_channels {
+        ch.engineering_unit = "m/s^2".into();
+    }
+    session.acquisition.sample_rate = 512.0;
+    session.acquisition.frame_size = 128;
+    let mut measurement = vna_core::dsp::Processor::new(session.clone(), true)
+        .unwrap()
+        .process(&frame)
+        .unwrap();
+    let wincor = measurement.metadata["window_power_correction"].as_f64().unwrap();
+    let freqs = vec![0., 16., 32., 64.];
+    measurement.frequencies = freqs.clone();
+    // Bin 32 Hz is deliberately non-PSD (|S01|^2 = 6.25 > S00*S11 = 1.0) to trigger semidefinite projection.
+    let rbw = 16.0;
+    measurement.autospectrum = vec![
+        vec![0., 4. * rbw * wincor, 1. * rbw * wincor, 2. * rbw * wincor],
+        vec![0., 3. * rbw * wincor, 1. * rbw * wincor, 2. * rbw * wincor],
+    ];
+    measurement.cross_spectrum = vec![
+        vec![Complex64::ZERO; 4],
+        vec![
+            Complex64::ZERO,
+            Complex64::new(0.5, 0.4) * rbw * wincor,
+            Complex64::new(0.0, 2.5) * rbw * wincor,
+            Complex64::new(0.2, -0.1) * rbw * wincor,
+        ],
+    ];
+    measurement.frf.clear();
+    measurement.coherence.clear();
+    measurement.fft.clear();
+    vna_formats::legacy_vna::write(&archive_path, &session, &frame, Some(&measurement)).unwrap();
+
+    let runtime = Runtime::start(vna_ui::Product::Analysis);
+    runtime.request(Request::Load { path: time_path.clone() });
+    let s1 = idle_after(&runtime, 0);
+    assert!(s1.error.is_none(), "{:?}", s1.error);
+
+    // Family 1: Time-domain estimate (permuted axis order [2, 0, 1] -> [5, 3, 4]), forward + inverse + synthesis.
+    let opts = EstimateOptions { block_size: 256, overlap_percent: 50.0, regularization_floor: 0.0 };
+    runtime.request(Request::Mimo(MimoRequest::Estimate {
+        inputs: vec![2, 0, 1],
+        outputs: vec![5, 3, 4],
+        options: opts.clone(),
+    }));
+    let modeled = idle_after(&runtime, s1.revision);
+    assert!(modeled.error.is_none(), "{:?}", modeled.error);
+    let model = modeled.mimo_model.as_ref().unwrap();
+    assert_eq!(model.input_names, ["BZ", "BX", "BY"]);
+    assert_eq!(model.output_names, ["TZ", "TX", "TY"]);
+    assert!(model.has_complete_phase());
+
+    // Save & reload model JSON.
+    let model_file = folder.path().join("mimo_model.vnamimo");
+    runtime.request(Request::Mimo(MimoRequest::Save { path: model_file.clone() }));
+    let saved_model = idle_after(&runtime, modeled.revision);
+    assert!(saved_model.error.is_none(), "{:?}", saved_model.error);
+    runtime.request(Request::Mimo(MimoRequest::Open { path: model_file.clone() }));
+    let opened_model = idle_after(&runtime, saved_model.revision);
+    assert!(opened_model.error.is_none(), "{:?}", opened_model.error);
+
+    // Forward evaluation on time channels.
+    runtime.request(Request::Mimo(MimoRequest::Evaluate {
+        target: MimoTarget::Channels(vec![2, 0, 1]),
+        direction: Direction::Forward,
+        floor: 0.0,
+    }));
+    let fwd = idle_after(&runtime, opened_model.revision);
+    assert!(fwd.error.is_none(), "{:?}", fwd.error);
+    assert_eq!(fwd.mimo_result.as_ref().unwrap().direction, Some(Direction::Forward));
+
+    // Full correlated inverse on time channels (zero floor -> exact reconstruction; nonzero floor -> bounded diff).
+    runtime.request(Request::Mimo(MimoRequest::Evaluate {
+        target: MimoTarget::Channels(vec![5, 3, 4]),
+        direction: Direction::Inverse,
+        floor: 0.0,
+    }));
+    let inv_exact = idle_after(&runtime, fwd.revision);
+    assert!(inv_exact.error.is_none(), "{:?}", inv_exact.error);
+    let exact_eval = inv_exact.mimo_result.as_ref().unwrap();
+    let exact_ver = exact_eval.verification.as_ref().unwrap();
+    assert_eq!(exact_ver.target_psd_adjusted_bins, Some(0));
+    let max_recon_err = exact_ver
+        .target
+        .values
+        .iter()
+        .zip(&exact_ver.reconstructed.values)
+        .flat_map(|(t, r)| (0..3).map(move |a| (t[a][a].re - r[a][a].re).abs() / t[a][a].re.max(1e-30)))
+        .fold(0.0_f64, f64::max);
+    assert!(max_recon_err < 1e-6, "exact time inverse reconstruction err={max_recon_err}");
+
+    // Synthesize both Primary and Reconstructed time histories.
+    let curves_before_synth = inv_exact.workspace.curves.len();
+    runtime.request(Request::Mimo(MimoRequest::Synthesize {
+        group: MatrixGroup::Primary,
+        sample_rate: 512.0,
+        count: 512,
+        seed: 11,
+    }));
+    let synth1 = idle_after(&runtime, inv_exact.revision);
+    assert!(synth1.error.is_none(), "{:?}", synth1.error);
+    assert_eq!(synth1.workspace.curves.len(), curves_before_synth + 3);
+    runtime.request(Request::Mimo(MimoRequest::Synthesize {
+        group: MatrixGroup::Reconstructed,
+        sample_rate: 512.0,
+        count: 512,
+        seed: 12,
+    }));
+    let synth2 = idle_after(&runtime, synth1.revision);
+    assert!(synth2.error.is_none(), "{:?}", synth2.error);
+    assert_eq!(synth2.workspace.curves.len(), curves_before_synth + 6);
+
+    // Family 2: Workspace PSD + VC + Magnitude-only FRF eligibility restrictions.
+    let mut rev = synth2.revision;
+    let mut mag_frf_ids = Vec::new();
+    for r in 0..3 {
+        for c in 0..3 {
+            runtime.request(Request::Workspace(WorkspaceRequest::Execute(Command::Add {
+                curve: WorkspaceCurve {
+                    id: 0,
+                    name: format!("仅幅值H_{r}{c}"),
+                    trace: TraceKind::Frf,
+                    unit: "m/s^2/m/s^2".into(),
+                    data: CurveData::Real {
+                        x: vec![8., 16., 32., 64.],
+                        y: vec![Some(if r == c { 2.0 } else { 0.25 }); 4],
+                    },
+                    provenance: Default::default(),
+                    nonpositive_clipped: false,
+                },
+            })));
+            let added = idle_after(&runtime, rev);
+            assert!(added.error.is_none(), "{:?}", added.error);
+            rev = added.revision;
+            mag_frf_ids.push(added.workspace.curves.last().unwrap().id);
+        }
+    }
+    runtime.request(Request::Mimo(MimoRequest::Assemble {
+        title: "仅幅值模型".into(),
+        input_units: vec!["m/s^2".into(); 3],
+        output_units: vec!["m/s^2".into(); 3],
+        ids: mag_frf_ids,
+        path: TransferPath::BaseToTop,
+        options: opts.clone(),
+    }));
+    let mag_model_snap = idle_after(&runtime, rev);
+    assert!(mag_model_snap.error.is_none(), "{:?}", mag_model_snap.error);
+    let mag_model = mag_model_snap.mimo_model.as_ref().unwrap();
+    assert!(!mag_model.has_complete_phase());
+    assert_eq!(mag_model.version, 3);
+
+    // Magnitude-only MUST reject full correlated time inverse.
+    runtime.request(Request::Mimo(MimoRequest::Evaluate {
+        target: MimoTarget::Channels(vec![3, 4, 5]),
+        direction: Direction::Inverse,
+        floor: 0.0,
+    }));
+    let mag_rej = idle_after(&runtime, mag_model_snap.revision);
+    assert!(mag_rej.error.is_some(), "magnitude-only model must reject correlated inverse");
+
+    // Magnitude-only ALLOWS independent inverse with VC-C + Workspace PSD, and blocks Reconstructed synthesis.
+    runtime.request(Request::Workspace(WorkspaceRequest::Execute(Command::Add {
+        curve: WorkspaceCurve {
+            id: 0,
+            name: "工作区PSD".into(),
+            trace: TraceKind::Psd,
+            unit: units::density("m/s^2"),
+            data: CurveData::Real { x: vec![8., 16., 32., 64.], y: vec![Some(10.0); 4] },
+            provenance: Default::default(),
+            nonpositive_clipped: false,
+        },
+    })));
+    let with_psd = idle_after(&runtime, mag_rej.revision);
+    let ws_psd_id = with_psd.workspace.curves.last().unwrap().id;
+    runtime.request(Request::Mimo(MimoRequest::Evaluate {
+        target: MimoTarget::ImportedPsd {
+            sources: vec![
+                MimoPsdSource::Workspace(ws_psd_id),
+                MimoPsdSource::Vc(vc::Level::C),
+                MimoPsdSource::Vc(vc::Level::C),
+            ],
+            settings: MimoDatasetPsd {
+                scale: 1.0,
+                from_time: false,
+                block_size: 256,
+                filter: Default::default(),
+                time_window_seconds: None,
+            },
+        },
+        direction: Direction::InverseIndependent,
+        floor: 1e-6,
+    }));
+    let mag_ind = idle_after(&runtime, with_psd.revision);
+    assert!(mag_ind.error.is_none(), "{:?}", mag_ind.error);
+    let mag_eval = mag_ind.mimo_result.as_ref().unwrap();
+    assert!(mag_eval.can_synthesize(mag_ind.mimo_model.as_ref().unwrap(), MatrixGroup::Primary));
+    assert!(!mag_eval.can_synthesize(mag_ind.mimo_model.as_ref().unwrap(), MatrixGroup::Reconstructed));
+
+    // Family 3: Build a 2x2 complex model, load archived 2-channel VNA, run ArchivedChannels full inverse with non-PSD bin projection.
+    runtime.request(Request::Mimo(MimoRequest::Estimate {
+        inputs: vec![0, 1],
+        outputs: vec![3, 4],
+        options: opts.clone(),
+    }));
+    let model_2x2 = idle_after(&runtime, mag_ind.revision);
+    assert!(model_2x2.error.is_none(), "{:?}", model_2x2.error);
+    runtime.request(Request::Load { path: archive_path.clone() });
+    let loaded_archive = idle_after(&runtime, model_2x2.revision);
+    assert!(loaded_archive.error.is_none(), "{:?}", loaded_archive.error);
+
+    runtime.request(Request::Mimo(MimoRequest::Evaluate {
+        target: MimoTarget::ArchivedChannels(vec![0, 1]),
+        direction: Direction::Inverse,
+        floor: 1e-4,
+    }));
+    let arch_inv = idle_after(&runtime, loaded_archive.revision);
+    assert!(arch_inv.error.is_none(), "{:?}", arch_inv.error);
+    let arch_eval = arch_inv.mimo_result.as_ref().unwrap();
+    assert_eq!(arch_eval.direction, Some(Direction::Inverse));
+    assert_eq!(arch_eval.archived_channels.as_deref(), Some(&["CH 1".to_string(), "CH 2".into()][..]));
+    let arch_ver = arch_eval.verification.as_ref().unwrap();
+    // Bin 32 Hz had |S01|^2 > S00*S11 -> semidefinite projection must adjust >=1 bin and keep original target values.
+    assert!(arch_ver.target_psd_adjusted_bins.unwrap_or(0) >= 1,
+        "expected >=1 adjusted bin, got {:?}", arch_ver.target_psd_adjusted_bins);
+    let bin_32 = arch_ver.target.frequencies.iter().position(|&f| (f - 32.0).abs() < 1e-9).unwrap();
+    // Verify original target cross-spectrum value is preserved in verification.target while inverse uses projected matrix.
+    assert!((arch_ver.target.values[bin_32][1][0] - Complex64::new(0.0, 2.5)).norm() < 1e-6);
+
+    // Export result JSON & plot preview.
+    let result_json = folder.path().join("mimo_result.json");
+    runtime.request(Request::Mimo(MimoRequest::SaveResult { path: result_json.clone() }));
+    let saved_json = idle_after(&runtime, arch_inv.revision);
+    assert!(saved_json.error.is_none(), "{:?}", saved_json.error);
+    let parsed_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&result_json).unwrap()).unwrap();
+    assert_eq!(parsed_json["direction"], "inverse");
+    assert!(parsed_json["verification"]["target_psd_adjusted_bins"].as_u64().unwrap() >= 1);
+
+    let plot_opts = PlotOptions {
+        mode: ResultMode::Psd,
+        scope: ResultScope::All,
+        display: MimoDisplay { quantity: Quantity::Original, highpass: None },
+    };
+    runtime.request(Request::PreviewMimo { expected: arch_eval.clone(), options: plot_opts });
+    let previewed = idle_after(&runtime, saved_json.revision);
+    assert!(previewed.error.is_none(), "{:?}", previewed.error);
+    assert_eq!(previewed.mimo_plot.as_ref().unwrap().curves.len(), 4);
+
+    // Save project, DELETE ALL source files, reopen offline, and confirm model/result/warning survive.
+    let project = folder.path().join("d1_mimo_offline.vnaproject");
+    runtime.request(Request::SaveProject { path: project.clone(), display: Default::default(), modal_draft: None });
+    let saved_proj = idle_after(&runtime, previewed.revision);
+    assert_eq!(saved_proj.status, "分析工程已保存", "{:?}", saved_proj.error);
+    for path in [&time_path, &archive_path, &model_file] {
+        std::fs::remove_file(path).unwrap();
+    }
+
+    let reopened = Runtime::start(vna_ui::Product::Analysis);
+    reopened.request(Request::Load { path: project });
+    let restored = idle_after(&reopened, 0);
+    assert_eq!(restored.status, "分析工程已恢复", "{:?}", restored.error);
+    assert_eq!(restored.mimo_model.as_ref().unwrap().input_names, ["BX", "BY"]);
+    let restored_eval = restored.mimo_result.as_ref().unwrap();
+    assert_eq!(restored_eval.archived_channels.as_deref(), Some(&["CH 1".to_string(), "CH 2".into()][..]));
+    assert!(restored_eval.verification.as_ref().unwrap().target_psd_adjusted_bins.unwrap() >= 1);
+}
+
+#[test]
+fn d2_modal_end_to_end_candidates_fit_delete_refit_exports_and_offline_reopen() {
+    use num_complex::Complex64;
+    use std::f64::consts::TAU;
+    use vna_core::modal::{
+        candidates::{Method as CandidateMethod, Request as CandidateRequest, Settings as CandidateSettings},
+        shape::{Camera, Shape},
+        Measurement, Request as ModalRequest, Settings as ModalSettings,
+    };
+    use vna_formats::{modal::ResponseQuantity, project::ModalDraft};
+
+    let folder = tempfile::tempdir().unwrap();
+    let freqs: Vec<f64> = (0..1000).map(|i| 0.5 + i as f64 * (39.5 / 999.0)).collect();
+    let truth = [(10.0_f64, 0.02_f64, 12.0_f64, [1.0, 0.5, -0.3]), (24.0, 0.035, 30.0, [1.0, -0.7, 0.8])];
+    let make_measurements = |coherence_val: f64, mass_warning: &str| -> Vec<Measurement> {
+        (0..3)
+            .map(|ch| {
+                let values = freqs
+                    .iter()
+                    .map(|&f| {
+                        let w = TAU * f;
+                        let mut h = Complex64::ZERO;
+                        for &(fn_hz, zeta, mass, shape) in &truth {
+                            let wn = TAU * fn_hz;
+                            let denom = Complex64::new(wn * wn - w * w, 2.0 * zeta * wn * w);
+                            h += Complex64::new(-w * w * shape[ch] / mass, 0.0) / denom;
+                        }
+                        Some(h)
+                    })
+                    .collect();
+                Measurement {
+                    label: format!("P{ch}-X"),
+                    file_name: "synthetic_2dof.vna".into(),
+                    force_key: "ai0".into(),
+                    response_key: format!("ai{}", ch + 1),
+                    point: format!("P{ch}"),
+                    axis: 0,
+                    coordinates: [ch as f64, 0.0, 0.0],
+                    frequency_hz: freqs.clone(),
+                    values,
+                    response_unit: "m/s^2".into(),
+                    force_unit: "N".into(),
+                    response_factor: 1.0,
+                    force_factor: 1.0,
+                    coherence: vec![Some(coherence_val); freqs.len()],
+                    force_axis: Some(0),
+                    mass_warning: mass_warning.into(),
+                }
+            })
+            .collect()
+    };
+
+    let qualified = make_measurements(0.99, "");
+    let settings = ModalSettings { maximum_order: 14, ..Default::default() };
+    let runtime = Runtime::start(vna_ui::Product::Analysis);
+
+    // 1. Candidate search (CMIF + Consensus).
+    let cand_req = CandidateRequest {
+        curves: qualified
+            .iter()
+            .map(|m| vna_core::modal::candidates::Curve {
+                label: m.label.clone(),
+                frequency_hz: m.frequency_hz.clone(),
+                values: m.values.clone(),
+            })
+            .collect(),
+        settings: CandidateSettings {
+            method: CandidateMethod::Consensus,
+            minimum_spacing_hz: 0.2,
+            band_width_hz: 32.0,
+            maximum_order: 16,
+            ..Default::default()
+        },
+    };
+    runtime.request(Request::ModalCandidates { request: cand_req.clone() });
+    let cand_snap = idle_after(&runtime, 0);
+    assert!(cand_snap.error.is_none(), "{:?}", cand_snap.error);
+    let cands = cand_snap.modal_candidates.as_ref().unwrap();
+    for &(fn_hz, _, _, _) in &truth {
+        assert!(
+            cands.candidates.iter().any(|c| (c.frequency_hz - fn_hz).abs() < 0.2),
+            "missing candidate near {fn_hz} Hz: {:?}",
+            cands.candidates
+        );
+    }
+    let cand_csv = folder.path().join("modal_candidates.csv");
+    runtime.request(Request::ExportModalCandidates { path: cand_csv.clone(), request: cand_req });
+    let after_cand_csv = idle_after(&runtime, cand_snap.revision);
+    assert!(after_cand_csv.error.is_none(), "{:?}", after_cand_csv.error);
+    assert!(std::fs::read_to_string(&cand_csv).unwrap().contains("modal_candidates_not_identified_modes"));
+
+    // 2. Formal identification on qualified 2-DOF sample: assert freq <= 0.2%, damping rel <= 5%, mass <= 2%.
+    let make_modal_req = || ModalRequest {
+        measurements: qualified.clone(),
+        driving_index: 0,
+        settings: settings.clone(),
+        selected_poles: None,
+    };
+    runtime.request(Request::Modal { request: make_modal_req() });
+    let id_snap = idle_after(&runtime, after_cand_csv.revision);
+    assert!(id_snap.error.is_none(), "{:?}", id_snap.error);
+    let result = id_snap.modal_result.as_ref().unwrap().clone();
+    assert_eq!(result.modes.len(), 2);
+    for (mode, &(fn_hz, zeta, mass, _)) in result.modes.iter().zip(&truth) {
+        assert!((mode.frequency_hz - fn_hz).abs() / fn_hz <= 0.002, "freq {}", mode.frequency_hz);
+        assert!((mode.damping_ratio - zeta).abs() / zeta <= 0.05, "damping {}", mode.damping_ratio);
+        let identified_mass = mode.mass_kg.expect("qualified mass");
+        assert!((identified_mass - mass).abs() / mass <= 0.02, "mass {identified_mass} vs {mass}");
+        assert_eq!(mode.status, "有效");
+    }
+
+    // 3. Local SDOF preview fit: no mass, display_only.
+    runtime.request(Request::ModalLocal { request: make_modal_req(), frequency: 10.0 });
+    let local_snap = idle_after(&runtime, id_snap.revision);
+    assert!(local_snap.error.is_none(), "{:?}", local_snap.error);
+    let local = local_snap.modal_local.as_ref().unwrap();
+    assert_eq!(local.normalization, "display_only");
+    assert!((local.frequency_hz - 10.0).abs() < 0.05);
+
+    // 4. Exports: modes CSV, complex reconstruction CSV, animated GIF (12 frames).
+    let modes_csv = folder.path().join("modal_modes.csv");
+    runtime.request(Request::SaveModalResult { path: modes_csv.clone() });
+    let s_csv = idle_after(&runtime, local_snap.revision);
+    assert!(s_csv.error.is_none(), "{:?}", s_csv.error);
+    let modes_text = std::fs::read_to_string(&modes_csv).unwrap();
+    assert!(modes_text.contains("driving_point_unity") && modes_text.lines().count() == 4);
+
+    let recon_csv = folder.path().join("modal_recon.csv");
+    runtime.request(Request::ExportModalReconstruction {
+        path: recon_csv.clone(),
+        channel: 0,
+        quantity: ResponseQuantity::Acceleration,
+        expected: result.clone(),
+    });
+    let s_recon = idle_after(&runtime, s_csv.revision);
+    assert!(s_recon.error.is_none(), "{:?}", s_recon.error);
+    let recon_text = std::fs::read_to_string(&recon_csv).unwrap();
+    assert!(recon_text.starts_with("frequency_hz,measured_real,measured_imag,reconstructed_real,reconstructed_imag,response_unit"));
+    assert_eq!(recon_text.lines().count(), freqs.len() + 1);
+
+    let shape = Shape::from_mode(s_recon.modal_input.as_deref().unwrap(), &result.modes[0], &[["P0".into(), "P1".into()], ["P1".into(), "P2".into()]]).unwrap();
+    let scene = vna_ui::ModalShapeScene {
+        camera: Camera::fit(&shape),
+        shape,
+        amplitude: 0.35,
+        original: true,
+        labels: false,
+    };
+    let gif_path = folder.path().join("modal_mode1.gif");
+    runtime.request(Request::ExportModalShape { path: gif_path.clone(), scene, phase: 0.0, gif_frames: Some(12) });
+    let s_gif = idle_after(&runtime, s_recon.revision);
+    assert!(s_gif.error.is_none(), "{:?}", s_gif.error);
+    let gif_bytes = std::fs::read(&gif_path).unwrap();
+    assert!(gif_bytes.starts_with(b"GIF89a") && gif_bytes.len() > 2048);
+
+    // 5. Mode deletion + refit (remove mode 0 -> only 24 Hz mode remains with valid reconstruction).
+    runtime.request(Request::RemoveModalModes {
+        request: make_modal_req(),
+        expected: result.clone(),
+        rows: vec![0],
+    });
+    let refitted = idle_after(&runtime, s_gif.revision);
+    assert!(refitted.error.is_none(), "{:?}", refitted.error);
+    let after_del = refitted.modal_result.as_ref().unwrap();
+    assert_eq!(after_del.modes.len(), 1);
+    assert!((after_del.modes[0].frequency_hz - 24.0).abs() / 24.0 <= 0.002);
+    assert!(after_del.reconstructed.is_some());
+
+    // 6. Save .vnamodal session & .vnaproject, then reopen offline and verify unqualified sample withholds mass.
+    let draft = ModalDraft {
+        measurements: qualified.clone(),
+        included: vec![true; 3],
+        driving: 0,
+        reference_axis: Some(0),
+        settings: settings.clone(),
+        lines: "P0\tP1\nP1\tP2".into(),
+        ..Default::default()
+    };
+    let session_path = folder.path().join("d2_session.vnamodal");
+    runtime.request(Request::SaveModalSession {
+        path: session_path.clone(),
+        draft: draft.clone(),
+        lines: vec![["P0".into(), "P1".into()], ["P1".into(), "P2".into()]],
+        source_paths: vec![],
+    });
+    let s_sess = idle_after(&runtime, refitted.revision);
+    assert!(s_sess.error.is_none(), "{:?}", s_sess.error);
+
+    let project_path = folder.path().join("d2_modal_offline.vnaproject");
+    runtime.request(Request::SaveProject {
+        path: project_path.clone(),
+        display: Default::default(),
+        modal_draft: Some(Arc::new(draft)),
+    });
+    let s_proj = idle_after(&runtime, s_sess.revision);
+    assert_eq!(s_proj.status, "分析工程已保存", "{:?}", s_proj.error);
+
+    let reopened = Runtime::start(vna_ui::Product::Analysis);
+    reopened.request(Request::Load { path: project_path });
+    let restored = idle_after(&reopened, 0);
+    assert_eq!(restored.status, "分析工程已恢复", "{:?}", restored.error);
+    assert_eq!(restored.modal_result.as_ref().unwrap().modes.len(), 1);
+    assert!(restored.project_modal_draft.is_some());
+
+    // Unqualified sample (low coherence + Hann edge impact warning) must withhold mass while still identifying frequency.
+    let unqualified = make_measurements(0.45, "锤击加窗幅值风险");
+    reopened.request(Request::Modal {
+        request: ModalRequest { measurements: unqualified, driving_index: 0, settings, selected_poles: None },
+    });
+    let unq_snap = idle_after(&reopened, restored.revision);
+    assert!(unq_snap.error.is_none(), "{:?}", unq_snap.error);
+    let unq_res = unq_snap.modal_result.as_ref().unwrap();
+    assert!(!unq_res.modes.is_empty());
+    assert!(unq_res.modes.iter().all(|m| m.mass_kg.is_none() && m.status.contains("幅值风险")));
+}
+
+#[test]
+fn c4_mixed_field_formats_workflow_refresh_cancel_calibration_coherence_export_and_offline_reopen() {
+    use vna_core::{
+        curves::{DerivationOptions, Direction as CurveDir},
+        workspace::{BatchDerivation, DerivationTarget, PsdResult},
+    };
+    use vna_formats::{
+        external_import::{self, Options as ImportOptions},
+        sdm::Sampling as SdmSampling,
+        tables::{self, Cell, Table},
+    };
+
+    let folder = tempfile::tempdir().unwrap();
+
+    // 1. IDE trace file
+    let ide_path = folder.path().join("field_ide.txt");
+    let mut ide_text = String::from("Sample frequency: 2048\nUndersample: 2\nSignal num: 2\nBuffer length: 128\nForce[N];INPXPROX[um]\n");
+    for i in 0..128 {
+        ide_text.push_str(&format!("{:.6} {:.6}\n", (i as f64 * 0.2).sin(), (i as f64 * 0.1).cos()));
+    }
+    std::fs::write(&ide_path, &ide_text).unwrap();
+
+    // 2. Binary SDM fixture (SI_1.0 / EI_1.0 / CB_1.0 / \x02SB)
+    let sdm_path = folder.path().join("field_mobility.sdm");
+    let sdm_samples = 64usize;
+    let mut sdm_bytes = Vec::new();
+    sdm_bytes.extend_from_slice(b"\x02CI");
+    for (idx, tag) in [b"IDE".as_slice(), b"Test", b"Demo"].into_iter().enumerate() {
+        sdm_bytes.push(tag.len() as u8);
+        sdm_bytes.extend_from_slice(tag);
+        if idx == 0 { sdm_bytes.extend_from_slice(&0u32.to_le_bytes()); }
+    }
+    sdm_bytes.extend_from_slice(&1280u32.to_le_bytes()); // sample_frequency = 1280
+    sdm_bytes.extend_from_slice(b"SI_1.0");
+    sdm_bytes.extend_from_slice(&1u32.to_le_bytes());
+    sdm_bytes.extend_from_slice(&(sdm_samples as u32).to_le_bytes());
+    sdm_bytes.extend_from_slice(&[0u8; 4]);
+    sdm_bytes.extend_from_slice(&2u32.to_le_bytes()); // update_rate = 2 -> effective 640 Hz, df = 10 Hz
+    sdm_bytes.extend_from_slice(b"EI_1.0");
+    sdm_bytes.extend_from_slice(&[0u8; 64]);
+    sdm_bytes.extend_from_slice(&10.0_f64.to_le_bytes()); // header_df = 10 Hz
+    // CB_1.0 block with 4 records: input fft, output fft, transfer, coherence (each sdm_samples doubles = 32 complex pairs).
+    let write_cb = |buf: &mut Vec<u8>, records: &[(&str, Vec<f64>)]| {
+        buf.extend_from_slice(b"CB_1.0");
+        buf.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        for (name, vals) in records {
+            buf.push(name.len() as u8);
+            buf.extend_from_slice(name.as_bytes());
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 16]);
+            for &v in vals { buf.extend_from_slice(&v.to_le_bytes()); }
+        }
+    };
+    let mut tr = Vec::with_capacity(sdm_samples);
+    let mut coh = Vec::with_capacity(sdm_samples);
+    let mut spec = Vec::with_capacity(sdm_samples);
+    for _ in 0..sdm_samples / 2 {
+        tr.extend_from_slice(&[2.0, 0.5]);
+        coh.extend_from_slice(&[0.95, 0.0]);
+        spec.extend_from_slice(&[1.0, 0.0]);
+    }
+    write_cb(&mut sdm_bytes, &[("IN_SPEC", spec.clone()), ("OUT_SPEC", spec.clone())]);
+    write_cb(&mut sdm_bytes, &[("TRANSFER", tr), ("COHERENCE", coh)]);
+    write_cb(&mut sdm_bytes, &[("AUTO_IN", spec.clone()), ("AUTO_OUT", spec)]);
+    sdm_bytes.extend_from_slice(b"\x02SB");
+    sdm_bytes.extend_from_slice(&2u32.to_le_bytes());
+    sdm_bytes.extend_from_slice(&(sdm_samples as u32).to_le_bytes());
+    sdm_bytes.extend_from_slice(&0u32.to_le_bytes());
+    for ch in 0..2 {
+        sdm_bytes.extend_from_slice(&[0u8; 16]);
+        for i in 0..sdm_samples {
+            let v = ((i as f64 + ch as f64) * 0.25).sin();
+            sdm_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    std::fs::write(&sdm_path, &sdm_bytes).unwrap();
+
+    // 3. HAC trace & HAC transfer
+    let hac_trace_path = folder.path().join("field_hac_trace.csv");
+    std::fs::write(
+        &hac_trace_path,
+        "Period(ms),10\ntime,位移1[um],速度1[um/s]\n2026-11-18 09:00:00.000,1,2\n2026-11-18 09:00:00.010,3,4\n2026-11-18 09:00:00.020,5,6\n2026-11-18 09:00:00.030,7,8\n",
+    ).unwrap();
+    let hac_tf_path = folder.path().join("field_hac_tf.csv");
+    std::fs::write(
+        &hac_tf_path,
+        "Sample Frequency: 1000\nData:\nIn,Out,Frequency,Magnitude Response,Phase Response,Coherence\n0.1,0.2,10,6.0206,0,0.92\n0.2,0.4,20,6.0206,-15,0.94\n0.3,0.6,30,6.0206,-30,0.96\n",
+    ).unwrap();
+
+    // 4. Cangfu (.dat + Trace.rpt index)
+    let cf_dat = folder.path().join("Pos_1.dat");
+    std::fs::write(
+        &cf_dat,
+        "Graphic_Viewer  LS_X[um] LS_Y[um]\n20240429_142011\nSample rate: 100\n2\n4\nLS_X\n[um]\nLS_Y\n[um]\n0\t1.0\t2.0\n1\t1.5\t2.5\n2\t2.0\t3.0\n3\t2.5\t3.5\n",
+    ).unwrap();
+    let cf_rpt = folder.path().join("Trace.rpt");
+    std::fs::write(&cf_rpt, "Trace data file\n./Pos_1.dat;\n").unwrap();
+
+    // 5. IVHF & IVHS paired transfer files + IVSA feedforward signal
+    let ivhf_path = folder.path().join("IVHF_field.dat");
+    let ivhs_path = folder.path().join("IVHS_field.dat");
+    let mut ivh_text = String::from("Update Rate: 5\nSamples: 32\nAverage: 2\nX_in[V];X_out[V]\n");
+    for i in 0..64 {
+        let x = (i as f64 * 0.37).sin() + 0.2 * (i as f64 * 0.11).cos();
+        let y = 1.5 * x;
+        ivh_text.push_str(&format!("{x:.6};{y:.6}\n"));
+    }
+    std::fs::write(&ivhf_path, &ivh_text).unwrap();
+    std::fs::write(&ivhs_path, &ivh_text).unwrap();
+
+    let ivsa_path = folder.path().join("IVSA_SFF_field.dat");
+    std::fs::write(
+        &ivsa_path,
+        "Feedforward signal test\nUpdate: 5\nSamples: 3\nX_ACC[um/s^2]\tY_ACC[um/s^2]\tZ_ACC[um/s^2]\tDrive[V]\n1\t2\t3\t4\n5\t6\t7\t8\n9\t10\t11\t12\n",
+    ).unwrap();
+
+    // 6. Floor ASCII: EU power spectrum + H transfer paired with companion C coherence
+    let eu_path = folder.path().join("EUxysv00014 - field.txt");
+    std::fs::write(
+        &eu_path,
+        "Data written for 1 signals in a group signal\nChannel Names\tFloorZ\n0-Z\n\nFrequency\tMag\n\nUnits:\nHz\tg\n10\t0.02\n20\t0.04\n30\t0.03\n",
+    ).unwrap();
+    let h_path = folder.path().join("Hxysv00014 - field.txt");
+    let c_path = folder.path().join("Cxysv00014 - field.txt");
+    std::fs::write(
+        &h_path,
+        "Data written for 1 signals in a group signal\nRef Chan:Resp Chan\t0-Z:0-Z\nChannel Names\tI1 : I2\nChannel Comments\t\n\n\tH1, 2\nFrequency\tMag\tPhase\n\tRatio\n\nUnits:\nHz\tg / g\t\n10\t2.0\t0\n20\t2.0\t-30\n30\t2.0\t-60\n",
+    ).unwrap();
+    std::fs::write(
+        &c_path,
+        "Data written for 1 signals in a group signal\nRef Chan:Resp Chan\t0-Z:0-Z\nChannel Names\tI1 : I2\nChannel Comments\t\n\n\tC1, 2\nFrequency\tMag\n\tRatio\n\nUnits:\nHz\t\n10\t0.8\n20\t0.8\n30\t0.8\n",
+    ).unwrap();
+
+    // 7. Sensor log + Historical multi-sheet Excel workbook
+    let log_path = folder.path().join("field_sensor.dat");
+    std::fs::write(
+        &log_path,
+        "Time SN_PS_H1(um) SN_PS_H2(um)\n2026-11-18 09:00:00 10 100\n2026-11-18 09:00:01 20 200\n2026-11-18 09:00:02 30 300\n",
+    ).unwrap();
+    let wb_path = folder.path().join("field_history.xlsx");
+    let psd_sheet = Table {
+        name: "历史PSD".into(),
+        headers: vec!["frequency_hz".into(), "基底[g^2/Hz]".into()],
+        rows: vec![
+            vec![Cell::Number(10.), Cell::Number(1.0)],
+            vec![Cell::Number(20.), Cell::Number(2.0)],
+            vec![Cell::Number(30.), Cell::Number(4.0)],
+        ],
+        metadata: Default::default(),
+    };
+    tables::write_workbook(&wb_path, &[psd_sheet]).unwrap();
+
+    // Verify cooperative pre-cancellation boundary across parser families before loading into project.
+    let cancelled = AtomicBool::new(true);
+    for path in [&ide_path, &sdm_path, &hac_trace_path, &cf_rpt, &ivhf_path, &h_path, &log_path, &wb_path] {
+        assert!(
+            external_import::load(path, &ImportOptions::default(), &cancelled).is_err(),
+            "expected pre-cancelled load error for {}",
+            path.display()
+        );
+    }
+
+    // Load ALL 8 format families into ONE project.
+    let runtime = Runtime::start(vna_ui::Product::Analysis);
+    let mut rev = 0u64;
+    for path in [
+        &ide_path,
+        &sdm_path,
+        &hac_trace_path,
+        &hac_tf_path,
+        &cf_rpt,
+        &ivhf_path,
+        &ivhs_path,
+        &ivsa_path,
+        &eu_path,
+        &h_path,
+        &log_path,
+    ] {
+        runtime.request(Request::Load { path: path.clone() });
+        let snap = idle_after(&runtime, rev);
+        assert!(snap.error.is_none(), "load failed for {}: {:?}", path.display(), snap.error);
+        rev = snap.revision;
+    }
+    runtime.request(Request::Import {
+        path: wb_path.clone(),
+        options: ImportOptions { kind: external_import::Kind::Psd, sheet: Some("历史PSD".into()), ..Default::default() },
+    });
+    let loaded = idle_after(&runtime, rev);
+    assert!(loaded.error.is_none(), "{:?}", loaded.error);
+    assert!(loaded.datasets.len() >= 6, "datasets={}", loaded.datasets.len());
+    assert!(loaded.tables.len() >= 4, "tables={}", loaded.tables.len());
+    assert_eq!(loaded.workspace.log_sources.len(), 1);
+
+    // Calibration edit on IDE + SDM sampling adjustment.
+    let ide_id = loaded.datasets.iter().find(|d| d.source == ide_path).unwrap().id;
+    let sdm_id = loaded.datasets.iter().find(|d| d.source == sdm_path).unwrap().id;
+    runtime.request(Request::ApplyIdeFactors { ids: vec![ide_id], factors: [Some(2.5), None, None, None] });
+    let cal_ide = idle_after(&runtime, loaded.revision);
+    assert!(cal_ide.error.is_none(), "{:?}", cal_ide.error);
+    runtime.request(Request::AdjustSdm { id: sdm_id, sampling: SdmSampling { sample_frequency_hz: 2560.0, update_rate: 4 } });
+    let cal_sdm = idle_after(&runtime, cal_ide.revision);
+    assert!(cal_sdm.error.is_none(), "{:?}", cal_sdm.error);
+
+    // Coherence pairing check: Hxysv00014 auto-paired with Cxysv00014 -> run coherence-corrected workspace derivation on workbook PSD.
+    let h_curve = cal_sdm.workspace.curves.iter().find(|c| {
+        c.trace == TraceKind::Frf && c.provenance.source_files.iter().any(|s| s.contains("Hxysv00014"))
+    }).expect("floor H transfer curve");
+    let c_curve = cal_sdm.workspace.curves.iter().find(|c| {
+        c.trace == TraceKind::Coherence && c.provenance.source_files.iter().any(|s| s.contains("Cxysv00014"))
+    }).expect("companion C coherence curve");
+    let wb_psd = cal_sdm.workspace.curves.iter().find(|c| {
+        c.trace == TraceKind::Psd && c.provenance.source_files.iter().any(|s| s.contains("field_history.xlsx"))
+    }).expect("workbook PSD curve");
+    let batch = BatchDerivation {
+        targets: vec![DerivationTarget::Curve(wb_psd.id)],
+        transfer: h_curve.id,
+        name_template: "相干配对换算".into(),
+        output_unit: "g^2/Hz".into(),
+        trace: TraceKind::Psd,
+        result: PsdResult::Psd,
+        options: DerivationOptions {
+            direction: CurveDir::BaseToTop,
+            regularization_floor: 0.0,
+            coherence: Some(c_curve.data.as_real().unwrap()),
+            coherence_floor: 1e-6,
+            automatic_coherence: true,
+            ..Default::default()
+        },
+        coherence_id: Some(c_curve.id),
+    };
+    runtime.request(Request::Workspace(WorkspaceRequest::RunBatch(batch)));
+    let derived = idle_after(&runtime, cal_sdm.revision);
+    assert!(derived.error.is_none(), "{:?}", derived.error);
+    let out_curve = derived.workspace.curves.iter().find(|c| c.name == "相干配对换算").unwrap();
+    // BaseToTop with |H|=2 and coherence=0.8 -> PSD_out = PSD_in * |H|^2 / coherence = 1 * 4 / 0.8 = 5.0 at 10 Hz.
+    let out_y = out_curve.data.as_real().unwrap().y;
+    assert!((out_y[0] - 5.0).abs() < 1e-9, "got {:?}", out_y);
+
+    // Refresh after appending a row to the sensor log.
+    std::fs::write(
+        &log_path,
+        "Time SN_PS_H1(um) SN_PS_H2(um)\n2026-11-18 09:00:00 10 100\n2026-11-18 09:00:01 20 200\n2026-11-18 09:00:02 30 300\n2026-11-18 09:00:03 40 400\n",
+    ).unwrap();
+    runtime.request(Request::RefreshDataSources);
+    let refreshed = idle_after(&runtime, derived.revision);
+    assert!(refreshed.error.is_none(), "{:?}", refreshed.error);
+    let log_src = refreshed.workspace.log_sources.values().next().unwrap();
+    assert_eq!(log_src.rows, 4);
+
+    // Export derived curve CSV + workbook.
+    let exported_csv = folder.path().join("c4_derived.csv");
+    runtime.request(Request::Workspace(WorkspaceRequest::ExportCurve { id: out_curve.id, path: exported_csv.clone() }));
+    let after_exp = idle_after(&runtime, refreshed.revision);
+    assert!(after_exp.error.is_none(), "{:?}", after_exp.error);
+    assert!(std::fs::read_to_string(&exported_csv).unwrap().contains("相干配对换算"));
+
+    // Save project, DELETE ALL source files, reopen offline, and verify full integrity!
+    let project_path = folder.path().join("c4_mixed_offline.vnaproject");
+    runtime.request(Request::SaveProject { path: project_path.clone(), display: Default::default(), modal_draft: None });
+    let saved = idle_after(&runtime, after_exp.revision);
+    assert_eq!(saved.status, "分析工程已保存", "{:?}", saved.error);
+    for path in [
+        &ide_path, &sdm_path, &hac_trace_path, &hac_tf_path, &cf_dat, &cf_rpt,
+        &ivhf_path, &ivhs_path, &ivsa_path, &eu_path, &h_path, &c_path, &log_path, &wb_path,
+    ] {
+        std::fs::remove_file(path).unwrap();
+    }
+
+    let reopened = Runtime::start(vna_ui::Product::Analysis);
+    reopened.request(Request::Load { path: project_path });
+    let restored = idle_after(&reopened, 0);
+    assert_eq!(restored.status, "分析工程已恢复", "{:?}", restored.error);
+    assert_eq!(restored.datasets.len(), refreshed.datasets.len());
+    assert_eq!(restored.tables.len(), refreshed.tables.len());
+    assert_eq!(restored.workspace.log_sources.len(), 1);
+    assert_eq!(restored.workspace.log_sources.values().next().unwrap().rows, 4);
+    assert!(restored.workspace.curves.iter().any(|c| c.name == "相干配对换算"));
 }

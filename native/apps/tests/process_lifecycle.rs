@@ -82,7 +82,7 @@ fn exercise_host(executable: &str) {
 
 #[test]
 fn both_windowed_executables_support_isolated_host_and_repeated_stop() {
-    exercise_host(env!("CARGO_BIN_EXE_PythonVNATest"));
+    exercise_host(env!("CARGO_BIN_EXE_VNATest"));
     exercise_host(env!("CARGO_BIN_EXE_VIanalysis"));
 }
 
@@ -90,7 +90,7 @@ fn both_windowed_executables_support_isolated_host_and_repeated_stop() {
 fn smoke_closes_window_and_exits_process_after_simulated_average() {
     let directory = tempfile::tempdir().unwrap();
     for (name, executable) in [
-        ("test", env!("CARGO_BIN_EXE_PythonVNATest")),
+        ("test", env!("CARGO_BIN_EXE_VNATest")),
         ("analysis", env!("CARGO_BIN_EXE_VIanalysis")),
     ] {
         let report = directory.path().join(format!("{name}.json"));
@@ -161,15 +161,19 @@ fn analysis_main_window_accepts_project_from_inherited_pipe_without_source_files
 fn acquisition_window_restores_user_defaults_without_opening_a_device() {
     use vna_ui::acquisition_defaults::{self, Settings};
     use windows_sys::Win32::{Foundation::{BOOL, HWND, LPARAM}, UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE, WM_COMMAND,
+        EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE, WM_COMMAND,
     }};
     unsafe extern "system" fn find_owned_window(hwnd: HWND, context: LPARAM) -> BOOL {
         let target = &mut *(context as *mut (u32, HWND));
         let mut owner = 0;
         GetWindowThreadProcessId(hwnd, &mut owner);
         if owner == target.0 && IsWindowVisible(hwnd) != 0 {
-            target.1 = hwnd;
-            return 0;
+            let mut class_buf = [0u16; 64];
+            let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) as usize;
+            if String::from_utf16_lossy(&class_buf[..len]) == "PythonVNANativeWindow" {
+                target.1 = hwnd;
+                return 0;
+            }
         }
         1
     }
@@ -213,9 +217,11 @@ fn acquisition_window_restores_user_defaults_without_opening_a_device() {
     let hwnd = target.1;
     assert_ne!(hwnd, 0);
     assert_ne!(unsafe { PostMessageW(hwnd, WM_COMMAND, 103, 0) }, 0);
-    std::thread::sleep(Duration::from_millis(500));
+    let _ = wait_report(&|report| report["samples_received"].as_u64().unwrap_or(0) > 0);
     assert_ne!(unsafe { PostMessageW(hwnd, WM_COMMAND, 106, 0) }, 0);
-    std::thread::sleep(Duration::from_millis(350));
+    let _ = wait_report(&|report| {
+        report["status"] == "已停止" && report["running"] == false && report["busy"] == false
+    });
     assert_ne!(unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) }, 0);
     wait_for_exit(&mut process);
     let captured: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();

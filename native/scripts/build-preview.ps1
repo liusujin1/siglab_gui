@@ -1,12 +1,37 @@
 param(
     [string]$OutputDirectory = '',
     [string]$ToolDirectory = '',
+    [uri]$UpdateManifestUrl,
     [switch]$SkipTests,
     [switch]$SkipWindowSmoke
 )
 $ErrorActionPreference = 'Stop'
 $nativeRoot = Split-Path -Parent $PSScriptRoot
 $repository = Split-Path -Parent $nativeRoot
+
+function Assert-NewOutput([string]$Directory) {
+    foreach ($path in @($Directory, "$Directory.zip", "$Directory.7z")) {
+        if (Test-Path -LiteralPath $path) {
+            throw "Build output already exists: $path. Choose a new -OutputDirectory."
+        }
+    }
+}
+
+function Assert-ArchiveFiles([string]$Extracted, $Expected) {
+    $extractedFiles = @(Get-ChildItem -LiteralPath $Extracted -Recurse -File -Force)
+    if ($extractedFiles.Count -ne $Expected.Count) {
+        throw "Unexpected file count in $Extracted."
+    }
+    foreach ($entry in $Expected) {
+        $path = Join-Path $Extracted $entry.name
+        $file = Get-Item -LiteralPath $path
+        if ($file.Length -ne $entry.bytes -or
+            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $entry.sha256) {
+            throw "Archive validation failed for $($entry.name) in $Extracted."
+        }
+    }
+}
+
 if (-not $ToolDirectory) {
     $localTools = Join-Path $repository 'build\rust-demo-tools'
     $mainRoot = Split-Path -Parent (& git -C $repository rev-parse --path-format=absolute --git-common-dir)
@@ -26,55 +51,57 @@ $version = ([regex]::Match([IO.File]::ReadAllText((Join-Path $nativeRoot 'Cargo.
     '(?m)^version = "([^"]+)"')).Groups[1].Value
 if (-not $version) { throw 'Cannot read native workspace version.' }
 if (-not $OutputDirectory) {
-    $OutputDirectory = Join-Path $repository "dist\PythonVNA_Native_Extended_Preview_v$version"
+    $distRoot = if ($env:T3_BUILD_CACHE) { Join-Path $env:T3_BUILD_CACHE 'dist\vna' }
+        else { Join-Path $repository 'dist' }
+    $suffix = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $OutputDirectory = Join-Path $distRoot "VNA_Native_v${version}_candidate_$suffix"
 }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
-if ((Split-Path -Leaf $OutputDirectory) -notlike 'PythonVNA_Native_Extended_Preview_v*') {
-    throw 'Use a PythonVNA_Native_Extended_Preview_v* directory separate from existing releases.'
+$leafName = Split-Path -Leaf $OutputDirectory
+if ($leafName -notlike 'VNA_Native_*' -and $leafName -notlike 'PythonVNA_Native_Extended_Preview_v*') {
+    throw 'Use a VNA_Native_* or PythonVNA_Native_Extended_Preview_v* directory separate from existing releases.'
 }
-$evidence = Join-Path $nativeRoot ('target\candidate-verification\' + [Guid]::NewGuid().ToString('N'))
+Assert-NewOutput $OutputDirectory
+$outputParent = Split-Path -Parent $OutputDirectory
+$staging = Join-Path $outputParent ('.vna-build-' + [Guid]::NewGuid().ToString('N'))
+$packageDirectory = Join-Path $staging 'package'
+$buildRoot = if ($env:VNA_NATIVE_BUILD_ROOT) {
+    [IO.Path]::GetFullPath($env:VNA_NATIVE_BUILD_ROOT)
+} else { $nativeRoot }
+$buildTarget = if ($env:VNA_NATIVE_BUILD_ROOT) { $buildRoot } else { Join-Path $nativeRoot 'target' }
+$evidence = Join-Path $buildTarget ('candidate-verification\' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $evidence -Force | Out-Null
 Write-Host "Candidate verification: $evidence"
 $testLog = Join-Path $evidence 'cargo-test.log'
+$previousNotices = $env:VNA_THIRD_PARTY_NOTICES
+$previousUpdateManifestUrl = $env:VNA_BUILD_UPDATE_MANIFEST_URL
 Push-Location $nativeRoot
 try {
+    if ($UpdateManifestUrl -and (-not $UpdateManifestUrl.IsAbsoluteUri -or
+        $UpdateManifestUrl.Scheme -notin @('http', 'https'))) {
+        throw 'UpdateManifestUrl must be an absolute HTTP or HTTPS URL.'
+    }
+    $env:VNA_BUILD_UPDATE_MANIFEST_URL = if ($UpdateManifestUrl) { $UpdateManifestUrl.AbsoluteUri }
+    $env:VNA_THIRD_PARTY_NOTICES = $null
     & (Join-Path $PSScriptRoot 'build-format-deps.ps1')
     if (-not $SkipTests) {
+        & $cargo +1.77.2 build --locked -p vna-app-runtime --target x86_64-pc-windows-msvc
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to build vna_app.dll for workspace tests.' }
         & $cargo +1.77.2 test --locked --workspace --target x86_64-pc-windows-msvc |
             Tee-Object -FilePath $testLog
         if ($LASTEXITCODE -ne 0) { throw "Rust tests failed. See $testLog" }
     }
-    & $cargo +1.77.2 build --locked --release --workspace --target x86_64-pc-windows-msvc
-    if ($LASTEXITCODE -ne 0) { throw 'Rust release build failed.' }
     $metadataJson = & $cargo +1.77.2 metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read Cargo build directory and license metadata.' }
     $metadata = ($metadataJson | Out-String) | ConvertFrom-Json
     $cargoTarget = [IO.Path]::GetFullPath([string]$metadata.target_directory)
     Write-Host "Cargo target: $cargoTarget"
-    New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
-    foreach ($name in @('PythonVNATest.exe', 'VIanalysis.exe', 'vna-native-check.exe')) {
-        Copy-Item -LiteralPath (Join-Path $cargoTarget "x86_64-pc-windows-msvc\release\$name") -Destination $OutputDirectory -Force
-    }
-    Copy-Item -LiteralPath (Join-Path $nativeRoot 'target\format-bridge\Release\vna_formats.dll') -Destination $OutputDirectory -Force
-    Copy-Item -LiteralPath (Join-Path $nativeRoot 'README.md') -Destination $OutputDirectory -Force
-    $previewDocs = Join-Path $OutputDirectory 'docs'
-    New-Item -ItemType Directory -Path $previewDocs -Force | Out-Null
-    foreach ($name in @('migration-roadmap.md', 'offline-development.md', 'validation-usb2404-2026-11-20.md',
-        'validation-ni-usb4431-2026-11-20.md',
-        'stage-d-preview-checklist.md')) {
-        Copy-Item -LiteralPath (Join-Path $nativeRoot "docs\$name") -Destination $previewDocs -Force
-    }
-    New-Item -ItemType Directory -Path (Join-Path $OutputDirectory 'profiles') -Force | Out-Null
-    Copy-Item -LiteralPath (Join-Path $repository 'profiles\USB2404_DASP_modes.json') -Destination (Join-Path $OutputDirectory 'profiles') -Force
-    & (Join-Path $OutputDirectory 'vna-native-check.exe') --make-impact-demo (Join-Path $OutputDirectory 'examples') --no-dialog
-    if ($LASTEXITCODE -ne 0) { throw 'Native acquisition example generation failed.' }
-
     $notices = New-Object Text.StringBuilder
     [void]$notices.AppendLine('PythonVNA Rust preview - third-party licenses')
     [void]$notices.AppendLine("`r`n===== NumPy SeedSequence and PCG64 [MIT] =====")
     [void]$notices.AppendLine([IO.File]::ReadAllText((Join-Path $nativeRoot 'third-party\notices\numpy-pcg64.txt')))
     [void]$notices.AppendLine([IO.File]::ReadAllText((Join-Path $nativeRoot 'third-party\notices\numpy-ziggurat.txt')))
-    foreach ($package in ($metadata.packages | Where-Object source | Sort-Object name,version)) {
+    foreach ($package in ($metadata.packages | Where-Object { $_.source -or $_.name -eq 'ab_glyph' } | Sort-Object name,version)) {
         [void]$notices.AppendLine("`r`n===== $($package.name) $($package.version) [$($package.license)] =====")
         $licenses = @(Get-ChildItem -LiteralPath (Split-Path -Parent $package.manifest_path) -File |
             Where-Object Name -Match '^(LICENSE|COPYING|COPYRIGHT)')
@@ -96,7 +123,7 @@ try {
     }
     foreach ($entry in @('zlib\LICENSE', 'hdf5\COPYING', 'hdf5\COPYING_LBNL_HDF5', 'matio\COPYING')) {
         [void]$notices.AppendLine("`r`n===== $entry =====")
-        [void]$notices.AppendLine([IO.File]::ReadAllText((Join-Path $nativeRoot "vendor-build\$entry")))
+        [void]$notices.AppendLine([IO.File]::ReadAllText((Join-Path $buildRoot "vendor-build\$entry")))
     }
     $rustc = if ($ToolDirectory) { Join-Path $env:CARGO_HOME 'bin\rustc.exe' } else { (Get-Command rustc).Source }
     $sysroot = & $rustc +1.77.2 --print sysroot
@@ -106,16 +133,42 @@ try {
         [void]$notices.AppendLine([IO.File]::ReadAllText((Join-Path $sysroot "share\doc\rust\$name")))
     }
     $utf8 = New-Object Text.UTF8Encoding($false)
-    [IO.File]::WriteAllText((Join-Path $OutputDirectory 'THIRD_PARTY_NOTICES.txt'), $notices.ToString(), $utf8)
-    & (Join-Path $PSScriptRoot 'verify-preview.ps1') -PreviewDirectory $OutputDirectory `
-        -ReportRoot $evidence -SkipWindowSmoke:$SkipWindowSmoke
-    $runtimeInputs = @(Get-Item -LiteralPath (Join-Path $nativeRoot 'target\format-bridge\Release\vna_formats.dll'),
+    $noticesPath = Join-Path $evidence 'THIRD_PARTY_NOTICES.txt'
+    [IO.File]::WriteAllText($noticesPath, $notices.ToString(), $utf8)
+    $noticesHash = (Get-FileHash -LiteralPath $noticesPath -Algorithm SHA256).Hash
+    if ($previousNotices -and (Test-Path -LiteralPath $previousNotices -PathType Leaf) -and
+        (Get-FileHash -LiteralPath $previousNotices -Algorithm SHA256).Hash -eq $noticesHash) {
+        $env:VNA_THIRD_PARTY_NOTICES = [IO.Path]::GetFullPath($previousNotices)
+    } else {
+        $noticesCache = Join-Path $buildTarget 'notice-inputs'
+        New-Item -ItemType Directory -Path $noticesCache -Force | Out-Null
+        $env:VNA_THIRD_PARTY_NOTICES = Join-Path $noticesCache "$noticesHash.txt"
+        if (-not (Test-Path -LiteralPath $env:VNA_THIRD_PARTY_NOTICES)) {
+            Copy-Item -LiteralPath $noticesPath -Destination $env:VNA_THIRD_PARTY_NOTICES
+        }
+    }
+    & $cargo +1.77.2 build --locked --release --workspace --target x86_64-pc-windows-msvc
+    if ($LASTEXITCODE -ne 0) { throw 'Rust release build failed.' }
+    New-Item -ItemType Directory -Path $packageDirectory -Force | Out-Null
+    foreach ($name in @('VNATest.exe', 'VIanalysis.exe', 'VNAUpdater.exe', 'vna_app.dll')) {
+        Copy-Item -LiteralPath (Join-Path $cargoTarget "x86_64-pc-windows-msvc\release\$name") -Destination $packageDirectory
+    }
+    $runtime = $utf8.GetString([IO.File]::ReadAllBytes((Join-Path $packageDirectory 'vna_app.dll')))
+    if ($runtime.IndexOf($notices.ToString(), [StringComparison]::Ordinal) -lt 0) {
+        throw 'Third-party notices are missing from vna_app.dll.'
+    }
+    $checkerExe = Join-Path $cargoTarget 'x86_64-pc-windows-msvc\release\vna-native-check.exe'
+    $examplesDir = Join-Path $evidence 'examples'
+    & $checkerExe --make-impact-demo $examplesDir --no-dialog
+    if ($LASTEXITCODE -ne 0) { throw 'Native acquisition example generation failed.' }
+    & (Join-Path $PSScriptRoot 'verify-preview.ps1') -PreviewDirectory $packageDirectory `
+        -CheckerPath $checkerExe -ReportRoot $evidence -ExamplesDirectory $examplesDir -SkipWindowSmoke:$SkipWindowSmoke
+    $runtimeInputs = @(Get-Item -LiteralPath (Join-Path $buildTarget 'format-bridge\Release\vna_formats_static.lib'),
         (Join-Path $repository 'profiles\USB2404_DASP_modes.json') | ForEach-Object {
             [ordered]@{name=$_.Name; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
         })
-    $files = @(Get-ChildItem -LiteralPath $OutputDirectory -File -Recurse |
-        Where-Object Name -ne 'preview-build.json' | ForEach-Object {
-            [ordered]@{name=$_.FullName.Substring($OutputDirectory.Length+1).Replace('\','/');
+    $files = @(Get-ChildItem -LiteralPath $packageDirectory -File -Recurse | ForEach-Object {
+            [ordered]@{name=$_.FullName.Substring($packageDirectory.Length+1).Replace('\','/');
                 bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
         })
     $dirtySources = @(& git -C $repository status --porcelain -- native build_native_preview.bat).Count -gt 0
@@ -127,7 +180,7 @@ try {
                 sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
         })
     $manifest = [ordered]@{
-        channel='native-extended-preview'; version=$version; python_baseline='3.2.41'
+        channel='stable'; version=$version; python_baseline='3.2.41'
         frontend='egui'
         git_head=(& git -C $repository rev-parse HEAD); git_branch=(& git -C $repository branch --show-current)
         includes_uncommitted_sources=$dirtySources; rust_toolchain='1.77.2'
@@ -140,25 +193,60 @@ try {
             (Get-FileHash -LiteralPath $testLog -Algorithm SHA256).Hash
         })
         cargo_lock_sha256=(Get-FileHash -LiteralPath (Join-Path $nativeRoot 'Cargo.lock') -Algorithm SHA256).Hash
+        third_party_notices_sha256=$noticesHash
+        update_manifest_url=$env:VNA_BUILD_UPDATE_MANIFEST_URL
         runtime_inputs=$runtimeInputs
         source_files=$sourceFiles
         files=$files
     }
-    [IO.File]::WriteAllText((Join-Path $OutputDirectory 'preview-build.json'), ($manifest | ConvertTo-Json -Depth 8), $utf8)
+    [IO.File]::WriteAllText((Join-Path $evidence 'preview-build.json'), ($manifest | ConvertTo-Json -Depth 8), $utf8)
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = "$OutputDirectory.zip"
-    if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
-    [IO.Compression.ZipFile]::CreateFromDirectory($OutputDirectory, $archive)
-    if ((Get-Item -LiteralPath $archive).Length -gt 49000000) { throw 'LAN ZIP exceeds 49,000,000 bytes.' }
+    $stagedZip = Join-Path $staging 'package.zip'
+    [IO.Compression.ZipFile]::CreateFromDirectory($packageDirectory, $stagedZip)
+    if ((Get-Item -LiteralPath $stagedZip).Length -gt 49000000) { throw 'LAN ZIP exceeds 49,000,000 bytes.' }
+    $zipExtract = Join-Path $evidence 'zip-extract'
+    [IO.Compression.ZipFile]::ExtractToDirectory($stagedZip, $zipExtract)
+    Assert-ArchiveFiles $zipExtract $files
+
     $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+    $stagedSeven = $null
     if (Test-Path -LiteralPath $sevenZip) {
-        $sevenArchive = "$OutputDirectory.7z"
-        if (Test-Path -LiteralPath $sevenArchive) { Remove-Item -LiteralPath $sevenArchive -Force }
-        & $sevenZip a -t7z -mx=9 $sevenArchive "$OutputDirectory\*" | Out-Null
+        $stagedSeven = Join-Path $staging 'package.7z'
+        & $sevenZip a -t7z -mx=9 -mmt=2 $stagedSeven "$packageDirectory\*" | Out-Null
         if ($LASTEXITCODE -ne 0) { throw '7z compression failed.' }
-        if ((Get-Item -LiteralPath $sevenArchive).Length -gt 49000000) { throw 'LAN 7z exceeds 49,000,000 bytes.' }
+        if ((Get-Item -LiteralPath $stagedSeven).Length -gt 49000000) { throw 'LAN 7z exceeds 49,000,000 bytes.' }
+        $sevenExtract = Join-Path $evidence '7z-extract'
+        & $sevenZip x $stagedSeven "-o$sevenExtract" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw '7z extraction failed.' }
+        Assert-ArchiveFiles $sevenExtract $files
     }
+
+    Assert-NewOutput $OutputDirectory
+    $publishedZip = $false
+    $publishedSeven = $false
+    try {
+        [IO.File]::Move($stagedZip, $archive)
+        $publishedZip = $true
+        if ($stagedSeven) {
+            [IO.File]::Move($stagedSeven, "$OutputDirectory.7z")
+            $publishedSeven = $true
+        }
+        [IO.Directory]::Move($packageDirectory, $OutputDirectory)
+    } catch {
+        if ($publishedSeven) { [IO.File]::Move("$OutputDirectory.7z", $stagedSeven) }
+        if ($publishedZip) { [IO.File]::Move($archive, $stagedZip) }
+        throw
+    }
+    [IO.Directory]::Delete($staging)
     Get-ChildItem -LiteralPath $OutputDirectory -File | Select-Object Name,Length
     Write-Host "Native preview: $OutputDirectory"
     Write-Host "ZIP: $archive"
-} finally { Pop-Location }
+} catch {
+    if (Test-Path -LiteralPath $staging) { Write-Warning "Build staging retained at $staging" }
+    throw
+} finally {
+    $env:VNA_THIRD_PARTY_NOTICES = $previousNotices
+    $env:VNA_BUILD_UPDATE_MANIFEST_URL = $previousUpdateManifestUrl
+    Pop-Location
+}

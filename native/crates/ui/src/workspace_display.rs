@@ -1,5 +1,5 @@
 use crate::mimo_display::{MimoDisplay, TimePsd};
-use crate::runtime::DatasetEntry;
+use crate::runtime::{DatasetEntry, Snapshot};
 #[path = "workspace_time.rs"]
 mod workspace_time;
 use std::{
@@ -18,8 +18,19 @@ use vna_core::{
     workspace_source,
     Result,
 };
+use vna_formats::workspace::CurveReference;
 
 const MAX_PREVIEW_POINTS: usize = 16_000_000;
+
+impl Snapshot {
+    pub fn recipe_curve_reference(&self, curve: &WorkspaceCurve, include_measured: bool) -> Result<CurveReference> {
+        let mut curve = curve.clone();
+        if include_measured {
+            workspace_time::embed_recipe_input(&mut curve, &self.workspace, &self.datasets)?;
+        }
+        Ok(CurveReference::from_embedded_curve(curve))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Options {

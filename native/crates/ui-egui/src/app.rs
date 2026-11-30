@@ -16,7 +16,7 @@ use crate::{
     workspace_view::{self, BatchProgress, WorkspaceViewState},
 };
 use egui::{Color32, Margin, Rounding, Stroke, Vec2};
-use std::{collections::HashSet, path::PathBuf, sync::Arc, time::{Duration, Instant}};
+use std::{collections::HashSet, path::{Path, PathBuf}, sync::Arc, time::{Duration, Instant}};
 use vna_core::{
     analysis::{AnalysisOptions, SpectralMethod, SpectralWindow},
     ground::Quantity,
@@ -26,14 +26,14 @@ use vna_core::{
 use vna_formats::project::AnalysisChannelKey;
 use vna_ui::{
     acquisition_defaults,
-    runtime::{LogPlot, MimoRequest, Mode, PlotSlot, Request, Runtime, Snapshot, WorkspaceRequest},
+    runtime::{AveragePhase, LogPlot, MimoRequest, Mode, PlotSlot, Request, Runtime, Snapshot, WorkspaceRequest},
     Options, Product,
 };
 
 struct AnalysisReadme<'a> {
     name: &'a str,
     details: Option<&'a vna_formats::text::ConditionReadme>,
-    notes: &'a str,
+    notes: std::borrow::Cow<'a, str>,
 }
 
 impl AnalysisReadme<'_> {
@@ -47,18 +47,16 @@ impl AnalysisReadme<'_> {
         let number = self.details.and_then(|details| details.number.as_deref()).unwrap_or("--");
         let path = self.details.and_then(|details| details.path.as_deref());
         let condition = self.details.and_then(|details| details.condition.as_deref())
-            .filter(|value| !value.is_empty()).unwrap_or(if path.is_some() {
-                "readme.txt 中未匹配到当前编号"
-            } else {
-                "未找到 readme.txt"
-            });
+            .filter(|value| !value.is_empty())
+            .or_else(|| (!self.notes.trim().is_empty()).then_some(self.notes.as_ref()))
+            .unwrap_or(if path.is_some() { "readme.txt 中未匹配到当前编号" } else { "未找到 readme.txt" });
         let path = path.map_or_else(|| "未找到".into(), |path| path.to_string_lossy());
         format!("文件: {}\n编号: {number}\n工况: {condition}\nreadme: {path}", self.name)
     }
 
     fn text(&self) -> &str {
         self.details.map(|details| details.text.as_str()).filter(|text| !text.is_empty())
-            .unwrap_or(self.notes)
+            .unwrap_or(&self.notes)
     }
 }
 
@@ -96,6 +94,50 @@ enum CloseAction {
     Cancel,
     Minimize,
     Exit,
+}
+
+fn paint_nav_icon(painter: &egui::Painter, center: egui::Pos2, page: NavPage, color: Color32) {
+    let stroke = Stroke::new(1.4, color);
+    let p = |dx: f32, dy: f32| center + egui::vec2(dx, dy);
+    match page {
+        NavPage::MainPlots => {
+            painter.add(egui::Shape::line(
+                vec![p(-6.0, 2.0), p(-3.5, 2.0), p(-1.5, -5.0), p(1.0, 5.0), p(3.5, -2.0), p(6.0, -2.0)],
+                stroke,
+            ));
+        }
+        NavPage::Workspace => {
+            painter.line_segment([p(-5.5, 4.5), p(5.5, 4.5)], stroke);
+            painter.line_segment([p(-5.5, 4.5), p(-5.5, -5.0)], stroke);
+            painter.add(egui::Shape::line(vec![p(-4.0, 2.0), p(-1.0, -2.5), p(2.0, 0.5), p(5.0, -4.0)], stroke));
+        }
+        NavPage::Modal => {
+            let pts = [p(0.0, -6.0), p(5.5, -3.0), p(5.5, 3.0), p(0.0, 6.0), p(-5.5, 3.0), p(-5.5, -3.0)];
+            for i in 0..6 {
+                painter.line_segment([pts[i], pts[(i + 1) % 6]], stroke);
+            }
+            painter.line_segment([pts[0], center], stroke);
+            painter.line_segment([pts[2], center], stroke);
+            painter.line_segment([pts[4], center], stroke);
+        }
+        NavPage::DataTools => {
+            painter.rect_stroke(egui::Rect::from_center_size(center, Vec2::new(11.0, 11.0)), Rounding::same(2.0), stroke);
+            painter.line_segment([p(-3.2, -2.2), p(3.2, -2.2)], stroke);
+            painter.line_segment([p(-3.2, 0.4), p(3.2, 0.4)], stroke);
+            painter.line_segment([p(-3.2, 3.0), p(1.2, 3.0)], stroke);
+        }
+        NavPage::TraceTools => {
+            painter.line_segment([p(-5.0, -5.5), p(5.0, -5.5)], stroke);
+            painter.line_segment([p(-5.0, 5.5), p(5.0, 5.5)], stroke);
+            painter.add(egui::Shape::line(
+                vec![p(0.0, -5.5), p(-3.5, -2.5), p(3.5, 0.0), p(-3.5, 2.5), p(0.0, 5.5)],
+                stroke,
+            ));
+        }
+        NavPage::AcqSettings | NavPage::AcqQuality => {
+            painter.circle_stroke(center, 4.5, stroke);
+        }
+    }
 }
 
 fn third_analysis_plot() -> PlotPanelState {
@@ -143,10 +185,13 @@ pub struct VnaEguiApp {
     analysis_psd_from_time: bool,
     analysis_scale: f64,
     analysis_selection: Selection,
+    dragging_analysis_channels: Option<(Vec<AnalysisChannelKey>, String)>,
     analysis_hold_plots: bool,
     analysis_plot_mode: AnalysisPlotMode,
     processing_plot_mode: AnalysisPlotMode,
     single_plot: bool,
+    analysis_plot_open: [bool; 3],
+    rolling_preview: bool,
     acquisition_plot_split: f32,
     link_x_axes: bool,
     show_inspector: bool,
@@ -177,6 +222,8 @@ pub struct VnaEguiApp {
     notes_draft: String,
     condition_readme: Option<(PathBuf, vna_formats::text::ReadmeEditor, String)>,
     condition_notes_edited: bool,
+    last_test_directory: Option<PathBuf>,
+    last_test_export_directory: Option<PathBuf>,
     // Subpage states
     modal_state: ModalViewState,
     workspace_state: WorkspaceViewState,
@@ -187,8 +234,11 @@ pub struct VnaEguiApp {
     acq_state: AcquisitionViewState,
     // Toast / UX feedback
     status_toast: Option<String>,
+    toast_tracker: Option<(String, Instant)>,
+    main_analysis_status: Option<String>,
+    startup_analysis_load: bool,
     batch_progress: BatchProgress,
-    dismissed_error: Option<String>,
+    dismissed_error_revision: Option<u64>,
     startup_default_pending: bool,
     report: Option<PathBuf>,
     smoke_timeout: Option<Duration>,
@@ -197,6 +247,9 @@ pub struct VnaEguiApp {
     frames_painted: u64,
     closing: bool,
     close_prompt: bool,
+    update_exit_bypass: bool,
+    update_ui: crate::update_ui::UpdateUi,
+    show_third_party_notices: bool,
     tray: Option<Tray>,
     window_title: String,
     content_rect: egui::Rect,
@@ -215,7 +268,7 @@ impl VnaEguiApp {
         Self::new_with_context(&cc.egui_ctx, startup, entered)
     }
 
-    fn new_with_context(ctx: &egui::Context, startup: Options, entered: Instant) -> Self {
+    pub(crate) fn new_with_context(ctx: &egui::Context, startup: Options, entered: Instant) -> Self {
         let product = startup.product;
         theme::install_cjk_fonts(ctx);
         let dark = false;
@@ -225,8 +278,13 @@ impl VnaEguiApp {
             Product::Analysis => Runtime::start_three_plot_analysis(),
             Product::Test => Runtime::start(product),
         };
+        let wake_ctx = ctx.clone();
+        runtime.set_repaint_callback(move || wake_ctx.request_repaint());
         let mut startup_default_pending = false;
+        let mut select_startup_channels_manually = false;
+        let mut startup_analysis_load = false;
         let mut page = NavPage::MainPlots;
+        let analysis_plot_mode = AnalysisPlotMode::default();
         let replay_path = startup.startup_acquisition.as_ref().and_then(|startup| startup.replay.clone());
         if let Some(acquisition) = startup.startup_acquisition {
             runtime.request(Request::Start {
@@ -240,7 +298,14 @@ impl VnaEguiApp {
         } else if let Some(path) = startup.workspace_path {
             runtime.request(Request::Workspace(WorkspaceRequest::Open { path }));
         } else if let Some(path) = startup.startup_path {
+            if product == Product::Analysis {
+                analysis_plot_mode.remember_input(&path);
+                select_startup_channels_manually = path.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("vna") || ext.eq_ignore_ascii_case("mat")
+                });
+            }
             let (request, destination) = open_path(product, path);
+            startup_analysis_load = product == Product::Analysis && destination == NavPage::MainPlots;
             runtime.request(request);
             page = destination;
         } else if startup.startup_measurement_stdin {
@@ -284,10 +349,13 @@ impl VnaEguiApp {
             analysis_psd_from_time: false,
             analysis_scale: 1.,
             analysis_selection: Selection::default(),
+            dragging_analysis_channels: None,
             analysis_hold_plots: false,
-            analysis_plot_mode: AnalysisPlotMode::default(),
+            analysis_plot_mode,
             processing_plot_mode: AnalysisPlotMode::default(),
             single_plot: false,
+            analysis_plot_open: [true, true, true],
+            rolling_preview: false,
             acquisition_plot_split: 0.5,
             link_x_axes: false,
             show_inspector: true,
@@ -325,6 +393,8 @@ impl VnaEguiApp {
             notes_draft: String::new(),
             condition_readme: None,
             condition_notes_edited: false,
+            last_test_directory: std::env::current_dir().ok(),
+            last_test_export_directory: std::env::current_dir().ok(),
             modal_state: ModalViewState::default(),
             workspace_state: WorkspaceViewState::default(),
             mimo_state: {
@@ -339,8 +409,11 @@ impl VnaEguiApp {
             foundation_state: foundation_view::State::default(),
             acq_state: AcquisitionViewState::default(),
             status_toast: None,
+            toast_tracker: None,
+            main_analysis_status: None,
+            startup_analysis_load,
             batch_progress: BatchProgress::default(),
-            dismissed_error: None,
+            dismissed_error_revision: None,
             startup_default_pending,
             report: startup.report,
             smoke_timeout: startup.smoke_ms.map(Duration::from_millis),
@@ -349,6 +422,9 @@ impl VnaEguiApp {
             frames_painted: 0,
             closing: false,
             close_prompt: false,
+            update_exit_bypass: false,
+            update_ui: crate::update_ui::UpdateUi::default(),
+            show_third_party_notices: false,
             tray: None,
             window_title: String::new(),
             content_rect: egui::Rect::NOTHING,
@@ -356,13 +432,23 @@ impl VnaEguiApp {
         if product == Product::Analysis {
             app.bind_analysis_plot_interaction();
         }
+        if select_startup_channels_manually {
+            app.begin_manual_analysis_import();
+        }
         app.sync_analysis_psd_source();
         app
     }
 
     fn sync_snapshot(&mut self) {
+        if self.frames_painted > 0 && self.runtime.revision() == self.snapshot.revision {
+            if !self.snapshot.running && !self.snapshot.busy {
+                self.acq_state.usb_ranges.commit(&mut self.session_draft, self.snapshot.first_hit.as_ref());
+            }
+            return;
+        }
         let previous_revision = self.snapshot.revision;
         let mut previous_session = self.snapshot.session.clone();
+        let previous_active_source = (self.snapshot.active_dataset, self.snapshot.active_table);
         let previous_dataset = self.snapshot.dataset.clone();
         let previous_import = self.snapshot.imported.clone();
         let previous_analysis = self.snapshot.analysis.clone();
@@ -376,7 +462,30 @@ impl VnaEguiApp {
         let previous_notes = std::mem::take(&mut self.snapshot.notes);
         let previous_source = self.snapshot.source_path.clone();
         let previous_readme = self.snapshot.readme.clone();
-        self.snapshot = self.runtime.snapshot();
+        let previous_configuration_display = self.snapshot.test_configuration_display.clone();
+        let previous_workspace = Arc::clone(&self.snapshot.workspace);
+        let snapshot = self.runtime.snapshot();
+        if snapshot.status != self.snapshot.status {
+            self.main_analysis_status = None;
+        }
+        if self.startup_analysis_load {
+            if let Some(report) = snapshot.load_report.as_ref().filter(|report| report.finished) {
+                self.startup_analysis_load = false;
+                if !report.outcomes.is_empty() && report.skipped.is_empty()
+                    && report.outcomes.iter().all(|outcome| outcome.result.is_ok())
+                {
+                    self.main_analysis_status = Some(format!("已加载启动文件：{} 个", report.outcomes.len()));
+                }
+            }
+        }
+        self.snapshot = snapshot;
+        if self.product == Product::Test && previous_source != self.snapshot.source_path {
+            if let Some(directory) = self.snapshot.source_path.as_deref().and_then(Path::parent)
+                .filter(|path| !path.as_os_str().is_empty())
+            {
+                self.last_test_directory = Some(directory.to_owned());
+            }
+        }
         let imported_modal = self.snapshot.modal_document.as_ref().is_some_and(|current| {
             !previous_modal.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, current))
         });
@@ -389,11 +498,27 @@ impl VnaEguiApp {
             },
             _ => true,
         };
+        let switched_source = previous_active_source != (self.snapshot.active_dataset, self.snapshot.active_table)
+            || previous_source != self.snapshot.source_path;
         previous_session.notes.clone_from(&self.snapshot.session.notes);
-        if self.snapshot.session != previous_session || self.frames_painted == 0 {
+        if let Some(saved) = self.snapshot.test_measurement_configuration.as_ref().filter(|_| switched_source || new_source) {
+            self.session_draft = saved.as_ref().clone();
+            self.test_selected_channel = saved.ai_channels.iter().position(|channel| channel.enabled).unwrap_or(0);
+        } else if self.snapshot.session != previous_session || self.frames_painted == 0 || switched_source {
             self.session_draft = self.snapshot.session.clone();
         } else {
             self.session_draft.notes.clone_from(&self.snapshot.session.notes);
+        }
+        if let Some(profile) = self.snapshot.test_configuration_display.as_ref().filter(|current| {
+            !previous_configuration_display.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, current))
+        }) {
+            let mut display = display_from_legacy(profile.as_ref().clone(), self.dark);
+            for view in &mut display.views {
+                view.show_vna_spectra = false;
+            }
+            display.visible_channels = self.session_draft.ai_channels.iter()
+                .filter(|channel| channel.enabled).map(|channel| channel.name.clone()).collect();
+            self.apply_display(&display, false);
         }
         if !self.snapshot.running && !self.snapshot.busy {
             self.acq_state.usb_ranges.commit(&mut self.session_draft, self.snapshot.first_hit.as_ref());
@@ -444,31 +569,46 @@ impl VnaEguiApp {
         });
         if restored_project {
             self.analysis_redraw = None;
+        } else if self.product == Product::Analysis && !Arc::ptr_eq(&previous_workspace, &self.snapshot.workspace)
+            && self.snapshot.load_report.as_ref().is_some_and(|report| report.refreshing)
+        {
+            self.tools_state.refresh_log_sources(&previous_workspace, &self.snapshot);
         }
         let deleted_sources = self.snapshot.analysis_delete_revision > previous_revision;
         let active_source_removed = deleted_sources && new_source
             && self.snapshot.active_dataset.is_none() && self.snapshot.active_table.is_none();
         if self.product == Product::Analysis && !restored_project {
             let keep_channel = |key: &AnalysisChannelKey| self.snapshot.datasets.iter().any(|entry| {
-                entry.id == key.dataset && entry.archived_channels().contains(&key.channel)
+                !analysis_series::is_host_dataset(entry)
+                    && entry.id == key.dataset
+                    && entry.archived_channels().contains(&key.channel)
             });
             self.analysis_selection.retain(keep_channel);
-            let old_keys = self.upper.analysis_channels.clone();
-            let surviving = old_keys.as_deref().map(|keys| {
-                keys.iter().filter(|key| keep_channel(key)).cloned().collect::<Vec<_>>()
+            let old_panel_keys = [
+                self.upper.analysis_channels.clone(),
+                self.lower.analysis_channels.clone(),
+                self.third.analysis_channels.clone(),
+            ];
+            let surviving_panel_keys = old_panel_keys.each_ref().map(|old_keys| {
+                old_keys.as_deref().map(|keys| {
+                    keys.iter().filter(|key| keep_channel(key)).cloned().collect::<Vec<_>>()
+                })
             });
-            let explicit_sources_changed = old_keys.as_deref().is_some_and(|keys| keys.iter().any(|key| {
-                let old = previous_datasets.iter().find(|entry| entry.id == key.dataset);
-                let new = self.snapshot.datasets.iter().find(|entry| entry.id == key.dataset);
-                match (old, new) {
-                    (Some(old), Some(new)) => !Arc::ptr_eq(&old.dataset, &new.dataset)
-                        || old.analysis.as_ref().map(Arc::as_ptr) != new.analysis.as_ref().map(Arc::as_ptr)
-                        || old.options.calibrations != new.options.calibrations
-                        || old.session.ai_channels != new.session.ai_channels,
-                    (Some(_), None) if deleted_sources => false,
-                    _ => true,
-                }
-            }));
+            let panel_explicit_changed = old_panel_keys.each_ref().map(|old_keys| {
+                old_keys.as_deref().is_some_and(|keys| keys.iter().any(|key| {
+                    let old = previous_datasets.iter().find(|entry| entry.id == key.dataset);
+                    let new = self.snapshot.datasets.iter().find(|entry| entry.id == key.dataset);
+                    match (old, new) {
+                        (Some(old), Some(new)) => !Arc::ptr_eq(&old.dataset, &new.dataset)
+                            || old.analysis.as_ref().map(Arc::as_ptr) != new.analysis.as_ref().map(Arc::as_ptr)
+                            || old.options.calibrations != new.options.calibrations
+                            || old.session.ai_channels != new.session.ai_channels,
+                        (Some(_), None) if deleted_sources => false,
+                        _ => true,
+                    }
+                }))
+            });
+            let explicit_sources_changed = panel_explicit_changed.into_iter().any(|changed| changed);
             let new_analysis = self.snapshot.analysis.as_ref().is_some_and(|analysis| {
                 !previous_analysis.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, analysis))
             });
@@ -480,29 +620,40 @@ impl VnaEguiApp {
                 let new_log = current_logs[slot].is_some_and(|current| {
                     !previous_logs[slot].as_ref().is_some_and(|previous| Arc::ptr_eq(previous, current))
                 });
-                (if old_keys.is_some() { explicit_sources_changed } else { active_source_changed })
+                (if old_panel_keys[slot].is_some() { panel_explicit_changed[slot] } else { active_source_changed })
                     || new_log || workspace_plots[slot] != &self.workspace_plots[slot]
             });
-            let plotted_source_removed = old_keys.as_deref().zip(surviving.as_deref())
-                .is_some_and(|(old, new)| old.len() != new.len());
-            if deleted_sources && (active_source_removed || plotted_source_removed) {
+            if deleted_sources {
                 for (slot, panel) in [&mut self.upper, &mut self.lower, &mut self.third].into_iter().enumerate() {
-                    if !changed[slot] {
+                    let plotted_source_removed = old_panel_keys[slot].as_deref()
+                        .zip(surviving_panel_keys[slot].as_deref())
+                        .is_some_and(|(old, new)| old.len() != new.len());
+                    if (active_source_removed || plotted_source_removed) && !changed[slot] {
                         panel.retain_displayed_after_source_delete();
                     }
                 }
             }
             self.prepare_replot(changed, previous_logs.each_ref().map(Option::is_some));
+            let has_vna_datasets = self.snapshot.datasets.iter().any(|entry| !analysis_series::is_host_dataset(entry));
+            let had_vna_datasets = previous_datasets.iter().any(|entry| !analysis_series::is_host_dataset(entry));
             if !imported_modal && ((!active_source_removed && new_source) || new_analysis || explicit_sources_changed)
-                && !self.snapshot.datasets.is_empty()
+                && has_vna_datasets
             {
-                self.foundation_state.request_redraw();
+                if switched_source {
+                    self.foundation_state.request_redraw();
+                } else {
+                    self.foundation_state.request_background_redraw();
+                }
             }
-            if !previous_datasets.is_empty() && self.snapshot.datasets.is_empty() {
+            if had_vna_datasets && !has_vna_datasets {
                 self.analysis_selection.restore(None);
                 self.set_plotted_analysis_channels(None);
-            } else if old_keys.as_deref() != surviving.as_deref() {
-                self.set_plotted_analysis_channels(surviving);
+            } else {
+                for (slot, panel) in [&mut self.upper, &mut self.lower, &mut self.third].into_iter().enumerate() {
+                    if old_panel_keys[slot].as_deref() != surviving_panel_keys[slot].as_deref() {
+                        panel.analysis_channels = surviving_panel_keys[slot].clone().map(Arc::<[AnalysisChannelKey]>::from);
+                    }
+                }
             }
         }
         for ((slot, panel), previous) in PlotSlot::ALL.into_iter()
@@ -513,9 +664,29 @@ impl VnaEguiApp {
         if let Some(display) = self.snapshot.project_display.clone() {
             if restored_project {
                 self.apply_display(&display, true);
+                for (panel, current) in [&mut self.upper, &mut self.lower, &mut self.third].into_iter()
+                    .zip(PlotSlot::ALL.map(|slot| self.snapshot.plot_log(slot)))
+                {
+                    if current.is_some() && panel.trace != TraceKind::Time {
+                        panel.replace_trace(TraceKind::Time);
+                    }
+                }
                 self.modal_state.restore_project(self.snapshot.project_modal_draft.as_deref(), &self.snapshot);
                 self.foundation_state.restore(self.snapshot.foundation_report.as_deref());
                 self.workspace_state = WorkspaceViewState::default();
+                self.workspace_time_window_edit = TimeWindowEdit::default();
+                self.workspace_analysis_opts = AnalysisOptions::workbench_defaults();
+                if let Some(controls) = &display.workspace_controls {
+                    self.workspace_analysis_opts.clone_from(&controls.analysis);
+                    self.workspace_state.restore_project_controls(controls, &self.snapshot);
+                    if controls.show_page {
+                        self.page = NavPage::Workspace;
+                    }
+                }
+                self.tools_state.restore_project_logs(display.host_log_controls.as_ref(), &self.snapshot);
+                if display.host_log_controls.as_ref().is_some_and(|controls| controls.show_page) {
+                    self.page = NavPage::DataTools;
+                }
                 self.bind_analysis_plot_interaction();
                 self.ide_calibration = IdeCalibrationDraft::default();
                 self.project_display = Some(display);
@@ -525,10 +696,11 @@ impl VnaEguiApp {
             if self.snapshot.dataset.as_ref().is_some_and(|dataset| {
                 previous_dataset.as_ref().map_or(true, |previous| !Arc::ptr_eq(dataset, previous))
             }) {
-                if self.product == Product::Test || self.snapshot.analysis.is_none() {
-                    let _ = self.restore_legacy_display();
-                }
-                if self.snapshot.analysis.is_none() && plot::has_vna_spectra(&self.snapshot) {
+                let restored_display = (self.product == Product::Test || self.snapshot.analysis.is_none())
+                    && self.restore_legacy_display().is_ok();
+                let saved_json_display = restored_display && self.snapshot.source_path.as_ref()
+                    .and_then(|path| path.extension()).is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
+                if !saved_json_display && self.snapshot.analysis.is_none() && plot::has_vna_spectra(&self.snapshot) {
                     self.upper.show_vna_spectra = true;
                     self.lower.show_vna_spectra = true;
                     self.third.show_vna_spectra = true;
@@ -554,7 +726,7 @@ impl VnaEguiApp {
         if !restored_project {
             for ((panel, previous), current) in [&mut self.upper, &mut self.lower, &mut self.third].into_iter()
                 .zip(previous_logs).zip(PlotSlot::ALL.map(|slot| self.snapshot.plot_log(slot))) {
-                if new_source && !active_source_removed {
+                if new_source && !active_source_removed && (self.product == Product::Test || switched_source) {
                     panel.cleared = false;
                 }
                 sync_log_plot(panel, previous.as_deref(), current.map(Arc::as_ref));
@@ -624,7 +796,7 @@ impl VnaEguiApp {
             self.analysis_plot_mode.restore_tracking(display.views[0].tracking);
         }
         let third = display.analysis_third.as_ref().filter(|_| self.product == Product::Analysis)
-            .map(|(trace, view)| (&mut self.third, *trace, view, &[][..]));
+            .map(|(trace, view)| (&mut self.third, *trace, view, display.analysis_third_overlays.as_slice()));
         let panels = [
             (&mut self.upper, display.top, &display.views[0], display.overlays.slots[0].as_slice()),
             (&mut self.lower, display.bottom, &display.views[1], display.overlays.slots[1].as_slice()),
@@ -703,6 +875,10 @@ impl VnaEguiApp {
             display.analysis_psd_from_time = self.analysis_psd_from_time;
             display.analysis_selection.clone_from(&self.analysis_selection.keys);
             display.analysis_plotted_channels = self.upper.analysis_channels.as_deref().map(<[_]>::to_vec);
+            display.host_log_controls = self.tools_state.project_logs(&self.snapshot, self.page == NavPage::DataTools);
+            display.workspace_controls = Some(Box::new(self.workspace_state.project_controls(
+                &self.snapshot, &self.workspace_analysis_opts, self.page == NavPage::Workspace,
+            )));
         }
         let channels: Vec<_> = if self.snapshot.channels.is_empty() {
             self.session_draft.ai_channels.iter().map(|channel| &channel.name).collect()
@@ -714,6 +890,11 @@ impl VnaEguiApp {
         display.all_channels_hidden = !channels.is_empty() && display.visible_channels.is_empty();
         display.analysis_third = (self.product == Product::Analysis)
             .then(|| (self.third.trace, Default::default()));
+        if self.product == Product::Analysis {
+            display.analysis_third_overlays.clone_from(&self.third.overlays);
+        } else {
+            display.analysis_third_overlays.clear();
+        }
         let third = display.analysis_third.as_mut().map(|(_, view)| (view, &self.third));
         for (view, panel) in display.views.iter_mut().zip([&self.upper, &self.lower]).chain(third) {
             view.value_mode = Some(panel.value_mode);
@@ -789,22 +970,45 @@ impl VnaEguiApp {
         let value = self.legacy_display().ok_or_else(|| {
             vna_core::Error::Invalid("当前数据未保存 VNA 图形设置".into())
         })?;
-        let profile = serde_json::from_value(value.clone())?;
+        let mut profile: vna_formats::legacy_vna::LegacyDisplay = serde_json::from_value(value.clone())?;
+        let legacy_archive = self.snapshot.source_path.as_ref().and_then(|path| path.extension())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("vna") || ext.eq_ignore_ascii_case("mat"));
+        if self.product == Product::Test && legacy_archive
+            && self.snapshot.dataset.as_ref().is_some_and(|dataset| {
+                dataset.metadata.get("legacy_xplot_axes").and_then(serde_json::Value::as_bool) == Some(true)
+            })
+        {
+            for panel in profile.panels.iter_mut().flatten() {
+                if plot::acquisition_follows_visible_x(panel.trace, panel.value_mode) && panel.x.is_some() {
+                    panel.y = None;
+                }
+            }
+        }
         self.apply_display(&display_from_legacy(profile, self.dark), false);
         Ok(())
     }
 
     fn save_measurement(&self, path: PathBuf) {
         use vna_formats::legacy_vna::{LegacyDisplay, LegacyPanel};
-        let vna_display = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vna")).then(|| {
-            let channels = &self.snapshot.channels;
+        let is_vna = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vna"));
+        let is_json = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        let vna_display = (is_vna || is_json).then(|| {
+            let configured_channels: Vec<_> = if self.snapshot.channels.is_empty() {
+                self.session_draft.ai_channels.iter().map(|channel| channel.name.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            let channels = if self.snapshot.channels.is_empty() { &configured_channels } else { &self.snapshot.channels };
             let visible = || channels.iter().enumerate()
                 .filter_map(|(index, channel)| self.channel_visible(index, channel).then(|| channel.clone())).collect();
             let panels = [&self.upper, &self.lower].map(|panel| {
                 let logs = panel.log_axes();
                 let [x, y] = plot::transform_ranges(panel.ranges(), logs, false).unwrap_or_default();
                 let plane = panel.channel_plane();
-                let plot_channels = plot::channels_for_plot(&self.snapshot, panel);
+                let mut plot_channels = plot::channels_for_plot(&self.snapshot, panel);
+                if plot_channels.is_empty() {
+                    plot_channels = &configured_channels;
+                }
                 Some(LegacyPanel {
                     trace: panel.trace, x, y, value_mode: Some(panel.value_mode), log_axes: logs, x_unit: panel.axis_unit(),
                     xy_channel: if plane { plot_channels.get(panel.xy_channel).cloned() } else { None },
@@ -816,7 +1020,7 @@ impl VnaEguiApp {
                         Some(plot_channels.iter().filter(|name| !channels.contains(name) || visible.contains(name)).cloned().collect())
                     }),
                     reference: if panel.show_vna_spectra { panel.vna_reference.clone() }
-                        else { Some(self.snapshot.session.acquisition.reference_channel.clone()) },
+                        else { Some(self.session_draft.acquisition.reference_channel.clone()) },
                     integration_index: panel.integration_index,
                     window_correction: panel.legacy_window_correction,
                 })
@@ -826,8 +1030,17 @@ impl VnaEguiApp {
         let notes = (self.product == Product::Test && (self.condition_notes_edited
             || self.condition_readme.is_none() && self.notes_draft != self.snapshot.notes))
             .then(|| self.notes_draft.clone());
+        if self.product == Product::Test && self.snapshot.dataset.is_none() && self.snapshot.frame.is_none() {
+            let readme = self.condition_readme.as_ref().filter(|_| is_vna).map(|(_, editor, text)| {
+                (editor.clone(), text.clone(), self.notes_draft.clone())
+            });
+            self.runtime.request(Request::SaveTestConfiguration {
+                path, session: self.session_draft.clone(), vna_display, notes, readme,
+            });
+            return;
+        }
         if let Some((_, editor, text)) = &self.condition_readme {
-            if self.product == Product::Test && vna_display.is_some() {
+            if self.product == Product::Test && is_vna {
                 self.runtime.request(Request::SaveTestWithReadme {
                     path, vna_display, notes, fallback_notes: self.notes_draft.clone(),
                     editor: editor.clone(), text: text.clone(),
@@ -838,7 +1051,48 @@ impl VnaEguiApp {
         self.runtime.request(Request::Save { path, vna_display, notes });
     }
 
-    fn write_report(&self, ctx: &egui::Context) {
+    fn choose_acquisition_save(&mut self) {
+        let source = self.snapshot.source_path.as_deref();
+        let unsupported_archive = self.snapshot.dataset.as_ref().is_some_and(|dataset| dataset.values.is_empty())
+            && !self.snapshot.datasets.iter().any(|entry| {
+                Some(entry.id) == self.snapshot.active_dataset && entry.recorded_vna.is_some()
+            });
+        let filters = if unsupported_archive { &dialogs::SAVE_TEST_SESSION_FILTERS[..1] }
+            else { dialogs::SAVE_TEST_SESSION_FILTERS };
+        let directory = source.and_then(Path::parent)
+            .filter(|path| !path.as_os_str().is_empty())
+            .or(self.last_test_directory.as_deref());
+        let name = crate::acquisition_save_name::suggested_vna_filename(source);
+        if let Some(path) = dialogs::save_file_in("保存 VNA", &name, "vna", filters, directory) {
+            let extension = path.extension().unwrap_or_default();
+            if !extension.eq_ignore_ascii_case("vna") && (unsupported_archive || !extension.eq_ignore_ascii_case("json")) {
+                self.status_toast = Some("请选择 VNA 或 JSON 会话格式。其他测量格式请通过文件菜单右键导出。".into());
+                return;
+            }
+            self.save_measurement(path);
+        }
+    }
+
+    fn choose_acquisition_file(&mut self) {
+        if let Some(path) = dialogs::open_files_in(
+            "打开旧版 VNA", dialogs::OPEN_TEST_SESSION_FILTERS, false, self.last_test_directory.as_deref(),
+        ).into_iter().next() {
+            self.runtime.request(Request::Load { path });
+            self.page = NavPage::MainPlots;
+        }
+    }
+
+    fn choose_acquisition_export(&mut self) {
+        if let Some(path) = dialogs::save_file_in(
+            "导出会话", "session.json", "json", dialogs::EXPORT_TEST_MEASUREMENT_FILTERS,
+            self.last_test_export_directory.as_deref(),
+        ) {
+            self.last_test_export_directory = path.parent().map(Path::to_owned);
+            self.runtime.request(Request::ExportTestMeasurement { path });
+        }
+    }
+
+    fn write_report(&self, ctx: &egui::Context, renderer: &str) {
         let Some(path) = &self.report else { return };
         let view = &self.snapshot;
         let size = ctx.screen_rect().size();
@@ -888,13 +1142,23 @@ impl VnaEguiApp {
                 .filter_map(|(index, name)| self.channel_visible(index, name).then_some(name)).collect::<Vec<_>>(),
             "plots": ([&self.upper, &self.lower].map(|panel| panel.smoke_report(plot::channels_for_plot(view, panel)))),
         });
-        if self.product == Product::Analysis {
+        document["native_dpi"] = serde_json::json!(ctx.input(|input|
+            input.viewport().native_pixels_per_point).map(|scale| scale * 96.0));
+        document["egui_zoom_factor"] = serde_json::json!(ctx.zoom_factor());
+        document["renderer"] = serde_json::json!(renderer);
+        if self.product == Product::Test {
+            document["acquisition_configuration"] = serde_json::json!({
+                "acquisition": self.session_draft.acquisition,
+                "channels": self.session_draft.ai_channels,
+            });
+        } else {
             document["selected_analysis_channels"] = serde_json::json!(self.analysis_selection.keys);
             document["plotted_analysis_channels"] = serde_json::json!(self.upper.analysis_channels);
             document["third_trace"] = serde_json::json!(self.third.trace);
             document["third_plot"] = self.third.smoke_report(plot::channels_for_plot(view, &self.third));
         }
         document["modal_shape_points"] = serde_json::json!(self.modal_state.preview_shape.as_ref().map(|shape| shape.points.len()));
+        document["modal_views"] = self.modal_state.camera_report();
         document["modal_result_stale"] = serde_json::json!(self.modal_state.result_is_stale());
         document["modal_result_modes"] = serde_json::json!(view.modal_result.as_ref().map(|result| result.modes.len()));
         document["modal_mode_masses_kg"] = serde_json::json!(view.modal_result.as_ref().map(|result|
@@ -934,7 +1198,10 @@ impl VnaEguiApp {
     }
 
     fn load_user_paths(&mut self, mut paths: Vec<PathBuf>) {
-        if paths.is_empty() { return; }
+        let Some(last_path) = paths.last() else { return; };
+        if self.product == Product::Analysis {
+            self.analysis_plot_mode.remember_input(last_path);
+        }
         if paths.len() > 1 {
             self.begin_manual_analysis_import();
             self.runtime.request(Request::LoadMany { paths });
@@ -971,16 +1238,15 @@ impl VnaEguiApp {
         if self.product == Product::Test {
             return;
         }
-        let nav_w = if ctx.screen_rect().width() < 1060.0 { 182.0 } else { 204.0 };
         egui::SidePanel::left("nav_rail")
             .resizable(false)
-            .exact_width(nav_w)
+            .exact_width(204.0)
             .frame(
                 egui::Frame::none()
-                    .fill(p.nav_bg)
-                    .inner_margin(Margin::symmetric(8.0, 14.0)),
+                    .fill(p.nav_bg),
             )
             .show(ctx, |ui| {
+                egui::Frame::none().inner_margin(Margin::symmetric(8.0, 20.0)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
                     egui::Frame::none()
@@ -1010,18 +1276,43 @@ impl VnaEguiApp {
                 );
                 ui.add_space(10.0);
 
-                let items: &[(NavPage, &str)] = &[
-                    (NavPage::MainPlots, "VNA数据分析"),
-                    (NavPage::Workspace, "数据处理"),
-                    (NavPage::Modal, "模态振型"),
-                    (NavPage::DataTools, "上位机数据分析"),
-                    (NavPage::TraceTools, "减振器软件测试数据分析"),
+                let items = [
+                    (NavPage::MainPlots, "VNA数据分析", "VNA 数据分析"),
+                    (NavPage::Workspace, "数据处理", "换算 / 曲线处理"),
+                    (NavPage::Modal, "模态振型", "模态识别"),
+                    (NavPage::DataTools, "上位机数据分析", "频响 / 日志"),
+                    (NavPage::TraceTools, "减振器软件测试数据分析", "IDE / HAC 数据"),
                 ];
-
-                for &(target, title) in items {
+                let nav_id = ui.make_persistent_id("analysis_nav_pages");
+                let focus = |index: usize| nav_id.with(index);
+                let current = items.iter().position(|(page, ..)| *page == self.page).unwrap_or(0);
+                if ui.memory(|memory| memory.has_focus(focus(current))) {
+                    let focused = focus(current);
+                    ui.memory_mut(|memory| memory.set_focus_lock_filter(focused, egui::EventFilter {
+                        vertical_arrows: true, ..Default::default()
+                    }));
+                    let next = ui.input_mut(|input| {
+                        for (key, index) in [
+                            (egui::Key::ArrowUp, current.saturating_sub(1)),
+                            (egui::Key::ArrowDown, (current + 1).min(items.len() - 1)),
+                            (egui::Key::Home, 0),
+                            (egui::Key::End, items.len() - 1),
+                        ] {
+                            if input.consume_key(egui::Modifiers::NONE, key) { return index; }
+                        }
+                        current
+                    });
+                    self.page = items[next].0;
+                    if next != current {
+                        ui.memory_mut(|memory| memory.request_focus(focus(next)));
+                    }
+                }
+                for (index, (target, title, tooltip)) in items.into_iter().enumerate() {
                     let selected = self.page == target;
-                    let desired = Vec2::new(ui.available_width(), 40.0);
-                    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+                    let desired = Vec2::new(ui.available_width(), 44.0);
+                    let id = focus(index);
+                    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+                    let resp = ui.interact(rect, id, egui::Sense::click()).on_hover_text(tooltip);
                     let bg = if selected {
                         p.nav_selected_bg
                     } else if resp.hovered() {
@@ -1042,18 +1333,51 @@ impl VnaEguiApp {
                         ui.painter().rect_filled(bar, Rounding::same(2.0), p.warning);
                     }
                     ui.painter().text(
-                        egui::pos2(rect.left() + 12.0, rect.center().y),
+                        egui::pos2(rect.left() + 34.0, rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         title,
-                        egui::FontId::proportional(12.5),
+                        if selected { theme::bold_font(ctx, 12.5) } else { egui::FontId::proportional(12.5) },
                         fg,
                     );
+                    paint_nav_icon(ui.painter(), egui::pos2(rect.left() + 18.0, rect.center().y), target, fg);
                     if resp.clicked() {
                         self.page = target;
+                        resp.request_focus();
                     }
                     ui.add_space(4.0);
                 }
 
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.add_space(2.0);
+                    let btn_w = (ui.available_width() - 6.0) * 0.5;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let theme_label = if self.dark { "浅色主题" } else { "深色主题" };
+                        let mut nav_btn = |label: &str| {
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(btn_w, 28.0), egui::Sense::click());
+                            let fill = if resp.hovered() { p.nav_hover } else { Color32::from_rgba_unmultiplied(255, 255, 255, 10) };
+                            ui.painter().rect_filled(rect, Rounding::same(5.0), fill);
+                            ui.painter().rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)));
+                            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(11.0), p.nav_text);
+                            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                        };
+                        if nav_btn(theme_label).clicked() {
+                            self.dark = !self.dark;
+                            theme::apply_theme(ctx, self.dark);
+                        }
+                        if nav_btn("检查更新").clicked() {
+                            self.update_ui.start_check();
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.painter().hline(
+                        ui.max_rect().x_range(),
+                        ui.cursor().bottom(),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                    );
+                });
+
+                });
             });
     }
 
@@ -1071,17 +1395,11 @@ impl VnaEguiApp {
                     egui::menu::bar(ui, |ui| {
                         let file_menu = ui.menu_button("文件", |ui| {
                             if ui.add_enabled(!busy, egui::Button::new("打开 VNA")).clicked() {
-                                if let Some(path) = dialogs::open_file("打开测量文件", dialogs::DATA_FILTERS) {
-                                    self.runtime.request(Request::Load { path });
-                                }
                                 ui.close_menu();
+                                self.choose_acquisition_file();
                             }
-                            let archive_only = self.snapshot.dataset.is_some() && self.snapshot.frame.is_none();
-                            if ui.add_enabled(!busy && (self.snapshot.measurement.is_some() || archive_only), egui::Button::new("保存 VNA")).clicked() {
-                                let filters = if archive_only { &dialogs::SAVE_MEASUREMENT_FILTERS[..1] } else { dialogs::SAVE_MEASUREMENT_FILTERS };
-                                if let Some(path) = dialogs::save_file("保存测量", "capture.vna", "vna", filters) {
-                                    self.save_measurement(path);
-                                }
+                            if ui.add_enabled(!busy, egui::Button::new("保存 VNA")).clicked() {
+                                self.choose_acquisition_save();
                                 ui.close_menu();
                             }
                             let defaults = ui.add_enabled(!busy, egui::Button::new("保存为默认"));
@@ -1098,20 +1416,20 @@ impl VnaEguiApp {
                                 self.open_device_dialog(ctx);
                                 ui.close_menu();
                             }
-                            if let Some(detection) = &mut self.device_detection {
-                                if ui.checkbox(&mut detection.enabled, "自动识别采集设备").changed() {
-                                    detection.last_applied = self.snapshot.detected_hardware.clone();
-                                    detection.hardware_present = None;
-                                    detection.next_probe = Instant::now();
-                                    if let Err(error) = detection.save() {
-                                        self.status_toast = Some(format!("自动识别设置无法保存：{error}"));
-                                    }
-                                    ui.close_menu();
+                            let detection = self.device_detection.get_or_insert_with(crate::device_choice::Detection::load);
+                            if ui.checkbox(&mut detection.enabled, "自动识别采集设备").changed() {
+                                detection.last_applied = self.snapshot.detected_hardware.clone();
+                                detection.hardware_present = None;
+                                detection.next_probe = Instant::now();
+                                if let Err(error) = detection.save() {
+                                    self.status_toast = Some(format!("自动识别设置无法保存：{error}"));
                                 }
+                                ui.close_menu();
                             }
                             if ui.add_enabled(!busy, egui::Button::new("导入 DASP 通道参数...")).clicked() {
-                                self.acq_state.choose_dasp(&self.session_draft, &mut self.status_toast);
                                 ui.close_menu();
+                                self.acq_state.choose_dasp(&self.session_draft,
+                                    self.last_test_directory.as_deref(), &mut self.status_toast);
                             }
                             let backend = BACKENDS[self.backend_index].0;
                             if ui.add_enabled(!busy && acquisition_setup::supports_dc_removal(backend), egui::Button::new("自动去直流...")).clicked() {
@@ -1119,22 +1437,23 @@ impl VnaEguiApp {
                                 ui.close_menu();
                             }
                             if ui.add_enabled(!busy, egui::Button::new("离线回放数据文件...")).clicked() {
-                                if let Some(path) = dialogs::open_file("选择回放数据", dialogs::DATA_FILTERS) {
+                                ui.close_menu();
+                                if let Some(path) = dialogs::open_files_in("离线回放", dialogs::REPLAY_FILTERS,
+                                    false, self.last_test_directory.as_deref()).into_iter().next() {
                                     if let Some(idx) = BACKENDS.iter().position(|(id, _)| *id == "replay") {
                                         self.backend_index = idx;
                                     }
                                     self.replay_path = Some(path);
                                 }
-                                ui.close_menu();
                             }
                             if ui.add_enabled(!busy, egui::Button::new("离线回放记录目录...")).clicked() {
-                                if let Some(dir) = dialogs::pick_folder("选择连续记录或 DASP 目录") {
+                                ui.close_menu();
+                                if let Some(dir) = dialogs::pick_folder_in("离线回放记录目录", self.last_test_directory.as_deref()) {
                                     if let Some(idx) = BACKENDS.iter().position(|(id, _)| *id == "replay") {
                                         self.backend_index = idx;
                                     }
                                     self.replay_path = Some(dir);
                                 }
-                                ui.close_menu();
                             }
                             if ui.add_enabled(!busy, egui::Button::new("采集质量报告...")).clicked() {
                                 match QualityDialog::open(self.snapshot.acquisition_quality.as_deref()) {
@@ -1144,26 +1463,38 @@ impl VnaEguiApp {
                                 ui.close_menu();
                             }
                             ui.separator();
+                            if ui.button("检查更新").clicked() {
+                                self.update_ui.start_check();
+                                ui.close_menu();
+                            }
+                            self.third_party_notices_menu(ui);
                             if ui.button("退出").clicked() {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 ui.close_menu();
                             }
                         });
                         file_menu.response.context_menu(|ui| {
-                            if ui.add_enabled(!busy, egui::Button::new("恢复采集默认")).clicked() {
-                                if let Ok(directory) = acquisition_defaults::directory() {
-                                    self.runtime.request(Request::LoadAcquisitionDefault { directory, backend: None, quiet: false });
+                            if ui.add_enabled(!busy && self.snapshot.measurement.is_some(), egui::Button::new("导出测量…")).clicked() {
+                                self.choose_acquisition_export();
+                                ui.close_menu();
+                            }
+                            ui.menu_button("扩展采集工具", |ui| {
+                                if ui.add_enabled(!busy, egui::Button::new("恢复采集默认")).clicked() {
+                                    match acquisition_defaults::directory() {
+                                        Ok(directory) => self.runtime.request(Request::LoadAcquisitionDefault { directory, backend: None, quiet: false }),
+                                        Err(error) => self.status_toast = Some(format!("无法打开默认配置目录：{error}")),
+                                    }
+                                    ui.close_menu();
                                 }
-                                ui.close_menu();
-                            }
-                            if ui.button("扩展采集设置").clicked() {
-                                self.page = NavPage::AcqSettings;
-                                ui.close_menu();
-                            }
-                            if ui.button("采集与选锤历史").clicked() {
-                                self.page = NavPage::AcqQuality;
-                                ui.close_menu();
-                            }
+                                if ui.add_enabled(!busy, egui::Button::new("扩展采集设置")).clicked() {
+                                    self.page = NavPage::AcqSettings;
+                                    ui.close_menu();
+                                }
+                                if ui.add_enabled(!busy, egui::Button::new("采集与选锤历史")).clicked() {
+                                    self.page = NavPage::AcqQuality;
+                                    ui.close_menu();
+                                }
+                            });
                         });
                         if ui.button("通道设置").clicked() {
                             self.acquisition_setup = Some(SetupDialog::new(ctx, SetupKind::Channels, &self.session_draft));
@@ -1208,6 +1539,12 @@ impl VnaEguiApp {
                             let panel = if slot == PlotSlot::Lower { &mut self.lower } else { &mut self.upper };
                             panel.render_acquisition_trace_menu(ui, &self.snapshot);
                             ui.separator();
+                            if ui.checkbox(&mut self.rolling_preview, "滚动刷新")
+                                .on_hover_text("滚动更新时域曲线；关闭后按完整帧刷新")
+                                .changed()
+                            {
+                                self.runtime.request(Request::SetRollingPreview(self.rolling_preview));
+                            }
                             let mut light = !self.dark;
                             if ui.checkbox(&mut light, "浅色主题").changed() {
                                 self.dark = !light;
@@ -1215,20 +1552,22 @@ impl VnaEguiApp {
                             }
                         });
                         display_menu.response.context_menu(|ui| {
-                            if ui.selectable_label(self.single_plot, "Single").clicked() {
-                                self.single_plot = true;
-                                ui.close_menu();
-                            }
-                            if ui.selectable_label(!self.single_plot, "Dual").clicked() {
-                                self.single_plot = false;
-                                ui.close_menu();
-                            }
-                            ui.checkbox(&mut self.show_inspector, "Control Panel");
-                            ui.checkbox(&mut self.link_x_axes, "联锁横轴");
+                            ui.menu_button("图窗布局", |ui| {
+                                if ui.selectable_label(self.single_plot, "单图").clicked() {
+                                    self.single_plot = true;
+                                    ui.close_menu();
+                                }
+                                if ui.selectable_label(!self.single_plot, "双图").clicked() {
+                                    self.single_plot = false;
+                                    ui.close_menu();
+                                }
+                                ui.checkbox(&mut self.show_inspector, "显示控制面板");
+                                ui.checkbox(&mut self.link_x_axes, "联锁横轴");
+                            });
                             ui.separator();
                             let tips = self.upper.data_tips_active() || self.lower.data_tips_active();
                             let mut tracking = self.upper.tracking;
-                            if ui.add_enabled(!tips, egui::Checkbox::new(&mut tracking, "Cursor Readout")).changed() {
+                            if ui.add_enabled(!tips, egui::Checkbox::new(&mut tracking, "读数游标")).changed() {
                                 self.upper.set_tracking(tracking);
                                 self.lower.set_tracking(tracking);
                             }
@@ -1237,10 +1576,12 @@ impl VnaEguiApp {
                             let slot = self.active_plot_slot();
                             let panel = if slot == PlotSlot::Lower { &mut self.lower } else { &mut self.upper };
                             panel.render_display_settings(ui, &self.snapshot, slot, &visible, p, false, &mut self.status_toast);
-                            ui.checkbox(&mut self.upper.appearance.show_grid, "Grids");
-                            ui.checkbox(&mut self.upper.appearance.show_axis_labels, "Axis Labels");
-                            self.lower.appearance.show_grid = self.upper.appearance.show_grid;
-                            self.lower.appearance.show_axis_labels = self.upper.appearance.show_axis_labels;
+                            if ui.checkbox(&mut self.upper.appearance.show_grid, "显示网格").changed() {
+                                self.lower.appearance.show_grid = self.upper.appearance.show_grid;
+                            }
+                            if ui.checkbox(&mut self.upper.appearance.show_axis_labels, "显示坐标轴标题").changed() {
+                                self.lower.appearance.show_axis_labels = self.upper.appearance.show_axis_labels;
+                            }
                             if ui.button("重置双图视角").clicked() {
                                 self.upper.change_view([None, None]);
                                 self.lower.change_view([None, None]);
@@ -1250,31 +1591,52 @@ impl VnaEguiApp {
                         if ui.button("模态").clicked() {
                             self.acquisition_setup = Some(SetupDialog::new(ctx, SetupKind::Modal, &self.session_draft));
                         }
-                        if ui.button("分析").clicked() {
+                        if ui.add_enabled(!busy, egui::Button::new("分析"))
+                            .on_disabled_hover_text("请先停止当前任务再打开分析")
+                            .clicked()
+                        {
                             self.runtime.request(Request::OpenInAnalysis {
                                 display: self.current_display(),
                                 notes: self.notes_draft.clone(),
                             });
                         }
 
-                        if self.snapshot.running || self.snapshot.busy {
-                            ui.spinner();
-                        }
-                        if self.snapshot.session.acquisition.averaging.count > 0 && self.snapshot.average_count > 0 {
-                            let target = self.snapshot.session.acquisition.averaging.count.max(1);
-                            let frac = (self.snapshot.average_count as f32 / target as f32).clamp(0.0, 1.0);
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.add(
-                                    egui::ProgressBar::new(frac)
-                                        .desired_width(120.0)
-                                        .text(format!("Ave: {}/{}", self.snapshot.average_count, target)),
-                                );
-                            });
+                        if let Some(progress) = self.snapshot.average_progress {
+                            let state = match progress.phase {
+                                AveragePhase::Starting => "等待采集",
+                                AveragePhase::WaitingForTrigger => "等待触发",
+                                AveragePhase::Capturing => "采集中",
+                                AveragePhase::Pending => "暂存",
+                                AveragePhase::Rejected => "本帧剔除",
+                                AveragePhase::Stopping => "停止中",
+                                AveragePhase::Incomplete => "未完成",
+                                AveragePhase::Complete => "完成",
+                                AveragePhase::Stopped => "已停止",
+                                AveragePhase::Failed => "采集失败",
+                            };
+                            let count = progress.count;
+                            let target = progress.target;
+                            let count_text = if target == 0 {
+                                format!("{count} 次")
+                            } else {
+                                format!("{count} / {target}")
+                            };
+                            let text = format!("平均  {count_text}  （{state}）");
+                            let fraction = count as f32 / count.max(target).max(1) as f32;
+                            let width = ui.available_width().min(236.);
+                            if width >= 90. {
+                                ui.add_space(8.);
+                                ui.add(egui::ProgressBar::new(fraction)
+                                    .desired_width(width - 8.)
+                                    .text(text.clone()))
+                                    .on_hover_text(text);
+                            }
                         }
                     });
                 });
         } else {
             egui::TopBottomPanel::top("vi_menu_bar")
+                .exact_height(23.)
                 .frame(
                     egui::Frame::none()
                         .fill(p.panel_bg)
@@ -1283,77 +1645,19 @@ impl VnaEguiApp {
                 )
                 .show(ctx, |ui| {
                     egui::menu::bar(ui, |ui| {
-                        ui.menu_button("文件", |ui| {
-                            if ui.add_enabled(!self.snapshot.busy, egui::Button::new("打开工程…")).clicked() {
-                                if let Some(path) = dialogs::open_file("打开分析工程", dialogs::PROJECT_FILTERS) {
-                                    self.runtime.request(Request::Load { path });
-                                }
-                                ui.close_menu();
-                            }
-                            if ui.button("保存工程…").clicked() {
-                                if let Some(path) = dialogs::save_file("保存分析工程", "analysis.vnaproject", "vnaproject", dialogs::PROJECT_FILTERS) {
-                                    self.runtime.request(Request::SaveProject {
-                                        path,
-                                        display: self.current_display(),
-                                        modal_draft: self.modal_state.for_project().map(Arc::new),
-                                    });
-                                }
-                                ui.close_menu();
-                            }
-                            if self.page == NavPage::Workspace {
-                                workspace_view::render_workspace_file_menu(ui, &self.snapshot, &self.runtime);
-                            }
-                            if ui.add_enabled(self.snapshot.dataset.is_some(), egui::Button::new("导出测量…")).clicked() {
-                                let filters = if self.snapshot.analysis.is_none() {
-                                    &dialogs::SAVE_MEASUREMENT_FILTERS[..1]
-                                } else { dialogs::SAVE_MEASUREMENT_FILTERS };
-                                if let Some(path) = dialogs::save_file("导出测量数据", "measurement.vna", "vna", filters) {
-                                    self.save_measurement(path);
-                                }
-                                ui.close_menu();
-                            }
-                            if self.legacy_display().is_some() && ui.button("应用 VNA 图形设置").clicked() {
-                                match self.restore_legacy_display() {
-                                    Ok(()) => {
-                                        for (slot, log) in [(PlotSlot::Upper, &self.snapshot.log_upper),
-                                            (PlotSlot::Lower, &self.snapshot.log_lower)] {
-                                            if log.is_some() {
-                                                self.runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot }));
-                                            }
-                                        }
-                                        self.page = NavPage::MainPlots;
-                                    }
-                                    Err(error) => self.status_toast = Some(error.to_string()),
-                                }
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            ui.checkbox(&mut self.single_plot, "单图显示");
-                            ui.checkbox(&mut self.link_x_axes, "联锁横轴");
-                        });
-                        ui.menu_button("显示", |ui| {
-                            ui.checkbox(&mut self.show_inspector, "数据/处理栏");
-                            if self.page == NavPage::MainPlots && self.analysis_tab == AnalysisTab::MainPlots {
-                                let slot = self.active_plot_slot();
-                                let panel = match slot {
-                                    PlotSlot::Upper => &mut self.upper,
-                                    PlotSlot::Lower => &mut self.lower,
-                                    PlotSlot::Third => &mut self.third,
-                                };
-                                panel.render_display_settings(ui, &self.snapshot, slot, &self.visible_channels,
-                                    p, true, &mut self.status_toast);
-                            }
-                            let mut light = !self.dark;
-                            if ui.checkbox(&mut light, "浅色主题").changed() {
-                                self.dark = !light;
-                                theme::apply_theme(ctx, self.dark);
-                            }
-                        });
                         ui.menu_button("帮助", |ui| {
+                            ui.menu_button("工程和文件", |ui| self.render_analysis_file_menu(ui));
+                            ui.menu_button("显示设置", |ui| self.render_analysis_display_menu(ui, p));
+                            ui.separator();
+                            if ui.button("检查更新").clicked() {
+                                self.update_ui.start_check();
+                                ui.close_menu();
+                            }
                             if ui.button("关于 VIanalysis").clicked() {
                                 self.status_toast = Some(format!("VIanalysis · Rust egui v{}", env!("CARGO_PKG_VERSION")));
                                 ui.close_menu();
                             }
+                            self.third_party_notices_menu(ui);
                         });
                         if self.snapshot.busy {
                             ui.spinner();
@@ -1374,78 +1678,205 @@ impl VnaEguiApp {
         }
     }
 
+    fn third_party_notices_menu(&mut self, ui: &mut egui::Ui) {
+        if !THIRD_PARTY_NOTICES.is_empty() && ui.button("第三方声明").clicked() {
+            self.show_third_party_notices = true;
+            ui.close_menu();
+        }
+    }
+
+    fn render_third_party_notices(&mut self, ctx: &egui::Context) {
+        if !self.show_third_party_notices { return; }
+        static LINES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+        let lines = LINES.get_or_init(|| THIRD_PARTY_NOTICES.lines().collect());
+        egui::Window::new("第三方声明")
+            .open(&mut self.show_third_party_notices)
+            .default_size([650., 400.])
+            .show(ctx, |ui| {
+                let line_height = ui.text_style_height(&egui::TextStyle::Monospace);
+                egui::ScrollArea::both().auto_shrink([false; 2])
+                    .show_rows(ui, line_height, lines.len(), |ui, rows| {
+                        for line in &lines[rows] {
+                            ui.add(egui::Label::new(egui::RichText::new(*line).monospace()).wrap(false));
+                        }
+                    });
+            });
+    }
+
+    fn render_analysis_file_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.add_enabled(!self.snapshot.busy, egui::Button::new("打开工程…")).clicked() {
+            if let Some(path) = dialogs::open_file("打开分析工程", dialogs::PROJECT_FILTERS) {
+                self.runtime.request(Request::Load { path });
+            }
+            ui.close_menu();
+        }
+        if ui.add_enabled(!self.snapshot.busy, egui::Button::new("保存工程…")).clicked() {
+            if let Some(path) = dialogs::save_file("保存分析工程", "analysis.vnaproject", "vnaproject", dialogs::PROJECT_FILTERS) {
+                self.runtime.request(Request::SaveProject {
+                    path,
+                    display: self.current_display(),
+                    modal_draft: self.modal_state.for_project().map(Arc::new),
+                });
+            }
+            ui.close_menu();
+        }
+        if self.page == NavPage::Workspace {
+            workspace_view::render_workspace_file_menu(ui, &self.snapshot, &self.runtime);
+        }
+        if ui.add_enabled(!self.snapshot.busy && self.snapshot.dataset.is_some(), egui::Button::new("导出测量…")).clicked() {
+            let filters = if self.snapshot.analysis.is_none() {
+                &dialogs::SAVE_MEASUREMENT_FILTERS[..1]
+            } else { dialogs::SAVE_MEASUREMENT_FILTERS };
+            if let Some(path) = dialogs::save_file("导出测量数据", "measurement.vna", "vna", filters) {
+                self.save_measurement(path);
+            }
+            ui.close_menu();
+        }
+        if self.legacy_display().is_some()
+            && ui.add_enabled(!self.snapshot.busy, egui::Button::new("应用 VNA 图形设置")).clicked()
+        {
+            match self.restore_legacy_display() {
+                Ok(()) => {
+                    for (slot, log) in [(PlotSlot::Upper, &self.snapshot.log_upper),
+                        (PlotSlot::Lower, &self.snapshot.log_lower)] {
+                        if log.is_some() {
+                            self.runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot }));
+                        }
+                    }
+                    self.page = NavPage::MainPlots;
+                    self.analysis_tab = AnalysisTab::MainPlots;
+                }
+                Err(error) => self.status_toast = Some(error.to_string()),
+            }
+            ui.close_menu();
+        }
+    }
+
+    fn render_analysis_display_menu(&mut self, ui: &mut egui::Ui, p: Palette) {
+        if self.page == NavPage::MainPlots {
+            ui.checkbox(&mut self.show_inspector, "数据/处理栏");
+            if self.analysis_tab == AnalysisTab::MainPlots {
+                ui.checkbox(&mut self.single_plot, "单图显示");
+                ui.checkbox(&mut self.link_x_axes, "联锁横轴");
+                ui.separator();
+                let slot = self.active_plot_slot();
+                let panel = match slot {
+                    PlotSlot::Upper => &mut self.upper,
+                    PlotSlot::Lower => &mut self.lower,
+                    PlotSlot::Third => &mut self.third,
+                };
+                panel.render_display_settings(ui, &self.snapshot, slot, &self.visible_channels,
+                    p, true, &mut self.status_toast);
+            }
+            ui.separator();
+        }
+        let mut light = !self.dark;
+        if ui.checkbox(&mut light, "浅色主题").changed() {
+            self.dark = !light;
+            theme::apply_theme(ui.ctx(), self.dark);
+        }
+    }
+
     fn render_test_toolbar(&mut self, ui: &mut egui::Ui, p: Palette) {
         let busy = self.snapshot.running || self.snapshot.busy;
         let can_start = !busy && self.can_start_with_device();
-        theme::group_box_frame(p)
-            .inner_margin(Margin::symmetric(8.0, 5.0))
+        egui::Frame::none()
+            .fill(p.card_bg)
+            .stroke(Stroke::new(1.0, p.border))
+            .rounding(Rounding::same(7.0))
+            .inner_margin(Margin::symmetric(8.0, 4.0))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    // Group 1: 控件 | 工况 (emerald green when active, matches py_test_main.png)
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    ui.spacing_mut().button_padding = egui::vec2(5.5, 2.0);
+                    ui.spacing_mut().interact_size.y = 23.0;
+
+                    // Left group: segmented inspector mode pills
                     let ctrl_active = self.show_inspector && self.test_left_mode == TestLeftMode::Controls && self.page == NavPage::MainPlots;
-                    if theme::success_toggle_button(ui, ctrl_active, "控件", p).clicked() {
-                        self.show_inspector = !ctrl_active;
-                        self.test_left_mode = TestLeftMode::Controls;
-                        self.page = NavPage::MainPlots;
-                    }
                     let cond_active = self.show_inspector && self.test_left_mode == TestLeftMode::Condition && self.page == NavPage::MainPlots;
-                    if theme::success_toggle_button(ui, cond_active, "工况", p).clicked() {
-                        self.show_inspector = !cond_active;
-                        self.test_left_mode = TestLeftMode::Condition;
-                        self.page = NavPage::MainPlots;
-                        if self.show_inspector {
-                            self.refresh_condition_readme();
-                        }
-                    }
-                    ui.label(egui::RichText::new("|").color(p.border));
-                    // Group 2: 打开 | 保存 | 数据标注
-                    if ui.add_enabled(!busy, egui::Button::new("打开")).clicked() {
-                        if let Some(path) = dialogs::open_file("打开测量文件", dialogs::DATA_FILTERS) {
-                            self.runtime.request(Request::Load { path });
-                            self.page = NavPage::MainPlots;
-                        }
-                    }
-                    let archive_only = self.snapshot.dataset.is_some() && self.snapshot.frame.is_none();
-                    if ui.add_enabled(!busy && (self.snapshot.measurement.is_some() || archive_only), egui::Button::new("保存")).clicked() {
-                        let filters = if archive_only { &dialogs::SAVE_MEASUREMENT_FILTERS[..1] }
-                            else { dialogs::SAVE_MEASUREMENT_FILTERS };
-                        if let Some(path) = dialogs::save_file("保存测量", "capture.vna", "vna", filters) {
-                            self.save_measurement(path);
-                        }
-                    }
-                    let mut tips = self.upper.data_tips_active() || self.lower.data_tips_active();
-                    if theme::success_toggle_button(ui, tips, "数据标注", p).clicked() {
-                        tips = !tips;
-                        self.upper.toggle_data_tips(tips);
-                        self.lower.toggle_data_tips(tips);
-                    }
-                    ui.label(egui::RichText::new("|").color(p.border));
-                    // Group 3: 瞬时 (primary) | 平均 (primary) | 连续记录 (secondary) | 停止 (danger)
-                    if ui.add_enabled(can_start, egui::Button::new(egui::RichText::new("瞬时").color(Color32::WHITE).strong()).fill(p.accent)).clicked() {
-                        self.page = NavPage::MainPlots;
-                        self.start_acquisition(Mode::Instant, None);
-                    }
-                    if ui.add_enabled(can_start, egui::Button::new(egui::RichText::new("平均").color(Color32::WHITE).strong()).fill(p.accent)).clicked() {
-                        self.page = NavPage::MainPlots;
-                        self.start_acquisition(Mode::Average, None);
-                    }
-                    if ui.add_enabled(can_start, egui::Button::new("连续记录")).clicked() {
-                        if let Some(dir) = dialogs::pick_folder("选择连续记录保存目录") {
-                            self.page = NavPage::MainPlots;
-                            self.start_acquisition(Mode::Record, Some(dir));
-                        }
-                    }
-                    if ui.add_enabled(busy, egui::Button::new(egui::RichText::new("停止").color(Color32::WHITE).strong()).fill(p.danger)).clicked() {
-                        self.runtime.request(Request::Stop);
-                    }
+                    egui::Frame::none()
+                        .fill(p.panel_bg)
+                        .stroke(Stroke::new(1.0, p.subtle_border))
+                        .rounding(Rounding::same(5.0))
+                        .inner_margin(Margin::same(2.0))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let seg_btn = |ui: &mut egui::Ui, label: &str, active: bool| {
+                                let text = egui::RichText::new(label)
+                                    .size(12.0)
+                                    .color(if active { p.accent } else { p.muted_text });
+                                let text = if active { text.strong() } else { text };
+                                ui.add(
+                                    egui::Button::new(text)
+                                        .fill(if active { p.accent_soft } else { Color32::TRANSPARENT })
+                                        .stroke(if active {
+                                            Stroke::new(1.0, p.accent.gamma_multiply(0.55))
+                                        } else {
+                                            Stroke::NONE
+                                        })
+                                        .rounding(Rounding::same(4.0))
+                                        .min_size(egui::vec2(38.0, 20.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            };
+                            if seg_btn(ui, "控件", ctrl_active).clicked() {
+                                self.show_inspector = !ctrl_active;
+                                self.test_left_mode = TestLeftMode::Controls;
+                                self.page = NavPage::MainPlots;
+                            }
+                            if seg_btn(ui, "工况", cond_active).clicked() {
+                                self.show_inspector = !cond_active;
+                                self.test_left_mode = TestLeftMode::Condition;
+                                self.page = NavPage::MainPlots;
+                                if self.show_inspector {
+                                    self.refresh_condition_readme();
+                                }
+                            }
+                        });
                     if self.page != NavPage::MainPlots {
-                        ui.label(egui::RichText::new("|").color(p.border));
-                        if theme::primary_button(ui, "← 返回采集主界面", p).clicked() {
+                        if theme::primary_button(ui, "← 返回主界面", p).clicked() {
                             self.page = NavPage::MainPlots;
                         }
                     }
+
+                    // Right group: file actions + acquisition controls
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let action_btn = |ui: &mut egui::Ui, label: &str, enabled: bool| {
+                            ui.add_enabled(
+                                enabled,
+                                egui::Button::new(egui::RichText::new(label).size(12.0))
+                                    .rounding(Rounding::same(5.0))
+                                    .min_size(egui::vec2(0.0, 23.0)),
+                            )
+                        };
+                        if ui.add_enabled_ui(self.snapshot.acquisition_can_stop, |ui| theme::danger_button(ui, "停止", p)).inner.clicked() {
+                            self.runtime.request(Request::Stop);
+                            self.snapshot.acquisition_can_stop = false;
+                        }
+                        if action_btn(ui, "连续记录", can_start).clicked() {
+                            if let Some(dir) = dialogs::pick_folder("选择连续记录保存目录") {
+                                self.page = NavPage::MainPlots;
+                                self.start_acquisition(Mode::Record, Some(dir));
+                            }
+                        }
+                        if ui.add_enabled_ui(can_start, |ui| theme::primary_button(ui, "平均", p)).inner.clicked() {
+                            self.page = NavPage::MainPlots;
+                            self.start_acquisition(Mode::Average, None);
+                        }
+                        if ui.add_enabled_ui(can_start, |ui| theme::primary_button(ui, "瞬时", p)).inner.clicked() {
+                            self.page = NavPage::MainPlots;
+                            self.start_acquisition(Mode::Instant, None);
+                        }
+                        theme::toolbar_divider(ui, p);
+                        if action_btn(ui, "保存", !busy).clicked() {
+                            self.choose_acquisition_save();
+                        }
+                        if action_btn(ui, "打开", !busy).clicked() {
+                            self.choose_acquisition_file();
+                        }
+                    });
                 });
             });
     }
@@ -1471,7 +1902,7 @@ impl VnaEguiApp {
                 };
                 let (name, extension) = if filters.len() > 1 { ("capture.vna", "vna") } else { ("session.json", "json") };
                 if let Some(path) = dialogs::save_file("另存为", name, extension, &filters) {
-                    if self.snapshot.frame.is_some() || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vna")) {
+                    if self.product == Product::Test || self.snapshot.frame.is_some() || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vna")) {
                         self.save_measurement(path);
                     } else {
                         self.runtime.request(Request::SaveConfiguration { path, session: self.session_draft.clone() });
@@ -1693,28 +2124,45 @@ impl VnaEguiApp {
     }
 
     fn render_inspector(&mut self, ctx: &egui::Context, p: Palette) {
+        let inspector_rect = ctx.available_rect();
+        let inspector_width = inspector_rect.width();
+        let mut readme_width = None;
         if self.product == Product::Analysis && self.show_readme_panel && self.page == NavPage::MainPlots {
             if let Some(readme) = self.analysis_readme().filter(AnalysisReadme::has_preview) {
                 let summary = readme.summary();
                 let mut text = readme.text();
-                egui::SidePanel::left("readme_side_panel")
+                let max_width = (inspector_width / 3.).min(320.);
+                let min_width = max_width.min(245.);
+                let panel = egui::SidePanel::left("readme_side_panel")
                     .resizable(true)
-                    .default_width(248.0)
-                    .width_range(200.0..=320.0)
-                    .frame(
-                        egui::Frame::none()
-                            .fill(p.panel_bg)
-                            .stroke(Stroke::new(1.0, p.border))
-                            .inner_margin(Margin::symmetric(8.0, 8.0)),
-                    )
+                    .default_width(min_width)
+                    .width_range(min_width..=max_width)
+                    .frame(egui::Frame::none().fill(p.panel_bg))
                     .show(ctx, |ui| {
-                        ui.label(egui::RichText::new("readme / 工况").strong().color(p.accent));
-                        ui.label(egui::RichText::new(summary).size(11.5).color(p.text));
-                        ui.separator();
-                        egui::ScrollArea::vertical().id_source("readme_drawer_scroll").show(ui, |ui| {
-                            ui.add(egui::TextEdit::multiline(&mut text).desired_width(f32::INFINITY).interactive(false));
+                        ui.set_clip_rect(ui.clip_rect().intersect(inspector_rect));
+                        egui::Frame::none().stroke(Stroke::new(1., p.border))
+                            .inner_margin(Margin::same(6.)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 5.;
+                            ui.label(egui::RichText::new("readme / 工况").strong().color(p.accent));
+                            egui::ScrollArea::vertical().id_source("readme_summary_scroll")
+                                .max_height((ui.available_height() - 155.).max(32.)).show(ui, |ui| {
+                                    ui.add(egui::Label::new(egui::RichText::new(summary).size(11.5).color(p.text))
+                                        .wrap(true));
+                                });
+                            let row_height = ui.text_style_height(&egui::TextStyle::Body);
+                            let body_height = (inspector_rect.bottom() - ui.cursor().top() - 7.).max(row_height);
+                            let visible_rows = ((body_height - 8.) / row_height).floor().max(1.) as usize;
+                            egui::ScrollArea::vertical().id_source("readme_drawer_scroll")
+                                .max_height(body_height).auto_shrink([false, false]).show(ui, |ui| {
+                                // An immutable buffer permits selection and copying without editing.
+                                ui.add(egui::TextEdit::multiline(&mut text)
+                                    .desired_width((ui.available_width() - 8.).max(24.))
+                                    .hint_text("没有可显示的 readme 内容").desired_rows(visible_rows));
+                            });
                         });
                     });
+                readme_width = Some(panel.response.rect.width());
             } else {
                 self.show_readme_panel = false;
             }
@@ -1723,82 +2171,195 @@ impl VnaEguiApp {
             return;
         }
         let screen_w = ctx.screen_rect().width();
-        let (default_w, min_w, max_w) = if self.product == Product::Test {
-            if screen_w < 720.0 {
-                let w = (screen_w * 0.42).clamp(160.0, 290.0);
-                (w, 140.0, (screen_w * 0.55).max(180.0))
-            } else if screen_w < 1060.0 {
-                (316.0, 250.0, 360.0)
-            } else {
-                (412.0, 360.0, 460.0)
+        let (id, default_w, min_w, max_w) = match (self.product, readme_width) {
+            (Product::Test, _) => ("test_controls_panel", 516., 504.,
+                (screen_w - 300.).clamp(516., 620.)),
+            (Product::Analysis, Some(readme_width)) => {
+                let width = ((inspector_width - readme_width) / 2.).clamp(205., 309.);
+                ("analysis_data_panel_with_readme", width, width.min(229.), width)
             }
-        } else {
-            let max_a = (screen_w * 0.40).clamp(200.0, 320.0);
-            (286.0_f32.min(max_a), 220.0_f32.min(max_a), max_a)
+            (Product::Analysis, None) => {
+                let width = (ctx.available_rect().width() - 215.).clamp(229., 309.);
+                ("analysis_data_panel", width, 229., width)
+            }
         };
-        egui::SidePanel::left("inspector_panel")
+        egui::SidePanel::left(id)
             .resizable(true)
             .default_width(default_w)
             .width_range(min_w..=max_w)
-            .frame(
-                egui::Frame::none()
-                    .fill(p.window_bg)
-                    .inner_margin(Margin::symmetric(8.0, 6.0)),
-            )
+            .frame(egui::Frame::none().fill(p.window_bg))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                let margin = if self.product == Product::Test {
+                    Margin { left: 6.0, right: 4.0, top: 4.0, bottom: 4.0 }
+                } else {
+                    Margin { left: 6., right: 3., top: 6., bottom: 4. }
+                };
+                egui::Frame::none().inner_margin(margin).show(ui, |ui| {
                     if self.product == Product::Test {
-                        self.render_acquisition_inspector(ui, p);
+                        self.render_test_toolbar(ui, p);
+                        ui.add_space(4.0);
+                        let avail_w = ui.available_width();
+                        let avail_h = ui.available_height().max(1.0);
+                        let strip_w = plot::ACQUISITION_AXIS_STRIP_WIDTH;
+                        let gap = 6.0;
+                        let inspector_w = (avail_w - strip_w - gap).max(340.0);
+                        let strip_top = ui.cursor().top();
+                        let configured = (self.snapshot.channels.is_empty()
+                            && self.snapshot.dataset.is_none() && !self.snapshot.running).then(|| {
+                                let mut snapshot = self.snapshot.clone();
+                                snapshot.session.clone_from(&self.session_draft);
+                                snapshot
+                            });
+                        let visible = acquisition_view::plot_visibility(
+                            &self.snapshot.channels, &self.hidden_acquisition_channels);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(inspector_w, avail_h),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    const MIN_CONTROL_HEIGHT: f32 = 430.0;
+                                    if avail_h < MIN_CONTROL_HEIGHT {
+                                        egui::ScrollArea::vertical().show(ui, |ui| {
+                                            ui.set_width(inspector_w);
+                                            ui.set_height(MIN_CONTROL_HEIGHT);
+                                            self.render_acquisition_inspector(ui, p);
+                                        });
+                                    } else {
+                                        let (rect, _) = ui.allocate_exact_size(egui::vec2(inspector_w, avail_h), egui::Sense::hover());
+                                        let mut content = ui.child_ui(rect, egui::Layout::top_down(egui::Align::Min));
+                                        content.set_clip_rect(rect.intersect(ui.clip_rect()));
+                                        self.render_acquisition_inspector(&mut content, p);
+                                    }
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(strip_w, avail_h),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    let main_spacing = ui.spacing().item_spacing.y;
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    let snapshot = configured.as_ref().unwrap_or(&self.snapshot);
+                                    if self.single_plot {
+                                        if plot::render_acquisition_axis_strip(
+                                            ui, &mut self.upper, snapshot, PlotSlot::Upper, &visible, p, strip_w, avail_h,
+                                        ) {
+                                            self.active_plot = PlotSlot::Upper;
+                                        }
+                                    } else {
+                                        const HANDLE: f32 = 5.0;
+                                        const MIN_PANE_HEIGHT: f32 = 150.0;
+                                        let main_avail_h = (inspector_rect.height() - 6.0).max(1.0);
+                                        let split_room = (main_avail_h - HANDLE - 2.0 * main_spacing).max(1.0);
+                                        let split_upper = crate::acquisition_plot_split::upper_height(
+                                            split_room, self.acquisition_plot_split * split_room, MIN_PANE_HEIGHT,
+                                        );
+                                        let desired_upper = inspector_rect.top() + 4.0 + split_upper - strip_top;
+                                        let upper_h = desired_upper.clamp(100.0, (avail_h - HANDLE - 100.0).max(100.0));
+                                        let lower_h = (avail_h - upper_h - HANDLE).max(64.0);
+                                        if plot::render_acquisition_axis_strip(
+                                            ui, &mut self.upper, snapshot, PlotSlot::Upper, &visible, p, strip_w, upper_h,
+                                        ) {
+                                            self.active_plot = PlotSlot::Upper;
+                                        }
+                                        let (_, sep_rect) = ui.allocate_space(egui::vec2(strip_w, HANDLE));
+                                        ui.painter().hline(sep_rect.x_range(), sep_rect.center().y, Stroke::new(1.0, p.subtle_border));
+                                        if plot::render_acquisition_axis_strip(
+                                            ui, &mut self.lower, snapshot, PlotSlot::Lower, &visible, p, strip_w, lower_h,
+                                        ) {
+                                            self.active_plot = PlotSlot::Lower;
+                                        }
+                                    }
+                                },
+                            );
+                        });
                     } else {
-                        self.render_analysis_inspector(ui, p);
+                        let height = ui.available_height();
+                        if height >= 530. && ui.available_width() >= 280. {
+                            self.render_analysis_inspector(ui, p, height);
+                        } else {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                self.render_analysis_inspector(ui, p, height);
+                            });
+                        }
                     }
                 });
             });
     }
 
-    fn render_analysis_inspector(&mut self, ui: &mut egui::Ui, p: Palette) {
-        let count = self.snapshot.datasets.len() + self.snapshot.tables.len();
+    fn render_analysis_inspector(&mut self, ui: &mut egui::Ui, p: Palette, height: f32) {
+        let vna_dataset_count = self.snapshot.datasets.iter()
+            .filter(|entry| !analysis_series::is_host_dataset(entry))
+            .count();
+        let vna_table_indices: Vec<usize> = self.snapshot.tables.iter().enumerate()
+            .filter_map(|(index, entry)| (!analysis_series::is_host_table(entry)).then_some(index))
+            .collect();
+        let count = vna_dataset_count + vna_table_indices.len();
         let rows = analysis_series::rows(&self.snapshot.datasets);
         let fallback = self.default_analysis_channels(&rows);
-        let selected = self.analysis_selection.keys.as_deref().unwrap_or(&fallback).to_vec();
 
-        // Group 1: [-] 数据 (matches py_vi_p0_tab0.png)
-        let data_title = if self.analysis_data_open { "[-] 数据" } else { "[+] 数据" };
-        if ui.add(egui::Button::new(egui::RichText::new(data_title).size(11.5).strong().color(p.text)).frame(false)).clicked() {
-            self.analysis_data_open = !self.analysis_data_open;
-        }
-        if self.analysis_data_open {
-            theme::group_box_frame(p).show(ui, |ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6., 5.);
+        let compact = height < 550.;
+        let control_height = if compact { 26. } else { 30. };
+        let group_frame = if compact {
+            theme::group_box_frame(p).inner_margin(Margin::symmetric(8., 5.))
+        } else {
+            theme::group_box_frame(p)
+        };
+        let data_height = if self.analysis_data_open { 107. } else { 34. };
+        let processing_height = if self.analysis_proc_open {
+            (height - data_height - 10. - 192.).clamp(221., 288.)
+        } else { 69. };
+        let list_chrome = if compact { 123. } else { 102. };
+        let list_height = (height - data_height - processing_height - 10. - list_chrome).max(84.);
+        group_frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if theme::section_disclosure(ui, self.analysis_data_open, "数据", p).clicked() {
+                self.analysis_data_open = !self.analysis_data_open;
+            }
+            if self.analysis_data_open {
                 ui.add_enabled_ui(!self.snapshot.busy, |ui| {
+                    ui.spacing_mut().button_padding.x = 4.;
+                    ui.spacing_mut().button_padding.y = 2.;
                     ui.columns(3, |cols| {
-                        if cols[0].add_sized([cols[0].available_width(), 24.0],
+                        if cols[0].add_sized([cols[0].available_width(), control_height],
                             egui::Button::new(egui::RichText::new("加载文件").color(Color32::WHITE).strong()).fill(p.accent)).clicked()
                         {
                             let paths = dialogs::open_files("打开振动/频谱数据文件", dialogs::DATA_FILTERS, true);
                             self.load_user_paths(paths);
                         }
-                        if cols[1].add_sized([cols[1].available_width(), 24.0],
-                            egui::Button::new("加载文件夹").wrap(false)).clicked() {
+                        if cols[1].add_sized([cols[1].available_width(), control_height],
+                            egui::Button::new("加载文件夹").wrap(true)).clicked() {
                             if let Some(dir) = dialogs::pick_folder("选择数据、连续记录或 DASP 目录") {
                                 self.load_user_paths(vec![dir]);
                                 self.page = NavPage::MainPlots;
                             }
                         }
-                        if cols[2].add_enabled(count > 0, egui::Button::new(egui::RichText::new("删除所选").color(Color32::WHITE).strong()).fill(p.danger).min_size(Vec2::new(cols[2].available_width(), 24.0))).clicked() {
+                        let size = egui::vec2(cols[2].available_width(), control_height);
+                        if theme::centered_button(&mut cols[2], size, count > 0,
+                            egui::Button::new(egui::RichText::new("删除所选").color(Color32::WHITE).strong()).fill(p.danger)).clicked() {
                             let mut unique = HashSet::new();
+                            let selected = self.analysis_selection.keys.as_deref().unwrap_or(&fallback);
                             let datasets: Vec<_> = selected.iter().map(|key| key.dataset).filter(|id| unique.insert(*id)).collect();
-                            let tables = if datasets.is_empty() { self.snapshot.active_table.into_iter().collect() } else { Vec::new() };
+                            let tables = if datasets.is_empty() {
+                                self.snapshot.active_table
+                                    .filter(|id| vna_table_indices.iter().any(|&idx| self.snapshot.tables[idx].id == *id))
+                                    .into_iter().collect()
+                            } else {
+                                Vec::new()
+                            };
                             self.runtime.request(Request::DeleteAnalysisSources { datasets, tables });
                         }
                     });
-                    ui.add_space(4.0);
                     ui.columns(3, |cols| {
-                        theme::gray_cell_bar(&mut cols[0], "FFT块长", p);
-                        cols[1].add(egui::DragValue::new(&mut self.analysis_opts.block_size)
+                        cols[0].add_sized([cols[0].available_width(), control_height], egui::Label::new("FFT块长"));
+                        cols[1].add_sized([cols[1].available_width(), control_height], egui::DragValue::new(&mut self.analysis_opts.block_size)
                             .speed(analysis_main_controls::FFT_STEP)
                             .clamp_range(analysis_main_controls::FFT_RANGE)
                             .update_while_editing(false));
-                        if cols[2].add_enabled(count > 0, egui::Button::new(egui::RichText::new("清空全部").color(Color32::WHITE).strong()).fill(p.danger).min_size(Vec2::new(cols[2].available_width(), 24.0)))
+                        let size = egui::vec2(cols[2].available_width(), control_height);
+                        if theme::centered_button(&mut cols[2], size, count > 0,
+                            egui::Button::new(egui::RichText::new("清空全部").color(Color32::WHITE).strong()).fill(p.danger))
                             .on_hover_text("关闭数据集和原始表格，保留曲线工作区").clicked()
                         {
                             self.runtime.request(Request::CloseDataSources);
@@ -1816,39 +2377,78 @@ impl VnaEguiApp {
                         }
                     });
                 });
-            });
-        }
-
-        ui.add_space(5.0);
-
-        // Group 2: 数据列表 (matches py_vi_p0_tab0.png)
-        theme::group_label_above(ui, "数据列表", p);
-        let list_height = (ui.ctx().screen_rect().height() - 484.0).clamp(84.0, 185.0);
-        theme::group_box_frame(p).show(ui, |ui| {
+            }
+        });
+        group_frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add_sized([62., 20.], egui::Label::new(egui::RichText::new("数据列表").size(12.).strong().color(p.text)));
             theme::white_list_frame(p).show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = 21.;
+                ui.spacing_mut().item_spacing.y = 3.;
                 egui::ScrollArea::vertical().id_source("analysis_series_scroll")
-                    .min_scrolled_height(84.0).max_height(list_height).auto_shrink([false, false]).show(ui, |ui| {
-                    if count == 0 {
-                        ui.label(egui::RichText::new("可点击「加载文件」或拖入数据文件。").size(11.5).color(p.muted_text));
-                    } else {
-                        ui.add_enabled_ui(!self.snapshot.busy, |ui| {
-                            for (index, row) in rows.iter().enumerate() {
-                                let label = if row.condition.is_empty() { row.label.clone() }
-                                    else { format!("{}（{}）", row.label, row.condition) };
-                                if ui.selectable_label(selected.contains(&row.key), label).clicked() {
-                                    self.analysis_selection.click(&rows, index, ui.input(|input| input.modifiers), &fallback);
-                                    self.plot_selected_analysis_channels();
-                                }
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                    .min_scrolled_height(74.0).max_height((list_height - 10.).max(74.)).auto_shrink([false, false]).show(ui, |ui| {
+                    ui.add_enabled_ui(!self.snapshot.busy, |ui| {
+                        self.render_analysis_channel_rows(ui, &rows, &fallback);
+                        for (t_idx, &table_idx) in vna_table_indices.iter().enumerate() {
+                            let entry = &self.snapshot.tables[table_idx];
+                            let active = self.snapshot.active_table == Some(entry.id);
+                            let cond_raw = entry.readme.as_ref()
+                                .and_then(|readme| readme.condition.as_deref())
+                                .filter(|value| !value.trim().is_empty())
+                                .unwrap_or(entry.notes.trim());
+                            let cond = cond_raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                            let cond = if cond.chars().count() > 40 {
+                                format!("{}...", cond.chars().take(39).collect::<String>())
+                            } else {
+                                cond
+                            };
+                            let label = if cond.is_empty() {
+                                entry.title()
+                            } else {
+                                format!("{}（{}）", entry.title(), cond)
+                            };
+                            let tooltip = if cond_raw.is_empty() {
+                                entry.source.display().to_string()
+                            } else {
+                                format!("{}\n工况: {cond_raw}", entry.source.display())
+                            };
+                            let row_idx = rows.len() + t_idx;
+                            let padding = ui.spacing().button_padding;
+                            let width = ui.available_width().max(0.);
+                            let mut text = egui::text::LayoutJob::simple(
+                                label,
+                                egui::TextStyle::Button.resolve(ui.style()),
+                                ui.visuals().text_color(),
+                                (width - 2. * padding.x).max(0.),
+                            );
+                            text.wrap.max_rows = 1;
+                            text.wrap.break_anywhere = true;
+                            let text = ui.fonts(|fonts| fonts.layout_job(text));
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(width, ui.spacing().interact_size.y),
+                                egui::Sense::click(),
+                            );
+                            let visuals = ui.style().interact_selectable(&response, active);
+                            if active || response.hovered() {
+                                ui.painter().rect(rect, visuals.rounding, visuals.weak_bg_fill, visuals.bg_stroke);
+                            } else if row_idx % 2 != 0 {
+                                ui.painter().rect_filled(rect, 0.0, p.panel_bg.gamma_multiply(0.65));
                             }
-                            for entry in &self.snapshot.tables {
-                                let active = self.snapshot.active_table == Some(entry.id);
-                                if ui.selectable_label(active, entry.title())
-                                    .on_hover_text(entry.source.display().to_string()).clicked() && !active {
-                                    self.runtime.request(Request::SelectTable { id: entry.id });
-                                }
+                            if t_idx + 1 < vna_table_indices.len() {
+                                ui.painter().hline(
+                                    rect.x_range(),
+                                    rect.bottom() + ui.spacing().item_spacing.y * 0.5,
+                                    Stroke::new(0.75, p.subtle_border),
+                                );
                             }
-                        });
-                    }
+                            let position = rect.left_center() + egui::vec2(padding.x, -text.size().y / 2.);
+                            ui.painter().galley(position, text, visuals.text_color());
+                            if response.on_hover_text(tooltip).clicked() && !active {
+                                self.runtime.request(Request::SelectTable { id: entry.id });
+                            }
+                        }
+                    });
                 });
             });
 
@@ -1887,36 +2487,51 @@ impl VnaEguiApp {
             }
 
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.spacing_mut().button_padding.x = 5.0;
-                if ui.button("全选").clicked() {
-                    self.analysis_selection.restore(Some(rows.iter().map(|row| row.key.clone()).collect()));
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let narrow = ui.available_width() < 240.;
+                ui.spacing_mut().button_padding.x = if narrow { 3. } else { 5. };
+                ui.spacing_mut().interact_size.y = control_height;
+                ui.spacing_mut().button_padding.y = 2.;
+                let label = if self.show_readme_panel { "收起 readme" } else { "查看 readme" };
+                let available = ui.available_width() - 3. * ui.spacing().item_spacing.x;
+                let mut font = egui::TextStyle::Button.resolve(ui.style());
+                if narrow { font.size = 11.5; }
+                let readme_min = ui.fonts(|fonts| fonts.layout_no_wrap(label.to_owned(),
+                    font.clone(), p.text).size().x)
+                    + 2. * ui.spacing().button_padding.x + 1.;
+                let button_width = (available * 0.22).min((available - readme_min) / 3.).floor().max(0.);
+                let readme_button_width = available - 3. * button_width - 1.;
+                let size = egui::vec2(button_width, control_height);
+                let button = |text| egui::Button::new(egui::RichText::new(text).font(font.clone())).wrap(false);
+                if theme::centered_button(ui, size, !self.snapshot.busy, button("全选")).clicked() {
+                    self.analysis_selection.replace(rows.iter().map(|row| row.key.clone()).collect());
                     self.plot_selected_analysis_channels();
                     self.status_toast = Some(format!("已选择 {} 个通道", rows.len()));
                 }
-                if ui.button("全不选").clicked() {
-                    self.analysis_selection.restore(Some(Vec::new()));
+                if theme::centered_button(ui, size, !self.snapshot.busy, button("全不选")).clicked() {
+                    self.analysis_selection.replace(Vec::new());
                     self.status_toast = Some("已取消选择所有通道".into());
                 }
-                if ui.add_enabled(count > 0 && !self.snapshot.busy, egui::Button::new("刷新")).clicked() {
+                if theme::centered_button(ui, size, count > 0 && !self.snapshot.busy, button("刷新")).clicked() {
                     self.runtime.request(Request::RefreshDataSources);
                 }
                 let preview = self.analysis_readme();
                 let available = preview.as_ref().is_some_and(AnalysisReadme::has_preview);
                 let summary = preview.map_or_else(|| "未加载数据".to_owned(), |readme| readme.summary());
-                let label = if self.show_readme_panel && available { "收起 readme" } else { "查看 readme" };
-                if ui.add_enabled(available, egui::Button::new(label).selected(self.show_readme_panel).wrap(false))
+                let size = egui::vec2(readme_button_width, control_height);
+                if theme::centered_button(ui, size, available,
+                    egui::Button::new(egui::RichText::new(label).font(font)).selected(self.show_readme_panel).wrap(false))
                     .on_hover_text(summary).clicked() {
                     self.show_readme_panel = !self.show_readme_panel;
                 }
             });
         });
+        group_frame.show(ui, |ui| self.render_analysis_processing(ui, p, processing_height));
+    }
 
-        ui.add_space(5.0);
-
-        // Group 3: [+] 主处理 (matches py_vi_p0_tab0.png)
-        let proc_header = ui.add(egui::Button::new(egui::RichText::new("[+] 主处理")
-            .size(11.5).strong().color(p.text)).frame(false))
+    fn render_analysis_processing(&mut self, ui: &mut egui::Ui, p: Palette, height: f32) {
+        ui.set_width(ui.available_width());
+        let proc_header = theme::section_disclosure(ui, self.analysis_proc_open, "主处理", p)
             .on_hover_text("单击展开或收起，右键打开更多参数与 IDE 标定");
         if proc_header.clicked() {
             self.analysis_proc_open = !self.analysis_proc_open;
@@ -1928,116 +2543,233 @@ impl VnaEguiApp {
             }
         });
         if self.analysis_proc_open {
-            theme::group_box_frame(p).show(ui, |ui| {
+            ui.scope(|ui| {
+                let compact = height < 255.;
+                let row_height = if compact { 20. } else { 26. };
+                ui.spacing_mut().interact_size.y = row_height;
+                ui.spacing_mut().button_padding.y = 2.;
+                ui.spacing_mut().item_spacing.y = if compact { 1. } else { 5. };
+                ui.spacing_mut().item_spacing.x = 5.;
+                let (label_width, time_field_width) = TimeWindowEdit::columns(ui);
+                let field_width = ui.available_width() - label_width - ui.spacing().item_spacing.x;
                 self.time_window_edit.render(ui, self.snapshot.dataset.as_deref(), &mut self.analysis_opts,
                     self.snapshot.busy, &mut self.status_toast);
-                ui.add_space(3.0);
-                egui::Grid::new("analysis_main_proc_grid").spacing([6.0, 4.0]).show(ui, |ui| {
-                    theme::gray_cell_label(ui, "PSD 来源", p);
-                    let mut from_time = self.analysis_psd_from_time;
-                    let psd_label = if from_time { "Periodogram from time" } else { "VNA raw aspec" };
-                    egui::ComboBox::from_id_source("vi_psd_src")
-                        .selected_text(psd_label)
-                        .width(150.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut from_time, false, "VNA raw aspec");
-                            ui.selectable_value(&mut from_time, true, "Periodogram from time");
-                        });
-                    if from_time != self.analysis_psd_from_time {
-                        self.change_analysis_psd_source(from_time);
-                    }
-                    ui.end_row();
-
-                    theme::gray_cell_label(ui, "物理量", p);
-                    egui::ComboBox::from_id_source("vi_proc_qty")
-                        .selected_text(match self.analysis_opts.quantity {
-                            Quantity::Original => "Original",
-                            Quantity::Acceleration => "Acceleration",
-                            Quantity::Velocity => "Velocity",
-                            Quantity::Displacement => "Displacement",
-                            Quantity::Force => "Force",
-                        })
-                        .width(150.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.analysis_opts.quantity, Quantity::Acceleration, "Acceleration");
-                            ui.selectable_value(&mut self.analysis_opts.quantity, Quantity::Velocity, "Velocity");
-                            ui.selectable_value(&mut self.analysis_opts.quantity, Quantity::Displacement, "Displacement");
-                            ui.selectable_value(&mut self.analysis_opts.quantity, Quantity::Force, "Force");
-                        });
-                    ui.end_row();
-
-                    theme::gray_cell_label(ui, "主图倍率", p);
-                    let mut scale = self.analysis_scale;
-                    if ui.add(egui::DragValue::new(&mut scale).speed(0.1).max_decimals(12)
-                        .clamp_range(vna_formats::project::ANALYSIS_SCALE_RANGE).update_while_editing(false))
-                        .on_hover_text("作用于主界面的时域、谱和传递率").changed()
-                    {
-                        self.change_analysis_scale(scale);
-                    }
-                    ui.end_row();
-
-                    ui.checkbox(&mut self.analysis_opts.filter.lowpass_enabled, "Low");
-                    ui.add(egui::DragValue::new(&mut self.analysis_opts.filter.lowpass_hz)
-                        .update_while_editing(false).suffix(" Hz")
-                        .clamp_range(analysis_main_controls::FILTER_FREQUENCY_RANGE));
-                    ui.end_row();
-
-                    ui.checkbox(&mut self.analysis_opts.filter.highpass_enabled, "High");
-                    ui.add(egui::DragValue::new(&mut self.analysis_opts.filter.highpass_hz)
-                        .update_while_editing(false).suffix(" Hz")
-                        .clamp_range(analysis_main_controls::FILTER_FREQUENCY_RANGE));
-                    ui.end_row();
-
-                    ui.checkbox(&mut self.analysis_opts.filter.detrend_enabled, "Detrend");
-                    ui.horizontal(|ui| {
-                        theme::gray_cell_label(ui, "Order", p);
-                        ui.add(egui::DragValue::new(&mut self.analysis_opts.filter.order)
-                            .update_while_editing(false).clamp_range(1..=12));
-                    });
-                    ui.end_row();
-                });
-
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    let has_data = self.snapshot.analysis.is_some();
-                    let selected_data = self.analysis_selection.keys.as_ref().is_some_and(|keys| !keys.is_empty());
-                    let can_redraw = [&self.upper, &self.lower, &self.third].iter().any(|panel| panel.cleared);
-                    ui.add_enabled_ui((has_data || selected_data || can_redraw) && !self.snapshot.busy, |ui| {
-                        if theme::primary_button(ui, "绘图", p).clicked() {
-                            if self.analysis_selection.keys.is_some() {
-                                self.analysis_redraw = Some(AnalysisRedraw::Immediate);
-                            } else if has_data {
-                                self.analysis_redraw = Some(AnalysisRedraw::Immediate);
-                            } else {
-                                for panel in [&mut self.upper, &mut self.lower, &mut self.third] {
-                                    panel.cleared = false;
-                                }
-                                self.prepare_replot([true; 3], PlotSlot::ALL.map(|slot| self.snapshot.plot_log(slot).is_some()));
-                                self.foundation_state.request_redraw();
-                            }
+                ui.add_enabled_ui(!self.snapshot.busy, |ui| {
+                    egui::Grid::new("analysis_main_proc_grid")
+                        .min_col_width(label_width).spacing([5.0, if compact { 1. } else { 5. }]).show(ui, |ui| {
+                        ui.label("PSD 来源");
+                        let mut from_time = self.analysis_psd_from_time;
+                        let psd_label = if from_time { "Periodogram from time" } else { "VNA raw aspec" };
+                        egui::ComboBox::from_id_source("vi_psd_src")
+                            .selected_text(psd_label)
+                            .width(field_width - 2. * ui.spacing().button_padding.x)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut from_time, false, "VNA raw aspec");
+                                ui.selectable_value(&mut from_time, true, "Periodogram from time");
+                            });
+                        if from_time != self.analysis_psd_from_time {
+                            self.change_analysis_psd_source(from_time);
                         }
-                    });
-                    let hold_txt = if self.analysis_hold_plots { "保持:开" } else { "保持:关" };
-                    if ui.add_enabled(!self.snapshot.busy, egui::SelectableLabel::new(self.analysis_hold_plots, hold_txt)).clicked() {
-                        self.analysis_hold_plots = !self.analysis_hold_plots;
-                        self.status_toast = Some(if self.analysis_hold_plots {
-                            "下一次绘图将保留当前曲线".into()
-                        } else {
-                            "下一次绘图将替换当前曲线".into()
-                        });
-                    }
-                    if ui.button("清空图像").clicked() {
-                        self.analysis_redraw = None;
-                        for panel in [&mut self.upper, &mut self.lower, &mut self.third] {
-                            panel.clear_curves();
+                        ui.end_row();
+
+                        ui.label("物理量");
+                        egui::ComboBox::from_id_source("vi_proc_qty")
+                            .selected_text(match self.analysis_opts.quantity {
+                                Quantity::Original => "Original",
+                                Quantity::Acceleration => "Acceleration",
+                                Quantity::Velocity => "Velocity",
+                                Quantity::Displacement => "Displacement",
+                                Quantity::Force => "Force",
+                            })
+                            .width(field_width - 2. * ui.spacing().button_padding.x)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.analysis_opts.quantity, Quantity::Acceleration, "Acceleration");
+                                ui.selectable_value(&mut self.analysis_opts.quantity, Quantity::Velocity, "Velocity");
+                                ui.selectable_value(&mut self.analysis_opts.quantity, Quantity::Displacement, "Displacement");
+                                ui.selectable_value(&mut self.analysis_opts.quantity, Quantity::Force, "Force");
+                            });
+                        ui.end_row();
+
+                        ui.label("主图倍率");
+                        let mut scale = self.analysis_scale;
+                        if ui.add_sized([field_width, row_height], egui::DragValue::new(&mut scale).speed(0.1).fixed_decimals(6)
+                            .clamp_range(vna_formats::project::ANALYSIS_SCALE_RANGE).update_while_editing(false))
+                            .on_hover_text("作用于主界面的时域、谱和传递率").changed()
+                        {
+                            self.change_analysis_scale(scale);
                         }
-                        self.foundation_state.clear_plots();
-                    }
-                    if ui.button("导出数据").clicked() {
-                        self.export_active_analysis_plot();
-                    }
+                        ui.end_row();
+
+                        ui.checkbox(&mut self.analysis_opts.filter.lowpass_enabled, "Low");
+                        ui.add_sized([field_width, row_height], egui::DragValue::new(&mut self.analysis_opts.filter.lowpass_hz)
+                            .update_while_editing(false).fixed_decimals(2).suffix(" Hz")
+                            .clamp_range(analysis_main_controls::FILTER_FREQUENCY_RANGE));
+                        ui.end_row();
+
+                        ui.checkbox(&mut self.analysis_opts.filter.highpass_enabled, "High");
+                        ui.add_sized([field_width, row_height], egui::DragValue::new(&mut self.analysis_opts.filter.highpass_hz)
+                            .update_while_editing(false).fixed_decimals(2).suffix(" Hz")
+                            .clamp_range(analysis_main_controls::FILTER_FREQUENCY_RANGE));
+                        ui.end_row();
+
+                        ui.checkbox(&mut self.analysis_opts.filter.detrend_enabled, "Detrend");
+                        ui.horizontal(|ui| {
+                            ui.add_sized([time_field_width, row_height], egui::Label::new("Order"));
+                            ui.add_sized([field_width - time_field_width - ui.spacing().item_spacing.x, row_height],
+                                egui::DragValue::new(&mut self.analysis_opts.filter.order)
+                                .update_while_editing(false).clamp_range(1..=12));
+                        });
+                        ui.end_row();
+                    });
                 });
             });
+        }
+        self.render_analysis_commands(ui, p);
+    }
+
+    fn render_analysis_commands(&mut self, ui: &mut egui::Ui, p: Palette) {
+        ui.scope(|ui| {
+            let narrow = ui.available_width() < 240.;
+            ui.spacing_mut().item_spacing.x = 5.;
+            ui.spacing_mut().button_padding.x = if narrow { 2. } else { 4. };
+            ui.spacing_mut().button_padding.y = 2.;
+            ui.spacing_mut().interact_size.y = 30.;
+            let label = |text| {
+                let text = egui::RichText::new(text);
+                if narrow { text.size(11.5) } else { text }
+            };
+            ui.columns(4, |cols| {
+                let size = egui::vec2(cols[0].available_width(), 30.);
+                let can_edit = !self.snapshot.busy;
+                if theme::centered_button(&mut cols[0], size, can_edit, egui::Button::new(
+                    label("绘图").color(Color32::WHITE).strong())
+                    .fill(p.accent)).clicked()
+                {
+                    self.plot_current_analysis();
+                }
+                let hold_label = if self.analysis_hold_plots { "保持:开" } else { "保持:关" };
+                if theme::centered_button(&mut cols[1], size, can_edit, egui::Button::new(label(hold_label))
+                    .selected(self.analysis_hold_plots)).clicked()
+                {
+                    self.analysis_hold_plots = !self.analysis_hold_plots;
+                    self.status_toast = Some(if self.analysis_hold_plots {
+                        "保持已开启：下一次绘图会叠加到当前图像".into()
+                    } else {
+                        "保持已关闭：下一次绘图会先清空旧曲线".into()
+                    });
+                }
+                if theme::centered_button(&mut cols[2], size, can_edit, egui::Button::new(label("清空图像"))).clicked() {
+                    self.clear_analysis_plots();
+                }
+                if cols[3].add_sized(size, egui::Button::new(label("导出数据"))).clicked() {
+                    self.export_active_analysis_plot();
+                }
+            });
+        });
+    }
+
+    fn render_analysis_channel_rows(
+        &mut self, ui: &mut egui::Ui, rows: &[analysis_series::Row], fallback: &[AnalysisChannelKey],
+    ) {
+        use crate::workspace_target_selection::TargetKey;
+        if rows.is_empty() {
+            return;
+        }
+        let ordered: Vec<_> = rows.iter().map(|row| row.key.clone()).collect();
+        let focus = ui.make_persistent_id("analysis_channel_list");
+        let focused = ui.is_enabled() && !self.show_analysis_advanced
+            && ui.memory(|memory| memory.has_focus(focus));
+        let mut scroll_to = None;
+        if focused {
+            ui.memory_mut(|memory| memory.set_focus_lock_filter(focus, egui::EventFilter {
+                vertical_arrows: true, ..Default::default()
+            }));
+            let before = self.analysis_selection.current_index(&ordered);
+            let stride = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+            let page = ((ui.clip_rect().height() / stride) as usize).saturating_sub(1).max(1);
+            let mut replot = false;
+            ui.input_mut(|input| input.events.retain(|event| {
+                let egui::Event::Key { key, pressed: true, modifiers, .. } = event else { return true };
+                if modifiers.alt { return true; }
+                let action = match key {
+                    egui::Key::ArrowUp => TargetKey::Up,
+                    egui::Key::ArrowDown => TargetKey::Down,
+                    egui::Key::Home => TargetKey::Home,
+                    egui::Key::End => TargetKey::End,
+                    egui::Key::PageUp => TargetKey::PageUp,
+                    egui::Key::PageDown => TargetKey::PageDown,
+                    egui::Key::Space => TargetKey::Space,
+                    egui::Key::A if modifiers.command && !modifiers.shift => TargetKey::All,
+                    _ => return true,
+                };
+                replot |= self.analysis_selection.navigate(&ordered, action, page, *modifiers, fallback);
+                false
+            }));
+            if replot {
+                self.plot_selected_analysis_channels();
+            }
+            scroll_to = self.analysis_selection.current_index(&ordered).filter(|index| Some(*index) != before);
+        }
+        let current = self.analysis_selection.current_index(&ordered);
+        ui.interact(ui.clip_rect(), focus, egui::Sense::focusable_noninteractive());
+        for (index, row) in rows.iter().enumerate() {
+            let selected = self.analysis_selection.keys.as_deref().unwrap_or(fallback).contains(&row.key);
+            let label = if row.condition.is_empty() { row.label.clone() }
+                else { format!("{}（{}）", row.label, row.condition) };
+            let padding = ui.spacing().button_padding;
+            let width = ui.available_width().max(0.);
+            let mut text = egui::text::LayoutJob::simple(label.clone(), egui::TextStyle::Button.resolve(ui.style()),
+                ui.visuals().text_color(), (width - 2. * padding.x).max(0.));
+            text.wrap.max_rows = 1;
+            text.wrap.break_anywhere = true;
+            let text = ui.fonts(|fonts| fonts.layout_job(text));
+            let sense = egui::Sense { focusable: false, ..egui::Sense::click_and_drag() };
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(width, ui.spacing().interact_size.y), sense);
+            let visuals = ui.style().interact_selectable(&response, selected);
+            let p = Palette::of(self.dark);
+            if selected || response.hovered() {
+                ui.painter().rect(rect, visuals.rounding, visuals.weak_bg_fill, visuals.bg_stroke);
+            } else if index % 2 != 0 {
+                ui.painter().rect_filled(rect, 0.0, p.panel_bg.gamma_multiply(0.65));
+            }
+            if index + 1 < rows.len() {
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.bottom() + ui.spacing().item_spacing.y * 0.5,
+                    Stroke::new(0.75, p.subtle_border),
+                );
+            }
+            let position = rect.left_center() + egui::vec2(padding.x, -text.size().y / 2.);
+            ui.painter().galley(position, text, visuals.text_color());
+            if focused && current == Some(index) {
+                ui.painter().rect_stroke(rect.shrink(1.), 0., ui.visuals().selection.stroke);
+            }
+            if scroll_to == Some(index) && !ui.clip_rect().contains_rect(rect) {
+                ui.scroll_to_rect(rect, Some(egui::Align::Center));
+            }
+            let response = response.on_hover_text(format!("{label}\n提示：拖动到右侧任意图窗可仅在该图窗绘制"));
+            if response.is_pointer_button_down_on() || response.clicked() {
+                ui.memory_mut(|memory| {
+                    if !memory.has_focus(focus) { memory.request_focus(focus); }
+                });
+            }
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                let current_selected = self.analysis_selection.keys.as_deref().unwrap_or(fallback);
+                let drag_keys = if selected && !current_selected.is_empty() {
+                    current_selected.to_vec()
+                } else {
+                    vec![row.key.clone()]
+                };
+                let drag_label = if drag_keys.len() == 1 {
+                    row.label.clone()
+                } else {
+                    format!("{} 等 {} 个通道", row.label, drag_keys.len())
+                };
+                self.dragging_analysis_channels = Some((drag_keys, drag_label));
+            }
+            if response.clicked() && self.analysis_selection.click(&ordered, index, ui.input(|input| input.modifiers), fallback) {
+                self.plot_selected_analysis_channels();
+            }
         }
     }
 
@@ -2086,25 +2818,28 @@ impl VnaEguiApp {
     }
 
     fn analysis_readme(&self) -> Option<AnalysisReadme<'_>> {
-        if let Some(table) = self.snapshot.tables.iter().find(|table| Some(table.id) == self.snapshot.active_table) {
+        if let Some(table) = self.snapshot.tables.iter().find(|table| {
+            !analysis_series::is_host_table(table) && Some(table.id) == self.snapshot.active_table
+        }) {
             return Some(AnalysisReadme {
                 name: table.source.file_name().and_then(|name| name.to_str()).unwrap_or(&self.snapshot.session.title),
                 details: table.readme.as_deref(),
-                notes: &table.notes,
+                notes: table.notes.as_str().into(),
             });
         }
+        let vna_datasets = || self.snapshot.datasets.iter().filter(|entry| !analysis_series::is_host_dataset(entry));
         let entry = match self.analysis_selection.keys.as_deref() {
-            Some(keys) => self.snapshot.datasets.iter().find(|entry| {
+            Some(keys) => vna_datasets().find(|entry| {
                 keys.iter().any(|key| key.dataset == entry.id)
-            }).or_else(|| self.snapshot.datasets.last()),
-            None => self.snapshot.datasets.iter().find(|entry| Some(entry.id) == self.snapshot.active_dataset)
-                .or_else(|| self.snapshot.datasets.last()),
+            }).or_else(|| vna_datasets().last()),
+            None => vna_datasets().find(|entry| Some(entry.id) == self.snapshot.active_dataset)
+                .or_else(|| vna_datasets().last()),
         };
         let entry = entry?;
         Some(AnalysisReadme {
             name: entry.source.file_name().and_then(|name| name.to_str()).unwrap_or(&entry.dataset.title),
             details: entry.readme.as_deref(),
-            notes: &entry.notes,
+            notes: analysis_series::condition_note(entry),
         })
     }
 
@@ -2115,8 +2850,41 @@ impl VnaEguiApp {
         }
     }
 
+    fn plot_current_analysis(&mut self) {
+        match self.analysis_selection.keys.as_deref() {
+            Some([]) => self.status_toast = Some("No channels selected".into()),
+            Some(_) => self.analysis_redraw = Some(AnalysisRedraw::Immediate),
+            None if self.snapshot.analysis.is_some() => {
+                self.analysis_redraw = Some(AnalysisRedraw::Immediate);
+            }
+            None if self.snapshot.dataset.is_some() || self.snapshot.active_table.is_some()
+                || PlotSlot::ALL.iter().any(|&slot| {
+                    self.snapshot.plot_log(slot).is_some() || !self.snapshot.plot_curves(slot).is_empty()
+                }) =>
+            {
+                self.prepare_replot([true; 3], PlotSlot::ALL.map(|slot| self.snapshot.plot_log(slot).is_some()));
+                for panel in [&mut self.upper, &mut self.lower, &mut self.third] {
+                    panel.cleared = false;
+                }
+                self.foundation_state.request_redraw();
+            }
+            None => self.status_toast = Some("No channels selected".into()),
+        }
+    }
+
+    fn clear_analysis_plots(&mut self) {
+        self.analysis_redraw = None;
+        for panel in [&mut self.upper, &mut self.lower, &mut self.third] {
+            panel.clear_curves();
+        }
+        self.foundation_state.clear_plots();
+        self.status_toast = Some("已清空分析图像".into());
+    }
+
     fn plot_selected_analysis_channels(&mut self) {
         let Some(keys) = self.analysis_selection.keys.clone().filter(|keys| !keys.is_empty()) else { return; };
+        self.main_analysis_status = Some(format!("Plotted {} selected channel(s)", keys.len()));
+        self.status_toast = None;
         let pairing = keys.len() == 2;
         if self.snapshot.active_table.is_some() {
             self.runtime.request(Request::SelectDataset { id: keys[0].dataset });
@@ -2235,6 +3003,7 @@ impl VnaEguiApp {
                     self.plot_selected_analysis_channels();
                 }
             } else {
+                self.foundation_state.request_redraw();
                 self.runtime.request(Request::AnalyzeSelection { jobs });
                 self.status_toast = Some("已提交所选数据后台重算…".into());
             }
@@ -2242,6 +3011,7 @@ impl VnaEguiApp {
         }
         let Some(current) = &self.snapshot.analysis else { return; };
         if matches!(redraw, AnalysisRedraw::AfterEdit(_)) && current.options == self.analysis_opts { return; }
+        self.foundation_state.request_redraw();
         for panel in [&mut self.upper, &mut self.lower, &mut self.third] {
             panel.cleared = false;
         }
@@ -2265,18 +3035,65 @@ impl VnaEguiApp {
         }
         let panels = [&self.upper, &self.lower, &self.third];
         let visible = if self.single_plot { &panels[..1] } else { &panels[..] };
-        if !visible.iter().any(|panel| !panel.cleared && panel.trace == TraceKind::Frf
-            && !panel.source_delete_pending_replot()) { return false; }
-        let Some(keys) = self.upper.analysis_channels.as_deref() else { return false; };
-        let Some(input) = self.snapshot.selected_transfer_input(keys) else { return false; };
-        if self.snapshot.selected_transfer(&input).is_none() {
-            self.runtime.request(Request::CalculateSelectedTransfer { input });
-            return true;
+        for panel in visible {
+            if panel.cleared || panel.trace != TraceKind::Frf || panel.source_delete_pending_replot() {
+                continue;
+            }
+            let Some(keys) = panel.analysis_channels.as_deref() else { continue; };
+            let Some(input) = self.snapshot.selected_transfer_input(keys) else { continue; };
+            if self.snapshot.selected_transfer(&input).is_none() {
+                self.runtime.request(Request::CalculateSelectedTransfer { input });
+                return true;
+            }
         }
         false
     }
 
+    fn plot_channels_in_single_slot(&mut self, slot: PlotSlot, keys: Vec<AnalysisChannelKey>, label: &str) {
+        if keys.is_empty() {
+            return;
+        }
+        let slot_index = match slot {
+            PlotSlot::Upper => 0,
+            PlotSlot::Lower => 1,
+            PlotSlot::Third => 2,
+        };
+        let slot_name = match slot {
+            PlotSlot::Upper => "图窗 1",
+            PlotSlot::Lower => "图窗 2",
+            PlotSlot::Third => "图窗 3",
+        };
+        self.analysis_plot_open[slot_index] = true;
+        self.active_plot = slot;
+        let active = self.snapshot.datasets.iter().find(|entry| Some(entry.id) == self.snapshot.active_dataset);
+        if self.snapshot.plot_log(slot).is_some() || self.snapshot.plot_curves(slot).iter().any(|id| {
+            !active.is_some_and(|entry| entry.vna_curves.contains(id))
+        }) {
+            self.runtime.request(Request::Workspace(WorkspaceRequest::ClearPlot { slot }));
+        }
+        let panel = match slot {
+            PlotSlot::Upper => &mut self.upper,
+            PlotSlot::Lower => &mut self.lower,
+            PlotSlot::Third => &mut self.third,
+        };
+        if let Err(error) = panel.before_replot(self.analysis_hold_plots, self.snapshot.plot_log(slot).is_some()) {
+            self.status_toast = Some(error.to_string());
+        }
+        panel.analysis_channels = Some(Arc::from(keys));
+        panel.cleared = false;
+        panel.reset_curve_view();
+        panel.reset_view_once = true;
+        self.status_toast = Some(format!("已将「{label}」仅绘制到{slot_name}"));
+    }
+
     fn render_main_plots(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let configured = (self.product == Product::Test && self.snapshot.channels.is_empty()
+            && self.snapshot.dataset.is_none() && !self.snapshot.running).then(|| {
+                let mut snapshot = self.snapshot.clone();
+                snapshot.session.clone_from(&self.session_draft);
+                snapshot
+            });
+        let snapshot = configured.as_ref().unwrap_or(&self.snapshot);
         let acquisition_visibility: Vec<_>;
         let visible = if self.product == Product::Test {
             acquisition_visibility = acquisition_view::plot_visibility(
@@ -2285,6 +3102,9 @@ impl VnaEguiApp {
         } else {
             &self.visible_channels
         };
+        let restore_cleared_analysis = self.product == Product::Analysis
+            && [&self.upper, &self.lower, &self.third].iter().all(|panel| panel.cleared);
+        let previous_traces = [&self.upper, &self.lower, &self.third].map(|panel| panel.trace);
         let usb_range = if self.product == Product::Test && self.snapshot.backend == "usb"
             && self.snapshot.dataset.is_none() {
             self.acq_state.usb_ranges.axis_range(&self.session_draft, &self.snapshot.session)
@@ -2296,6 +3116,8 @@ impl VnaEguiApp {
         }
         let count = if self.single_plot { 1 } else if self.product == Product::Analysis { 3 } else { 2 };
         let mut panels = [&mut self.upper, &mut self.lower, &mut self.third];
+        let empty_stack = self.product == Product::Analysis && panels.iter_mut().take(count)
+            .zip(PlotSlot::ALL).all(|(panel, slot)| panel.can_use_empty_axes(snapshot, slot, visible, p.dark));
         let mut links = [None; 3];
         if self.link_x_axes {
             for first in 0..count {
@@ -2312,15 +3134,35 @@ impl VnaEguiApp {
             }
         }
         let available = ui.available_height();
-        let gap = 8.;
+        let spacing = ui.spacing().item_spacing.y;
         const HANDLE: f32 = 5.;
         const MIN_PANE_HEIGHT: f32 = 150.;
+        const COLLAPSED_PLOT_HEIGHT: f32 = 28.;
+        let drag_active = self.product == Product::Analysis && self.dragging_analysis_channels.is_some();
+        let drag_pointer = drag_active.then(|| {
+            ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
+        }).flatten();
+        let drag_released = drag_active && ui.input(|i| !i.pointer.primary_down());
+        let mut drop_slot: Option<PlotSlot> = None;
         let split = self.product == Product::Test && count == 2;
-        let split_room = (available - HANDLE - 2. * ui.spacing().item_spacing.y).max(1.);
+        let collapsible_analysis = self.product == Product::Analysis && count == 3;
+        if collapsible_analysis && !self.analysis_plot_open.iter().any(|&open| open) {
+            self.analysis_plot_open[0] = true;
+        }
+        let open_count = if collapsible_analysis {
+            self.analysis_plot_open.iter().filter(|&&open| open).count().max(1)
+        } else {
+            count
+        };
+        let collapsed_count = if collapsible_analysis { count - open_count } else { 0 };
+        let split_room = (available - HANDLE - 2. * spacing).max(1.);
         let upper_height = crate::acquisition_plot_split::upper_height;
         let split_upper = upper_height(split_room, self.acquisition_plot_split * split_room, MIN_PANE_HEIGHT);
-        let height = (available - gap * (count - 1) as f32) / count as f32;
-        let mut render = |ui: &mut egui::Ui, height| {
+        let height = ((available - spacing * (count - 1) as f32 - COLLAPSED_PLOT_HEIGHT * collapsed_count as f32)
+            / open_count as f32)
+            .max(1.);
+        let can_collapse = open_count > 1;
+        let mut render = |ui: &mut egui::Ui, expanded_height: f32| {
             let mut updated_mode = None;
             for (index, panel) in panels.iter_mut().take(count).enumerate() {
                 if index != 0 {
@@ -2340,25 +3182,59 @@ impl VnaEguiApp {
                         }
                         let color = if handle.hovered() || handle.dragged() { p.accent } else { p.border };
                         ui.painter().hline(rect.x_range(), rect.center().y, egui::Stroke::new(1., color));
-                    } else {
-                        ui.add_space(gap);
                     }
                 }
-                let height = if split {
+                let slot_height = if split {
                     if index == 0 { split_upper } else { split_room - split_upper }
+                } else if collapsible_analysis && !self.analysis_plot_open[index] {
+                    COLLAPSED_PLOT_HEIGHT
                 } else {
-                    height
+                    expanded_height
                 };
                 if let Some(mode) = updated_mode { panel.set_interaction_mode(mode); }
                 let before = panel.interaction_mode();
                 let slot = PlotSlot::ALL[index];
+                let slot_origin = ui.cursor().min;
+                let slot_width = ui.available_width();
                 let active = if self.product == Product::Test {
-                    plot::render_plot_panel_with_axis_strip(ui, panel, &self.snapshot, slot,
-                        visible, p, height, links[index], &mut self.status_toast)
+                    if self.show_inspector && self.page == NavPage::MainPlots {
+                        plot::render_plot_panel_acquisition_canvas(ui, panel, snapshot, slot,
+                            visible, p, slot_height, links[index], &mut self.status_toast)
+                    } else {
+                        plot::render_plot_panel_with_axis_strip(ui, panel, snapshot, slot,
+                            visible, p, slot_height, links[index], &mut self.status_toast)
+                    }
+                } else if collapsible_analysis {
+                    plot::render_plot_panel_analysis_collapsible(
+                        ui, panel, &self.snapshot, slot, visible, p, slot_height, links[index],
+                        empty_stack, &mut self.analysis_plot_open[index], can_collapse, &mut self.status_toast,
+                    )
                 } else {
                     plot::render_plot_panel_analysis_style(ui, panel, &self.snapshot, slot,
-                        visible, p, height, links[index], &mut self.status_toast)
+                        visible, p, slot_height, links[index], empty_stack, &mut self.status_toast)
                 };
+                if drag_active {
+                    let slot_rect = egui::Rect::from_min_size(slot_origin, egui::vec2(slot_width, slot_height));
+                    if drag_pointer.is_some_and(|pos| slot_rect.contains(pos)) {
+                        ui.painter().rect_filled(slot_rect, Rounding::same(6.0), p.accent.gamma_multiply(0.11));
+                        ui.painter().rect_stroke(slot_rect.shrink(1.0), Rounding::same(6.0), Stroke::new(2.0, p.accent));
+                        let hint_text = format!("释放以仅绘制到图窗 {}", index + 1);
+                        let galley = ui.painter().layout_no_wrap(
+                            hint_text,
+                            egui::FontId::proportional(12.5),
+                            Color32::WHITE,
+                        );
+                        let pill = egui::Rect::from_center_size(
+                            slot_rect.center(),
+                            galley.size() + egui::vec2(18.0, 10.0),
+                        );
+                        ui.painter().rect_filled(pill, Rounding::same(12.0), p.accent.gamma_multiply(0.92));
+                        ui.painter().galley(pill.center() - galley.size() * 0.5, galley, Color32::WHITE);
+                        if drag_released {
+                            drop_slot = Some(slot);
+                        }
+                    }
+                }
                 if active { self.active_plot = slot; }
                 if self.product == Product::Test && before != panel.interaction_mode() {
                     updated_mode = Some(panel.interaction_mode());
@@ -2368,10 +3244,32 @@ impl VnaEguiApp {
                 for panel in &mut panels { panel.set_interaction_mode(mode); }
             }
         };
-        if count == 3 && height < 110. {
-            egui::ScrollArea::vertical().id_source("analysis_plot_stack").show(ui, |ui| render(ui, 110.));
+        let minimum_plot_height = if ui.available_width() < plot::ANALYSIS_PLOT_TOOLBAR_WIDTH {
+            172. // The toolbar wraps when the window or inspector leaves a narrow plot column.
+        } else {
+            110.
+        };
+        if count == 3 && height < minimum_plot_height {
+            egui::ScrollArea::vertical().id_source("analysis_plot_stack")
+                .show(ui, |ui| render(ui, minimum_plot_height));
         } else {
             render(ui, height);
+        }
+        if let Some(slot) = drop_slot {
+            if let Some((keys, label)) = self.dragging_analysis_channels.take() {
+                self.plot_channels_in_single_slot(slot, keys, &label);
+            }
+        }
+        if restore_cleared_analysis
+            && [&self.upper, &self.lower, &self.third].map(|panel| panel.trace) != previous_traces
+        {
+            let selected = match self.analysis_selection.keys.as_deref() {
+                Some(keys) => !keys.is_empty(),
+                None => !self.default_analysis_channels(&analysis_series::rows(&self.snapshot.datasets)).is_empty(),
+            };
+            if selected {
+                self.plot_current_analysis();
+            }
         }
     }
 
@@ -2389,9 +3287,7 @@ impl VnaEguiApp {
                 let text = editor.text().replace("\r\n", "\n").replace('\r', "\n");
                 let condition = vna_formats::text::condition_number(&path)
                     .and_then(|number| vna_formats::text::condition_for_number(&text, number));
-                if let Some(condition) = condition {
-                    self.notes_draft = condition.to_owned();
-                }
+                self.notes_draft = condition.unwrap_or(&self.snapshot.notes).to_owned();
                 self.condition_notes_edited = false;
                 self.condition_readme = Some((path, editor, text));
             }
@@ -2474,19 +3370,25 @@ impl VnaEguiApp {
             return;
         }
 
-        // Exact Python MainWindow 2x2 full-height equal-row grid (matches py_test_main.png):
-        let avail_h = ui.available_height().max(440.0);
-        let row_h = ((avail_h - 6.0) * 0.5).max(210.0);
-        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-        ui.spacing_mut().button_padding = Vec2::new(5.0, 3.0);
-        ui.spacing_mut().interact_size.x = 28.0;
-        let dense_frame = |p: Palette| theme::group_box_frame(p).inner_margin(Margin::symmetric(7.0, 6.0));
+        let row_h = ((ui.available_height() - 8.0) * 0.5).max(1.0);
+        let compact = row_h < 282.0;
+        let control_h = if compact { 20.0 } else { 26.0 };
+        let gap = if compact { 3.0 } else { 8.0 };
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        ui.spacing_mut().button_padding = Vec2::new(5.0, if compact { 2.0 } else { 5.0 });
+        ui.spacing_mut().interact_size = Vec2::new(28.0, control_h);
+        let dense_frame = |p: Palette| theme::group_box_frame(p).fill(p.panel_bg).inner_margin(Margin::symmetric(7.0, 6.0));
+        let fit_group = |ui: &mut egui::Ui| {
+            ui.set_height((row_h - 14.0).max(1.0));
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, gap);
+            ui.set_width(ui.available_width());
+        };
         // Row 1: (0,0) 通道设置 | (0,1) 频率范围
         ui.columns(2, |cols| {
             // (0,0) 通道设置 (_build_legacy_channel_panel)
             cols[0].vertical(|ui| {
                 dense_frame(p).show(ui, |ui| {
-                    ui.set_min_height((row_h - 14.0).max(190.0));
+                    fit_group(ui);
                     theme::legacy_panel_header(ui, "通道设置", p);
                     ui.add_space(2.0);
                     let ch_len = self.session_draft.ai_channels.len();
@@ -2498,12 +3400,12 @@ impl VnaEguiApp {
                         }).collect();
                         let (ch_disp, mut ch_enabled) = {
                             let ch = &self.session_draft.ai_channels[idx];
-                            let d = if ch.label.is_empty() { ch.name.clone() } else { format!("{}  {}", ch.name, ch.label) };
+                            let d = if ch.coupling == "bias" { format!("{}  C", ch.name) } else { ch.name.clone() };
                             (d, ch.enabled)
                         };
                         ui.horizontal(|ui| {
                             egui::ComboBox::from_id_source("legacy_ch_sel")
-                                .width((ui.available_width() - 56.0).max(48.0))
+                                .width((ui.available_width() - 72.0).max(48.0))
                                 .selected_text(&ch_disp)
                                 .show_ui(ui, |ui| {
                                     for (i, n) in ch_names.iter().enumerate() {
@@ -2553,20 +3455,34 @@ impl VnaEguiApp {
                                     ui.selectable_value(&mut ch.coupling, "bias".into(), "bias");
                                 }));
                         });
-                        // Push bottom 4 channel-label/sensitivity rows cleanly toward card bottom (like py_test_main.png)
-                        let rem = (ui.available_height() - 102.0).max(6.0);
-                        ui.add_space(rem);
+                        let rem = ui.available_height() - (4.0 * control_h + 3.0 * gap);
+                        if rem > gap { ui.add_space(rem - gap); }
                         let ch = &mut self.session_draft.ai_channels[idx];
-                        theme::gray_cell_bar(ui, "通道标签", p);
+                        theme::legacy_control_bar(ui, "通道标签", p);
                         ui.add_enabled_ui(idle, |ui| {
-                            ui.add(egui::TextEdit::singleline(&mut ch.label).desired_width(f32::INFINITY).hint_text(&ch.name));
+                            let label_w = ui.available_width();
+                            ui.add_sized(
+                                [label_w, control_h],
+                                egui::TextEdit::singleline(&mut ch.label)
+                                    .hint_text(&ch.name)
+                                    .min_size(Vec2::new(label_w, control_h))
+                                    .vertical_align(egui::Align::Center),
+                            );
                             ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut ch.sensitivity).speed(0.1).clamp_range(1e-6..=1e6));
-                                ui.add(egui::TextEdit::singleline(&mut ch.engineering_unit).desired_width((ui.available_width() - 32.0).max(32.0)));
+                                ui.add_sized([46.0, control_h],
+                                    egui::DragValue::new(&mut ch.sensitivity).speed(0.1).clamp_range(-1e6..=1e6));
+                                let unit_w = (ui.available_width() - 34.0).max(20.0);
+                                ui.add_sized(
+                                    [unit_w, control_h],
+                                    egui::TextEdit::singleline(&mut ch.engineering_unit)
+                                        .min_size(Vec2::new(unit_w, control_h))
+                                        .vertical_align(egui::Align::Center),
+                                );
                                 theme::gray_cell_label(ui, "/V", p);
                             });
                             ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut ch.db_reference).speed(0.01).clamp_range(1e-12..=1e12));
+                                ui.add_sized([(ui.available_width() - 40.0).max(32.0), control_h],
+                                    egui::DragValue::new(&mut ch.db_reference).speed(0.01).clamp_range(1e-12..=1e12));
                                 theme::gray_cell_label(ui, "0dB", p);
                             });
                         });
@@ -2577,13 +3493,14 @@ impl VnaEguiApp {
             // (0,1) 频率范围 (_build_legacy_frequency_panel)
             cols[1].vertical(|ui| {
                 dense_frame(p).show(ui, |ui| {
-                    ui.set_min_height((row_h - 14.0).max(190.0));
+                    fit_group(ui);
                     theme::legacy_panel_header(ui, "频率范围", p);
                     ui.add_space(2.0);
                     ui.set_enabled(idle);
                     let acq = &mut self.session_draft.acquisition;
                     let bw_text = if acq.bandwidth_hz >= 1000.0 {
-                        format!("BW={:.2}KHz", acq.bandwidth_hz / 1000.0)
+                        let value = acq.bandwidth_hz / 1000.0;
+                        if value.fract() == 0.0 { format!("BW={value:.1}KHz") } else { format!("BW={value:.2}KHz") }
                     } else {
                         format!("BW={:.0}Hz", acq.bandwidth_hz)
                     };
@@ -2607,33 +3524,30 @@ impl VnaEguiApp {
                                 }
                             }
                         });
-                    theme::gray_cell_bar(ui, "抗混叠滤波", p);
-                    theme::gray_cell_bar(ui, "记录长度", p);
-                    ui.horizontal(|ui| {
-                        theme::gray_cell_label(ui, "2048", p);
-                        ui.add(egui::DragValue::new(&mut acq.frame_size).speed(128.0).clamp_range(128..=65536));
-                        theme::gray_cell_label(ui, "8192", p);
-                    });
-                    let mut slider_val = (acq.frame_size as i32).clamp(128, 16384);
-                    if ui.add(egui::Slider::new(&mut slider_val, 512..=8192).show_value(false)).changed() {
-                        acq.frame_size = ((slider_val / 256).max(1) * 256) as usize;
+                    ui.add_enabled(false, egui::Button::new("抗混叠滤波")
+                        .min_size(Vec2::new(ui.available_width(), control_h)));
+                    theme::legacy_control_bar(ui, "记录长度", p);
+                    theme::legacy_number_row(ui, "2048", "8192", control_h,
+                        egui::DragValue::new(&mut acq.frame_size).speed(128.0).clamp_range(128..=1_048_576), p);
+                    let mut slider_val = acq.frame_size.clamp(2048, 8192);
+                    if theme::legacy_slider(ui, egui::Slider::new(&mut slider_val, 2048..=8192), p).changed() {
+                        acq.frame_size = [2048usize, 4096, 8192].into_iter()
+                            .min_by_key(|size| size.abs_diff(slider_val)).unwrap_or(4096);
                     }
-                    let rem = (ui.available_height() - 28.0).max(6.0);
-                    ui.add_space(rem);
+                    let rem = ui.available_height() - control_h - gap;
+                    if rem > gap { ui.add_space(rem - gap); }
                     let df = acq.sample_rate / acq.frame_size.max(1) as f64;
-                    theme::gray_cell_bar(ui, &format!("dF={df:.3} Hz"), p);
+                    theme::legacy_control_bar(ui, &format!("dF={df:.3} Hz"), p);
                 });
             });
         });
-
-        ui.add_space(6.0);
 
         // Row 2: (1,0) 处理 | (1,1) 触发
         ui.columns(2, |cols| {
             // (1,0) 处理 (_build_legacy_processing_panel)
             cols[0].vertical(|ui| {
                 dense_frame(p).show(ui, |ui| {
-                    ui.set_min_height((row_h - 14.0).max(190.0));
+                    fit_group(ui);
                     theme::legacy_panel_header(ui, "处理", p);
                     ui.add_space(2.0);
                     ui.set_enabled(idle);
@@ -2652,14 +3566,13 @@ impl VnaEguiApp {
                             ui.selectable_value(&mut acq.averaging.mode, "peak".into(), "峰值保持");
                             ui.selectable_value(&mut acq.averaging.mode, "none".into(), "不平均");
                         });
-                    theme::gray_cell_bar(ui, "平均次数", p);
-                    ui.horizontal(|ui| {
-                        theme::gray_cell_label(ui, "1", p);
-                        ui.add(egui::DragValue::new(&mut acq.averaging.count).clamp_range(1..=10000));
-                        theme::gray_cell_label(ui, "1000", p);
-                    });
+                    theme::legacy_control_bar(ui, "平均次数", p);
+                    let rem = ui.available_height() - 4.0 * (control_h + gap) - 16.0;
+                    if rem > gap { ui.add_space(rem - gap); }
+                    theme::legacy_number_row(ui, "1", "1000", control_h,
+                        egui::DragValue::new(&mut acq.averaging.count).clamp_range(1..=10000), p);
                     let mut cnt = (acq.averaging.count as i32).clamp(1, 1000);
-                    if ui.add(egui::Slider::new(&mut cnt, 1..=1000).show_value(false)).changed() {
+                    if theme::legacy_slider(ui, egui::Slider::new(&mut cnt, 1..=1000), p).changed() {
                         acq.averaging.count = cnt as usize;
                     }
 
@@ -2710,10 +3623,11 @@ impl VnaEguiApp {
                         .map_or(acq.processing_window.as_str(), |idx| vna_core::dsp::ACQUISITION_WINDOWS[idx].name);
                     egui::ComboBox::from_id_source("grid_acq_win")
                         .width(ui.available_width().max(80.0))
-                        .selected_text(win_name)
+                        .selected_text(if win_name == "hann" { "Hanning" } else { win_name })
                         .show_ui(ui, |ui| {
                             for w in vna_core::dsp::ACQUISITION_WINDOWS {
-                                ui.selectable_value(&mut acq.processing_window, w.name.into(), w.name);
+                                let label = if w.name == "hann" { "Hanning" } else { w.name };
+                                ui.selectable_value(&mut acq.processing_window, w.name.into(), label);
                             }
                         });
                 });
@@ -2722,7 +3636,7 @@ impl VnaEguiApp {
             // (1,1) 触发 (_build_legacy_trigger_panel)
             cols[1].vertical(|ui| {
                 dense_frame(p).show(ui, |ui| {
-                    ui.set_min_height((row_h - 14.0).max(190.0));
+                    fit_group(ui);
                     theme::legacy_panel_header(ui, "触发", p);
                     ui.add_space(2.0);
                     let can_arm = self.snapshot.running && self.snapshot.trigger.as_ref().is_some_and(|t| t.can_arm);
@@ -2754,16 +3668,18 @@ impl VnaEguiApp {
                             });
                         ui.horizontal(|ui| {
                             egui::ComboBox::from_id_source("grid_trig_src")
-                                .width((ui.available_width() * 0.48).max(46.0))
-                                .selected_text(&trig.source)
+                                .width(((ui.available_width() - 4.0) * 0.5).max(46.0))
+                                .selected_text(format!("Ch{}", ai_channels.iter().position(|name| name == &trig.source)
+                                    .map_or(1, |index| index + 1)))
                                 .show_ui(ui, |ui| {
-                                    for name in &ai_channels {
-                                        ui.selectable_value(&mut trig.source, name.clone(), name);
+                                    for (index, name) in ai_channels.iter().enumerate() {
+                                        ui.selectable_value(&mut trig.source, name.clone(), format!("Ch{}", index + 1));
                                     }
                                 });
                             let saved_percent = trig.level_percent;
                             let preset = saved_percent.and_then(acquisition_view::trigger_percent_preset);
-                            let pct_label = preset.or(saved_percent).map_or("绝对".into(), |v| format!("{v}%"));
+                            let absolute_label = if trig.level == 0.0 { "0%" } else { "绝对" };
+                            let pct_label = preset.or(saved_percent).map_or(absolute_label.into(), |v| format!("{v}%"));
                             egui::ComboBox::from_id_source("grid_trig_pct")
                                 .width((ui.available_width() - 2.0).max(44.0))
                                 .selected_text(pct_label)
@@ -2783,15 +3699,12 @@ impl VnaEguiApp {
                             theme::gray_cell_label(ui, "Abs Level (V)", p);
                             acquisition_view::render_trigger_volts(ui, trig, &self.session_draft.ai_channels);
                         });
-                        theme::gray_cell_bar(ui, "绝对阈值", p);
-                        theme::gray_cell_bar(ui, "延迟", p);
-                        ui.horizontal(|ui| {
-                            theme::gray_cell_label(ui, "-100", p);
-                            ui.add(egui::DragValue::new(&mut trig.pretrigger_samples).speed(1.0).clamp_range(-99..=100));
-                            theme::gray_cell_label(ui, "100", p);
-                        });
+                        theme::legacy_control_bar(ui, "绝对阈值", p);
+                        theme::legacy_control_bar(ui, "延迟", p);
+                        theme::legacy_number_row(ui, "-99", "100", control_h,
+                            egui::DragValue::new(&mut trig.pretrigger_samples).speed(1.0).clamp_range(-99..=100), p);
                         let mut delay = trig.pretrigger_samples.clamp(-99, 100);
-                        if ui.add(egui::Slider::new(&mut delay, -99..=100).show_value(false)).changed() {
+                        if theme::legacy_slider(ui, egui::Slider::new(&mut delay, -99..=100), p).changed() {
                             trig.pretrigger_samples = delay;
                         }
                     });
@@ -2963,40 +3876,80 @@ impl VnaEguiApp {
 
     fn render_bottom_bar(&mut self, ctx: &egui::Context, p: Palette) {
         egui::TopBottomPanel::bottom("status_bar")
+            .min_height(if self.product == Product::Analysis { 16. } else { 0. })
             .frame(
                 egui::Frame::none()
                     .fill(p.card_bg)
                     .stroke(Stroke::new(1.0, p.border))
-                    .inner_margin(Margin::symmetric(12.0, 4.0)),
+                    .inner_margin(Margin::symmetric(10.0, 2.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(&self.snapshot.status).size(11.5).color(p.text));
-                    if self.snapshot.samples > 0 {
+                    let failed_load = if self.product == Product::Analysis {
+                        self.snapshot.load_report.as_ref().filter(|report| report.finished
+                            && report.outcomes.iter().any(|item| item.result.is_err())
+                            && self.snapshot.status == report.summary())
+                    } else {
+                        None
+                    };
+                    let status_color = if failed_load.is_some() { p.danger } else { p.text };
+                    let main_status = self.main_analysis_status.as_deref().filter(|_| {
+                        failed_load.is_none() && self.page == NavPage::MainPlots
+                            && self.analysis_tab == AnalysisTab::MainPlots
+                    });
+                    let label = egui::RichText::new(main_status.unwrap_or(&self.snapshot.status))
+                        .size(11.5).color(status_color);
+                    if let Some(report) = failed_load {
+                        status_details(ui, "analysis-load-details", label, || report.detail_text());
+                    } else {
+                        ui.label(label);
+                    }
+                    if self.page == NavPage::MainPlots && self.analysis_tab == AnalysisTab::Foundation {
+                        if let Some(report) = self.snapshot.foundation_report.as_ref()
+                            .filter(|report| !report.warnings.is_empty())
+                        {
+                            ui.separator();
+                            let label = egui::RichText::new(format!("地面振动提示 ({})", report.warnings.len()))
+                                .size(11.5).color(p.warning);
+                            status_details(ui, "foundation-warnings", label, || report.warnings.join("\n"));
+                        }
+                    }
+                    if self.product == Product::Test && self.snapshot.samples > 0 {
                         ui.separator();
                         ui.label(
                             egui::RichText::new(format!(
                                 "累计样本 {} · {:.1}s · DSP {:.2} ms",
                                 self.snapshot.samples, self.snapshot.elapsed_seconds, self.snapshot.dsp_ms
                             ))
-                            .size(11.5)
+                            .font(egui::FontId::monospace(11.0))
                             .color(p.muted_text),
                         );
                     }
-                    if let Some(toast) = &self.status_toast.clone() {
-                        ui.separator();
-                        ui.label(egui::RichText::new(toast).size(11.5).color(p.accent));
-                        if ui.small_button("×").clicked() {
-                            self.status_toast = None;
+                    if let Some(err) = &self.snapshot.error {
+                        if failed_load.is_none()
+                            && self.dismissed_error_revision != Some(self.snapshot.error_revision)
+                        {
+                            ui.separator();
+                            let label = egui::RichText::new("错误详情").size(11.5).color(p.danger);
+                            status_details(ui, "runtime-error-details", label, || format!("错误: {err}"));
+                            if ui.small_button("忽略").clicked() {
+                                self.dismissed_error_revision = Some(self.snapshot.error_revision);
+                            }
                         }
                     }
-                    if let Some(err) = &self.snapshot.error {
-                        if self.dismissed_error.as_deref() != Some(err.as_str()) {
-                            ui.separator();
-                            ui.label(egui::RichText::new(format!("错误: {err}")).size(11.5).color(p.danger));
-                            if ui.small_button("忽略").clicked() {
-                                self.dismissed_error = Some(err.clone());
-                            }
+                    if let Some(toast) = &self.status_toast.clone() {
+                        ui.separator();
+                        let trace_failure = self.trace_state.as_ref()
+                            .and_then(|view| view.load_failure_details(toast));
+                        let toast_color = if trace_failure.is_some() { p.danger } else { p.accent };
+                        let label = egui::RichText::new(toast).size(11.5).color(toast_color);
+                        if let Some(details) = trace_failure {
+                            status_details(ui, "trace-load-details", label, || details);
+                        } else {
+                            ui.label(label);
+                        }
+                        if ui.small_button("×").clicked() {
+                            self.status_toast = None;
                         }
                     }
                     if self.product == Product::Test {
@@ -3036,14 +3989,17 @@ impl VnaEguiApp {
         let requested = ctx.input(|input| input.viewport().close_requested());
         if requested || exit_from_tray || smoke_done {
             let visible = self.tray.as_ref().map_or(true, Tray::is_visible);
-            let bypass = self.product != Product::Test || exit_from_tray || smoke_done;
+            let bypass = self.product != Product::Test || exit_from_tray || smoke_done || self.update_exit_bypass;
             if crate::close_flow::requires_confirmation(visible, self.closing, bypass) {
                 self.close_prompt = true;
             } else {
                 self.begin_close();
             }
         }
-        if self.close_prompt || (self.closing && !self.runtime.shutdown_finished()) {
+        if self.close_prompt
+            || self.update_ui.blocks_close()
+            || (self.closing && !self.runtime.shutdown_finished())
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         let opened = self.close_prompt && !already_prompting;
@@ -3057,7 +4013,13 @@ impl VnaEguiApp {
         opened
     }
 
-    fn render_close_prompt(&mut self, ctx: &egui::Context, frame: &eframe::Frame, p: Palette, opened: bool) {
+    fn render_close_prompt(
+        &mut self,
+        ctx: &egui::Context,
+        hwnd: Option<windows_sys::Win32::Foundation::HWND>,
+        p: Palette,
+        opened: bool,
+    ) {
         if !self.close_prompt { return; }
         match close_dialog(ctx, p, opened) {
             Some(CloseAction::Cancel) => self.close_prompt = false,
@@ -3065,7 +4027,7 @@ impl VnaEguiApp {
             Some(CloseAction::Minimize) => {
                 self.close_prompt = false;
                 if self.tray.is_none() {
-                    self.tray = Tray::install(frame);
+                    self.tray = hwnd.and_then(Tray::install_hwnd);
                 }
                 if !self.tray.as_ref().is_some_and(Tray::minimize) {
                     self.tray = None;
@@ -3076,6 +4038,25 @@ impl VnaEguiApp {
             None => {}
         }
     }
+}
+
+fn status_details<T: Into<egui::WidgetText>>(
+    ui: &mut egui::Ui,
+    id: &'static str,
+    label: egui::RichText,
+    text: impl FnOnce() -> T,
+) {
+    let popup = ui.make_persistent_id(id);
+    let button = ui.button(label);
+    if button.clicked() {
+        ui.memory_mut(|memory| memory.toggle_popup(popup));
+    }
+    egui::popup::popup_above_or_below_widget(ui, popup, &button, egui::AboveOrBelow::Above, |ui| {
+        ui.set_width(480.);
+        egui::ScrollArea::vertical().max_height(240.).show(ui, |ui| {
+            ui.add(egui::Label::new(text()).wrap(true));
+        });
+    });
 }
 
 fn close_dialog(ctx: &egui::Context, p: Palette, opened: bool) -> Option<CloseAction> {
@@ -3164,8 +4145,252 @@ fn sync_log_plot(panel: &mut PlotPanelState, previous: Option<&LogPlot>, current
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn test_configuration_restores_each_plots_selected_channel() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir().join(format!("vna-plot-settings-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("capture005.vna");
+        let startup = |startup_path| Options {
+            product: Product::Test, startup_path, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+            report: None, window_size: Some((960, 600)),
+        };
+        let wait = |app: &mut VnaEguiApp| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.sync_snapshot();
+                if !app.snapshot.busy && app.snapshot.source_path.as_ref() == Some(&path) { break; }
+                assert!(Instant::now() < deadline, "{}: {:?}", app.snapshot.status, app.snapshot.error);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let ctx = egui::Context::default();
+        let mut app = VnaEguiApp::new_with_context(&ctx, startup(None), Instant::now());
+        app.session_draft.ai_channels[1].label = "Shared label".into();
+        app.session_draft.ai_channels[2].label = app.session_draft.ai_channels[1].label.clone();
+        app.upper.channel_selection = Some(vec!["ai1".into()]);
+        app.upper.value_mode = ValueMode::Raw;
+        app.lower.replace_trace(TraceKind::Autospectrum);
+        app.lower.value_mode = ValueMode::PowerPerHz;
+        app.lower.log_x = true;
+        app.lower.log_y = true;
+        app.lower.channel_selection = Some(vec!["ai2".into()]);
+        app.save_measurement(path.clone());
+        wait(&mut app);
+
+        let mut reopened = VnaEguiApp::new_with_context(&ctx, startup(Some(path.clone())), Instant::now());
+        wait(&mut reopened);
+        assert!(reopened.snapshot.frame.is_none());
+        assert_eq!(reopened.upper.channel_selection, Some(vec!["ai1".into()]));
+        assert_eq!(reopened.lower.channel_selection, Some(vec!["ai2".into()]));
+        assert_eq!(reopened.lower.trace, TraceKind::Autospectrum);
+        assert_eq!(reopened.lower.value_mode, ValueMode::PowerPerHz);
+        assert_eq!(reopened.lower.log_axes(), [true, true]);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.));
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            shapes = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                let p = Palette::of(false);
+                reopened.render_top_bar(ctx, p);
+                reopened.render_bottom_bar(ctx, p);
+                reopened.render_inspector(ctx, p);
+                reopened.render_main_area(ctx, p, false);
+            }).shapes;
+        }
+        for expected in ["Upper", "Lower", "real", "aspec", "Log rms^2/Hz"] {
+            assert!(shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => text.galley.job.text == expected
+                    && clipped.clip_rect.contains(text.pos + text.galley.size() * 0.5),
+                _ => false,
+            }), "missing visible control: {expected}");
+        }
+        std::fs::remove_file(path).unwrap();
+        let readme = directory.join("readme.txt");
+        if readme.is_file() { std::fs::remove_file(readme).unwrap(); }
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn startup_project_returns_to_the_saved_host_log_page() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let source_path = std::env::temp_dir().join(format!("vna-log-startup-{stamp}.dat"));
+        let project_path = source_path.with_extension("vnaproject");
+        std::fs::write(&source_path, concat!(
+            "Time SN_PS_H1(um)\n",
+            "2026-11-23 08:00:00 10\n",
+            "2026-11-23 08:00:01 14\n",
+        )).unwrap();
+        let ctx = egui::Context::default();
+        let startup = |startup_path| Options {
+            product: Product::Analysis, startup_path, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+            report: None, window_size: Some((960, 600)),
+        };
+        let wait = |app: &mut VnaEguiApp, ready: &dyn Fn(&Snapshot) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.sync_snapshot();
+                if !app.snapshot.busy && ready(&app.snapshot) { break; }
+                assert!(Instant::now() < deadline, "{}: {:?}", app.snapshot.status, app.snapshot.error);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let mut app = VnaEguiApp::new_with_context(&ctx, startup(Some(source_path.clone())), Instant::now());
+        wait(&mut app, &|snapshot| snapshot.workspace.log_sources.len() == 1);
+        let (key, source) = app.snapshot.workspace.log_sources.iter().next().unwrap();
+        let selection = vna_formats::project::LogSelection {
+            source: key.clone(),
+            options: vna_core::logs::Options {
+                channels: source.groups[0].indices.clone(), end: Some(2), ..Default::default()
+            },
+        };
+        app.runtime.request(Request::PlotLogPage {
+            selections: vec![(key.clone(), selection.options.clone())],
+            files: vec![source_path.file_name().unwrap().to_string_lossy().into_owned()],
+            hold: false,
+        });
+        let controls = vna_formats::project::HostLogControls {
+            current: Some(selection), selected: vec![key.clone()], ranges: Default::default(),
+            closed_sources: Vec::new(), subplots: true, hold: false, show_page: true,
+        };
+        wait(&mut app, &|snapshot| snapshot.log_page.is_some());
+        app.tools_state.restore_project_logs(Some(&controls), &app.snapshot);
+        app.page = NavPage::DataTools;
+        app.runtime.request(Request::SaveProject {
+            path: project_path.clone(), display: app.current_display(), modal_draft: None,
+        });
+        wait(&mut app, &|snapshot| snapshot.status == "分析工程已保存");
+        std::fs::remove_file(source_path).unwrap();
+
+        let mut reopened = VnaEguiApp::new_with_context(&ctx, startup(Some(project_path.clone())), Instant::now());
+        wait(&mut reopened, &|snapshot| snapshot.project_display.is_some());
+        assert!(reopened.page == NavPage::DataTools);
+        assert!(reopened.tools_state.tab == tools_view::ToolsTab::LogGroups && reopened.tools_state.plot_mode_subplot);
+        assert_eq!(reopened.snapshot.log_page.as_ref().unwrap().curves.len(), 1);
+        assert_eq!(reopened.tools_state.log_opts.end, Some(2));
+        std::fs::remove_file(project_path).unwrap();
+    }
+
+    #[test]
+    fn workspace_project_restores_mixed_batch_window_and_filter_without_the_source_file() {
+        use vna_core::workspace::{CurveData, DerivationTarget, Provenance, WorkspaceCurve};
+
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir().join(format!("vna-workspace-project-{stamp}"));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("mixed.csv");
+        let project = directory.join("mixed.vnaproject");
+        let mut csv = String::from("time_s,Base[V],Top[V]\n");
+        for index in 0..2048 {
+            let value = ((index * 7919 + 23) % 65537) as f64 / 65537. - 0.5;
+            csv.push_str(&format!("{},{value},{}\n", index as f64 / 1024., 2. * value));
+        }
+        std::fs::write(&path, csv).unwrap();
+        let ctx = egui::Context::default();
+        let open = |startup_path| VnaEguiApp::new_with_context(&ctx, Options {
+            product: Product::Analysis, startup_path: Some(startup_path), workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+            report: None, window_size: Some((960, 600)),
+        }, Instant::now());
+        let wait = |app: &mut VnaEguiApp, ready: &dyn Fn(&Snapshot) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                app.sync_snapshot();
+                if !app.snapshot.busy && ready(&app.snapshot) { return; }
+                assert!(Instant::now() < deadline, "{}: {:?}", app.snapshot.status, app.snapshot.error);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let mut app = open(path.clone());
+        wait(&mut app, &|snapshot| !snapshot.datasets.is_empty());
+        let dataset = app.snapshot.datasets[0].id;
+        let source = app.snapshot.workspace_transfer_choices()[0].0;
+        let (ready, selected) = std::sync::mpsc::channel();
+        app.runtime.request(Request::Workspace(WorkspaceRequest::SelectDerivationSource { source, ready }));
+        let (revision, transfer) = selected.recv_timeout(Duration::from_secs(5)).unwrap();
+        wait(&mut app, &|snapshot| snapshot.revision >= revision);
+        let spectrum = |name: &str, middle| WorkspaceCurve {
+            id: 0, name: name.into(), trace: TraceKind::Psd, unit: "V^2/Hz".into(),
+            data: CurveData::Real { x: vec![100., 200., 300.], y: vec![Some(1.), middle, Some(3.)] },
+            provenance: Provenance::default(), nonpositive_clipped: false,
+        };
+        app.runtime.request(Request::Workspace(WorkspaceRequest::AddCurves(vec![
+            spectrum("Archived PSD", Some(2.)), spectrum("Incomplete PSD", None),
+        ])));
+        wait(&mut app, &|snapshot| snapshot.workspace.curves.len() == 3);
+        let targets = vec![
+            DerivationTarget::Dataset { dataset, channel: 0 },
+            DerivationTarget::Curve(app.snapshot.workspace.curves[1].id),
+            DerivationTarget::Curve(app.snapshot.workspace.curves[2].id),
+        ];
+        let mut analysis = AnalysisOptions::workbench_defaults();
+        analysis.time_window_seconds = Some([Some(0.25), Some(0.5)]);
+        analysis.filter.highpass_enabled = true;
+        analysis.filter.highpass_hz = 80.;
+        let controls = vna_formats::project::WorkspaceControls {
+            analysis: analysis.clone(), show_page: true, export_template: "{mode}_{name}".into(),
+            draft: Some(vna_core::workspace::BatchDerivation {
+                targets: targets.clone(), transfer, name_template: "{name}".into(),
+                output_unit: "V^2/Hz".into(), trace: TraceKind::Psd, result: Default::default(),
+                options: vna_core::curves::DerivationOptions {
+                    input_factor: 1.5, automatic_coherence: true, ..Default::default()
+                },
+                coherence_id: None,
+            }),
+        };
+        app.workspace_analysis_opts = analysis.clone();
+        app.page = NavPage::Workspace;
+        app.workspace_state.restore_project_controls(&controls, &app.snapshot);
+        let calculation = |app: &mut VnaEguiApp| {
+            app.workspace_state.set_analysis_options(&app.workspace_analysis_opts);
+            let saved = app.current_display().workspace_controls.unwrap();
+            let draft = saved.draft.unwrap();
+            assert_eq!(draft.targets, targets);
+            let transfer = app.snapshot.workspace.curves.iter().find(|curve| curve.id == draft.transfer).unwrap();
+            let source = app.snapshot.source_for_transfer_curve(transfer).unwrap();
+            let revision = app.snapshot.revision;
+            app.runtime.request(Request::Workspace(WorkspaceRequest::RunBatchWithSettings {
+                batch: draft, settings: vna_ui::workspace_input::BatchSettings {
+                    analysis: saved.analysis, transfer: Some(source),
+                },
+            }));
+            let previous = app.snapshot.derivation_report.clone();
+            wait(app, &|snapshot| snapshot.revision > revision && snapshot.derivation_report.as_ref()
+                .is_some_and(|report| report.finished && previous.as_ref().map_or(true, |old| !Arc::ptr_eq(old, report))));
+            assert!(app.snapshot.error.is_none(), "{:?}", app.snapshot.error);
+            let report = app.snapshot.derivation_report.as_ref().unwrap();
+            let details = report.rows.iter().map(|row| (row.label.as_str(), row.status.detail())).collect::<Vec<_>>();
+            assert_eq!(app.snapshot.last_derivation_ids.len(), 2, "{details:?}");
+            assert_eq!(report.rows[2].label, "Incomplete PSD");
+            assert!(matches!(report.rows[2].status, vna_core::workspace::batch::BatchStep::Failed(_)));
+            app.snapshot.last_derivation_ids.iter().map(|id| {
+                let curve = app.snapshot.workspace.curves.iter().find(|curve| curve.id == *id).unwrap();
+                (curve.data.clone(), curve.unit.clone())
+            }).collect::<Vec<_>>()
+        };
+        let original = calculation(&mut app);
+        app.runtime.request(Request::SaveProject {
+            path: project.clone(), display: app.current_display(), modal_draft: None,
+        });
+        wait(&mut app, &|snapshot| snapshot.status == "分析工程已保存");
+        drop(app);
+        std::fs::rename(&path, path.with_extension("offline")).unwrap();
+
+        let mut reopened = open(project.clone());
+        wait(&mut reopened, &|snapshot| snapshot.project_display.is_some());
+        assert!(reopened.page == NavPage::Workspace);
+        assert_eq!(reopened.workspace_analysis_opts, analysis);
+        assert_eq!(reopened.current_display().workspace_controls.unwrap().export_template, "{mode}_{name}");
+        let recalculated = calculation(&mut reopened);
+        assert_eq!(original, recalculated);
+        std::fs::remove_file(project).unwrap();
+        std::fs::remove_file(path.with_extension("offline")).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
 
     #[test]
     fn test_condition_shortcut_applies_focused_editor() {
@@ -3254,6 +4479,11 @@ mod tests {
         assert!(app.show_inspector);
         assert_eq!(app.notes_draft, "changed outside the app");
         assert_eq!(app.condition_readme.as_ref().unwrap().2, "006: changed outside the app\n");
+        app.snapshot.notes = "notes stored in the session".into();
+        std::fs::write(&readme, "007: another condition\n").unwrap();
+        app.refresh_condition_readme();
+        assert_eq!(app.notes_draft, "notes stored in the session");
+        assert_eq!(app.condition_readme.as_ref().unwrap().2, "007: another condition\n");
         std::fs::remove_file(readme).unwrap();
         std::fs::remove_dir(directory).unwrap();
     }
@@ -3361,24 +4591,66 @@ mod tests {
         assert_eq!(app.analysis_selection.keys, Some(Vec::new()));
         assert!(plot::collect_series(&app.snapshot, &app.upper, PlotSlot::Upper, &[], false).0.is_empty());
         let rows = analysis_series::rows(&app.snapshot.datasets);
+        let ordered: Vec<_> = rows.iter().map(|row| row.key.clone()).collect();
         assert_eq!(rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(),
             ["before.json+ch1", "before.json+ch2", "after.json+ch1", "after.json+ch2"]);
 
         let preview = app.analysis_readme().unwrap();
         assert!(preview.has_preview());
         assert_eq!(preview.text(), "第二工况");
-        app.analysis_selection.click(&rows, 0, egui::Modifiers::NONE, &[]);
+        app.analysis_selection.click(&ordered, 0, egui::Modifiers::NONE, &[]);
         assert!(!app.analysis_readme().unwrap().has_preview());
         app.show_readme_panel = true;
         let _ = ctx.run(egui::RawInput::default(), |ctx| app.render_inspector(ctx, Palette::of(false)));
         assert!(!app.show_readme_panel);
-        app.analysis_selection.click(&rows, 2, egui::Modifiers::SHIFT, &[]);
+        app.analysis_selection.click(&ordered, 2, egui::Modifiers::SHIFT, &[]);
         assert_eq!(app.analysis_selection.keys.as_ref().unwrap().len(), 3);
-        app.analysis_selection.click(&rows, 1, egui::Modifiers::COMMAND, &[]);
+        app.analysis_selection.click(&ordered, 1, egui::Modifiers::COMMAND, &[]);
         assert_eq!(app.analysis_selection.keys.as_ref().unwrap().len(), 2);
-        app.analysis_selection.click(&rows, 0, egui::Modifiers::NONE, &[]);
-        app.analysis_selection.click(&rows, 2, egui::Modifiers::COMMAND, &[]);
-        app.plot_selected_analysis_channels();
+        app.analysis_selection.restore(Some(Vec::new()));
+        let paint = |app: &mut VnaEguiApp, events, modifiers| ctx.run(egui::RawInput {
+            events, modifiers,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.))),
+            ..Default::default()
+        }, |ctx| app.render_inspector(ctx, Palette::of(false))).shapes;
+        let normal = egui::Modifiers::NONE;
+        let control = egui::Modifiers { ctrl: true, command: true, ..normal };
+        let shapes = paint(&mut app, vec![], normal);
+        let first_row = shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "before.json+ch1" =>
+                Some(text.pos + text.galley.size() / 2.),
+            _ => None,
+        }).unwrap();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: first_row, button: egui::PointerButton::Primary, pressed, modifiers: normal,
+        };
+        paint(&mut app, vec![egui::Event::PointerMoved(first_row), click(true)], normal);
+        paint(&mut app, vec![click(false)], normal);
+        let press = |app: &mut VnaEguiApp, key, modifiers| {
+            paint(app, vec![egui::Event::Key {
+                key, physical_key: Some(key), pressed: true, repeat: false, modifiers,
+            }], modifiers);
+        };
+        let selected = |app: &VnaEguiApp| {
+            ordered.iter().enumerate().filter_map(|(index, key)| {
+                app.analysis_selection.keys.as_ref().unwrap().contains(key).then_some(index)
+            }).collect::<Vec<_>>()
+        };
+        assert_eq!(selected(&app), [0]);
+        press(&mut app, egui::Key::ArrowDown, egui::Modifiers::SHIFT);
+        assert_eq!(selected(&app), [0, 1]);
+        press(&mut app, egui::Key::ArrowDown, control);
+        assert_eq!(selected(&app), [0, 1]);
+        press(&mut app, egui::Key::Space, control);
+        assert_eq!(selected(&app), [0, 1, 2]);
+        press(&mut app, egui::Key::A, control);
+        assert_eq!(selected(&app), [0, 1, 2, 3]);
+        press(&mut app, egui::Key::Home, normal);
+        assert_eq!(selected(&app), [0]);
+        press(&mut app, egui::Key::ArrowDown, control);
+        press(&mut app, egui::Key::ArrowDown, control);
+        press(&mut app, egui::Key::Space, control);
+        assert_eq!(selected(&app), [0, 2]);
         let plot = |app: &VnaEguiApp| plot::collect_series(&app.snapshot, &app.upper, PlotSlot::Upper, &[], false).0;
         let curves = plot(&app);
         assert_eq!(curves.iter().map(|curve| curve.label.as_str()).collect::<Vec<_>>(), ["before.json+ch1", "after.json+ch1"]);
@@ -3472,6 +4744,138 @@ mod tests {
         assert!((archived[1].y[0] - 20. * 7.5_f64.log10()).abs() < 1e-10);
         std::fs::remove_file(project).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn main_time_pair_transfer_matches_reference_at_both_sizes() {
+        use std::fmt::Write;
+
+        let directory = std::env::temp_dir().join(format!("vna-time-pair-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("time-pair.csv");
+        let mut csv = String::from("Time,Ref,Resp\n");
+        for index in 0..256 {
+            let reference = index * index % 173 - 86;
+            let response = 2 * reference + index * 17 % 31 - 15;
+            writeln!(csv, "{},{reference},{response}", index as f64 / 256.).unwrap();
+        }
+        std::fs::write(&path, csv).unwrap();
+        for (width, height) in [(960, 600), (1366, 768)] {
+            let ctx = egui::Context::default();
+            let mut app = VnaEguiApp::new_with_context(&ctx, Options {
+                product: Product::Analysis, startup_path: None, workspace_path: None,
+                startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+                report: None, window_size: Some((width, height)),
+            }, Instant::now());
+            app.startup_default_pending = false;
+            app.load_user_paths(vec![path.clone()]);
+            let paint = |app: &mut VnaEguiApp| {
+                app.sync_snapshot();
+                app.submit_analysis_redraw(Instant::now(), false);
+                app.request_selected_transfer();
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32))),
+                    ..Default::default()
+                };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(2.);
+                let _ = ctx.run(input, |ctx| {
+                    let p = Palette::of(app.dark);
+                    app.render_top_bar(ctx, p);
+                    app.render_bottom_bar(ctx, p);
+                    app.render_nav_rail(ctx, p);
+                    app.render_inspector(ctx, p);
+                    app.render_main_area(ctx, p, false);
+                });
+            };
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                paint(&mut app);
+                if !app.snapshot.busy && app.snapshot.datasets.len() == 1 {
+                    let rows = analysis_series::rows(&app.snapshot.datasets);
+                    let keys: Vec<_> = rows.into_iter().map(|row| row.key).collect();
+                    assert_eq!(keys.len(), 2);
+                    app.analysis_selection.click(&keys, 1, egui::Modifiers::NONE, &[]);
+                    app.analysis_selection.click(&keys, 0, egui::Modifiers::COMMAND, &[]);
+                    app.plot_selected_analysis_channels();
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{:?}", app.snapshot.error);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            loop {
+                paint(&mut app);
+                let curves = plot::collect_series(&app.snapshot, &app.third, PlotSlot::Third, &[], app.dark).0;
+                if let [curve] = curves.as_slice() {
+                    assert_eq!(curve.label, "time-pair.csv+ch2 / time-pair.csv+ch1");
+                    assert_eq!(curve.x.len(), 128);
+                    let fingerprint: String = curve.x.iter().zip(&curve.y)
+                        .map(|(x, y)| format!("{x:.6},{y:.6}")).collect::<Vec<_>>().join("|");
+                    let mut csv = Vec::new();
+                    app.third.write_csv(&app.snapshot, PlotSlot::Third, &[], app.dark, &mut csv).unwrap();
+                    let records = csv::Reader::from_reader(csv.as_slice()).records().collect::<Result<Vec<_>, _>>().unwrap();
+                    assert_eq!(records.len(), curve.x.len());
+                    for (record, (x, y)) in records.iter().zip(curve.x.iter().zip(&curve.y)) {
+                        assert_eq!(record[0].parse::<f64>().unwrap(), *x);
+                        assert!((record[1].parse::<f64>().unwrap() - y).abs() < 1e-8);
+                    }
+                    let bounds = app.third.drawn_bounds().map(Option::unwrap)
+                        .into_iter().flatten().map(|value| format!("{value:.6}"))
+                        .collect::<Vec<_>>().join(",");
+                    let rects = [&app.upper, &app.lower, &app.third].map(|panel| panel.smoke_report(&[])["data_rect"].clone());
+                    let widths = rects.each_ref().map(|rect| rect[2].as_f64().unwrap() - rect[0].as_f64().unwrap());
+                    assert!(widths.iter().all(|plot_width| *plot_width >= f64::from(width) - 606.5));
+                    assert!(widths.iter().all(|plot_width| (plot_width - widths[0]).abs() < 1.), "{rects:?}");
+                    let reference_height = if width == 960 { 90.2 } else { 146.2 };
+                    let heights = rects.each_ref().map(|rect| rect[3].as_f64().unwrap() - rect[1].as_f64().unwrap());
+                    assert!(heights.iter().all(|height| *height >= reference_height), "{rects:?}");
+                    assert!(heights.iter().all(|height| (height - heights[0]).abs() < 1.0), "{rects:?}");
+                    println!("time_pair_geometry_{width}x{height}={rects:?}");
+                    println!("time_pair_{width}x{height}={};{bounds};{fingerprint}", curve.label);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{:?}", app.snapshot.error);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn analysis_main_plots_collapse_and_expand_remaining_heights() {
+        let ctx = egui::Context::default();
+        let mut app = VnaEguiApp::new_with_context(&ctx, Options {
+            product: Product::Analysis, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+            report: None, window_size: Some((1366, 768)),
+        }, Instant::now());
+        app.startup_default_pending = false;
+        let paint_heights = |app: &mut VnaEguiApp| -> [f32; 3] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1366., 768.))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                let p = Palette::of(app.dark);
+                app.render_top_bar(ctx, p);
+                app.render_bottom_bar(ctx, p);
+                app.render_nav_rail(ctx, p);
+                app.render_inspector(ctx, p);
+                app.render_main_area(ctx, p, false);
+            });
+            [&app.upper, &app.lower, &app.third].map(|panel| {
+                let r = panel.smoke_report(&[])["data_rect"].clone();
+                (r[3].as_f64().unwrap() - r[1].as_f64().unwrap()) as f32
+            })
+        };
+        let three = paint_heights(&mut app);
+        assert!((three[0] - three[1]).abs() <= 1.0 && (three[0] - three[2]).abs() <= 1.0, "{three:?}");
+        app.analysis_plot_open = [true, true, false];
+        let two = paint_heights(&mut app);
+        assert!(two[0] > three[0] + 60. && (two[0] - two[1]).abs() <= 1.0, "two={two:?}, three={three:?}");
+        app.analysis_plot_open = [true, false, false];
+        let one = paint_heights(&mut app);
+        assert!(one[0] > two[0] + 150., "one={one:?}, two={two:?}");
     }
 
     #[test]
@@ -3580,7 +4984,7 @@ mod tests {
             }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     plot::render_plot_panel_analysis_style(ui, &mut app.upper, &app.snapshot, PlotSlot::Upper,
-                        &app.visible_channels, Palette::of(false), 300., None, &mut None);
+                        &app.visible_channels, Palette::of(false), 300., None, false, &mut None);
                 });
             });
         };
@@ -3646,6 +5050,376 @@ mod tests {
         assert_eq!(scaled[0].y, [25., 50.]);
         let CurveData::Real { y, .. } = &archived.workspace.curves.last().unwrap().data else { panic!() };
         assert_eq!(y.as_slice(), [Some(4.), Some(8.)]);
+
+        app.analysis_selection.restore(Some(Vec::new()));
+        app.plot_current_analysis();
+        assert_eq!(app.status_toast.as_deref(), Some("No channels selected"));
+        assert!(app.analysis_redraw.is_none());
+        assert!(!app.upper.cleared);
+        app.analysis_selection.restore(None);
+        app.analysis_opts.sample_start = 80;
+        app.plot_current_analysis();
+        app.submit_analysis_redraw(Instant::now(), false);
+        app.clear_analysis_plots();
+        wait_for(&mut app, |snapshot| snapshot.analysis.as_ref().is_some_and(|result| result.start_sample == 80));
+        paint(&mut app);
+        assert!([&app.upper, &app.lower, &app.third].iter().all(|panel| panel.cleared));
+        assert!(app.upper.held_curves.is_empty());
+        app.plot_current_analysis();
+        app.submit_analysis_redraw(Instant::now(), false);
+        wait_for(&mut app, |snapshot| snapshot.analysis.as_ref().is_some_and(|result| result.start_sample == 80));
+        paint(&mut app);
+        assert!(!app.upper.cleared);
+        assert_eq!(app.upper.smoke_report(&[])["series_points"], serde_json::json!([176]));
+    }
+
+    #[test]
+    fn changing_main_trace_after_clear_replots_only_with_a_selected_channel() {
+        let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsa/vna/sample.vna");
+        for [width, height] in [[960, 600], [1366, 768]] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(2.);
+            let mut app = VnaEguiApp::new_with_context(&ctx, Options {
+                product: Product::Analysis, startup_path: Some(sample.clone()), workspace_path: None,
+                startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+                report: None, window_size: None,
+            }, Instant::now());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.sync_snapshot();
+                if !app.snapshot.busy && app.snapshot.analysis.is_some() { break; }
+                assert!(Instant::now() < deadline, "{}: {:?}", app.snapshot.status, app.snapshot.error);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let rows = analysis_series::rows(&app.snapshot.datasets);
+            let first = rows[0].key.clone();
+            let second = rows[1].key.clone();
+            let paint = |app: &mut VnaEguiApp, events| {
+                ctx.run(egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO,
+                        egui::vec2(width as f32, height as f32))),
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_main_plots(ui, Palette::of(false));
+                    });
+                }).shapes
+            };
+            let click = |app: &mut VnaEguiApp, label| {
+                let pos = paint(app, vec![]).iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label =>
+                        Some(text.pos + text.galley.size() / 2.),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("missing trace label {label}"));
+                let event = |pressed| egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                };
+                paint(app, vec![egui::Event::PointerMoved(pos), event(true)]);
+                paint(app, vec![event(false)]);
+            };
+            let counts = |app: &VnaEguiApp| [&app.upper, &app.lower, &app.third].map(|panel| {
+                panel.smoke_report(&[])["series_points"].as_array().unwrap().len()
+            });
+            let status_labels = |app: &mut VnaEguiApp| {
+                ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO, egui::vec2(width as f32, height as f32),
+                    )),
+                    ..Default::default()
+                }, |ctx| app.render_bottom_bar(ctx, Palette::of(false))).shapes.into_iter()
+                    .filter_map(|shape| match shape.shape {
+                        egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let report_bounds = |axis, bounds: [f64; 2]| {
+                println!("main_{axis}_{width}x{height}={:.9},{:.9}", bounds[0], bounds[1]);
+            };
+            assert_eq!(app.analysis_selection.keys.as_deref(), Some(&[][..]));
+            let startup_labels = status_labels(&mut app);
+            assert!(startup_labels.iter().any(|label| label == "已加载启动文件：1 个"), "{startup_labels:?}");
+            assert!(startup_labels.iter().all(|label| !label.contains("累计样本")), "{startup_labels:?}");
+            paint(&mut app, vec![]);
+            assert_eq!(counts(&app), [0, 0, 0]);
+            report_bounds("empty_time", app.upper.drawn_bounds()[0].unwrap());
+            app.lower.labels.x = Some("Test axis".into());
+            paint(&mut app, vec![]);
+            let areas = [&app.upper, &app.lower, &app.third].map(|panel| {
+                panel.smoke_report(&[])["data_rect"].as_array().unwrap().iter()
+                    .map(|coordinate| coordinate.as_f64().unwrap()).collect::<Vec<_>>()
+            });
+            assert!(areas[1..].iter().all(|area| {
+                (area[0] - areas[0][0]).abs() <= 0.5
+                    && (area[2] - areas[0][2]).abs() <= 0.5
+                    && ((area[3] - area[1]) - (areas[0][3] - areas[0][1])).abs() <= 0.5
+            }), "one custom axis title affected plot alignment: {areas:?}");
+            app.lower.labels.x = None;
+            app.plot_current_analysis();
+            assert!(app.analysis_redraw.is_none());
+            app.analysis_selection.restore(Some(vec![first.clone()]));
+            app.clear_analysis_plots();
+            click(&mut app, "Time");
+            click(&mut app, "CumPSD");
+            assert_eq!(app.upper.trace, TraceKind::Cumulative);
+            assert!(matches!(app.analysis_redraw, Some(AnalysisRedraw::Immediate)));
+            app.submit_analysis_redraw(Instant::now(), false);
+            let plotted = paint(&mut app, vec![]);
+            assert!(plotted.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Text(text) if text.galley.text() == "Trans (no valid data)"
+            )));
+            let with_selection = counts(&app);
+            assert_eq!(with_selection, [1, 1, 0]);
+            let data_before_refresh = app.snapshot.status.clone();
+            app.foundation_state.sync_background(
+                &app.snapshot, &app.runtime, Palette::of(false), false, &mut app.status_toast,
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.sync_snapshot();
+                if !app.snapshot.busy && app.snapshot.foundation_report.is_some() { break; }
+                assert!(Instant::now() < deadline, "{}: {:?}", app.snapshot.status, app.snapshot.error);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(app.snapshot.status, data_before_refresh);
+            let selected_labels = status_labels(&mut app);
+            assert!(selected_labels.iter().any(|label| label == "Plotted 1 selected channel(s)"), "{selected_labels:?}");
+            app.analysis_selection.restore(Some(Vec::new()));
+            app.clear_analysis_plots();
+            click(&mut app, "CumPSD");
+            click(&mut app, "Time");
+            assert_eq!(app.upper.trace, TraceKind::Time);
+            assert!(app.analysis_redraw.is_none());
+            paint(&mut app, vec![]);
+            let without_selection = counts(&app);
+            assert_eq!(without_selection, [0, 0, 0]);
+            println!("main_trace_after_clear_{width}x{height}={with_selection:?}/{without_selection:?}");
+            app.analysis_selection.restore(Some(vec![first.clone()]));
+            app.plot_selected_analysis_channels();
+            theme::apply_theme(&ctx, app.dark);
+            let paint_main = |app: &mut VnaEguiApp, mut events| {
+                let mut shapes = Vec::new();
+                for _ in 0..3 {
+                    shapes = ctx.run(egui::RawInput {
+                        events: std::mem::take(&mut events),
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO, egui::vec2(width as f32, height as f32),
+                        )),
+                        ..Default::default()
+                    }, |ctx| {
+                        let palette = Palette::of(app.dark);
+                        app.render_top_bar(ctx, palette);
+                        app.render_bottom_bar(ctx, palette);
+                        app.render_nav_rail(ctx, palette);
+                        app.render_inspector(ctx, palette);
+                        app.render_main_area(ctx, palette, false);
+                    }).shapes;
+                }
+                shapes
+            };
+            let plotted = paint_main(&mut app, vec![]);
+            assert!(plot::tests::shape_label(&plotted, "Acceleration (m/s^2)").is_some(),
+                "time series axis: {:?}", plot::collect_series(
+                    &app.snapshot, &app.upper, PlotSlot::Upper, &app.visible_channels, false,
+                ).2);
+            let plot_rects = [&app.upper, &app.lower, &app.third].map(|panel| {
+                panel.smoke_report(&[])["data_rect"].clone()
+            });
+            let size = |rect: &serde_json::Value| {
+                let edge = |index: usize| rect[index].as_f64().unwrap();
+                [edge(2) - edge(0), edge(3) - edge(1)]
+            };
+            let [time, psd, transfer] = plot_rects.each_ref().map(size);
+            assert_eq!(time[0], psd[0]);
+            assert_eq!(time[0], transfer[0]);
+            assert!((time[1] - psd[1]).abs() <= 0.5 && (time[1] - transfer[1]).abs() <= 0.5,
+                "{width}x{height}: {plot_rects:?}");
+            println!("main_trace_selected_rects_{width}x{height}={plot_rects:?}");
+            report_bounds("time_x", app.upper.drawn_bounds()[0].unwrap());
+            report_bounds("psd_x", app.lower.drawn_bounds()[0].unwrap());
+
+            let third = rows[2].key.clone();
+            for (case, keys) in [
+                ("response", vec![second.clone()]),
+                ("pair", vec![first.clone(), second.clone()]),
+                ("responses", vec![second.clone(), third]),
+            ] {
+                app.analysis_selection.restore(Some(keys));
+                app.plot_selected_analysis_channels();
+                let shapes = paint_main(&mut app, vec![]);
+                let curves = plot::collect_series(
+                    &app.snapshot, &app.third, PlotSlot::Third, &app.visible_channels, app.dark,
+                ).0;
+                assert_eq!(curves.len(), if case == "responses" { 2 } else { 1 });
+                let signature = curves.iter().map(|curve| {
+                    assert_eq!(curve.x.len(), 200);
+                    assert!(curve.x.iter().all(|&x| x > 0.));
+                    format!("{}:{}:{:.9}:{:.9}", curve.label, curve.x.len(), curve.x[0], curve.y[0])
+                }).collect::<Vec<_>>().join("|");
+                let [x, y] = app.third.drawn_bounds().map(Option::unwrap);
+                let bounds = format!("{:.9},{:.9},{:.9},{:.9}", x[0], x[1], y[0], y[1]);
+                let rect = &app.third.smoke_report(&[])["data_rect"];
+                let edge = |index: usize| rect[index].as_f64().unwrap() as f32;
+                let mut x_ticks = Vec::new();
+                let mut y_ticks = Vec::new();
+                for shape in shapes {
+                    let egui::Shape::Text(text) = shape.shape else { continue; };
+                    let label = text.galley.text();
+                    let value = label.strip_suffix('k').or_else(|| label.strip_suffix('M')).unwrap_or(label);
+                    if value.parse::<f64>().is_err() { continue; }
+                    let center = text.pos + text.galley.size() / 2.;
+                    let right = text.pos.x + text.galley.size().x;
+                    if (right - edge(0)).abs() <= 1. && (edge(1)..=edge(3)).contains(&center.y) {
+                        y_ticks.push(label.to_owned());
+                    } else if (edge(0)..=edge(2)).contains(&center.x) && (edge(3)..=edge(3) + 16.).contains(&center.y) {
+                        x_ticks.push(label.to_owned());
+                    }
+                }
+                x_ticks.sort_unstable();
+                y_ticks.sort_unstable();
+                println!("transfer_{case}_{width}x{height}={signature};{bounds};{}|{}",
+                    x_ticks.join(","), y_ticks.join(","));
+                let mut csv = Vec::new();
+                app.third.write_csv(&app.snapshot, PlotSlot::Third, &[], app.dark, &mut csv).unwrap();
+                let records = csv::Reader::from_reader(csv.as_slice()).records()
+                    .collect::<Result<Vec<_>, _>>().unwrap();
+                assert_eq!(records.len(), 200);
+                assert_eq!(records[0][0].parse::<f64>().unwrap(), 25.);
+            }
+
+            app.analysis_selection.restore(Some(vec![first, second]));
+            app.plot_selected_analysis_channels();
+            app.third.replace_trace(TraceKind::Coherence);
+            paint_main(&mut app, vec![]);
+            assert!(counts(&app)[2] > 0);
+            let coherence_y = app.third.drawn_bounds()[1];
+            assert_eq!(coherence_y, Some([0., 1.]));
+            report_bounds("coherence_y", coherence_y.unwrap());
+            app.third.restore_ranges([None, Some([0.2, 0.8])]);
+            paint_main(&mut app, vec![]);
+            assert_eq!(app.third.drawn_bounds()[1], Some([0.2, 0.8]));
+            app.third.restore_ranges([None; 2]);
+            paint_main(&mut app, vec![]);
+            assert_eq!(app.third.drawn_bounds()[1], Some([0., 1.]));
+
+            let rect = &app.third.smoke_report(&[])["data_rect"];
+            let coordinate = |index: usize| rect[index].as_f64().unwrap() as f32;
+            let point = egui::pos2(coordinate(0) + 60., coordinate(1) + 20.);
+            let button = |pos, button, pressed| egui::Event::PointerButton {
+                pos, button, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            let menu = paint_main(&mut app, vec![
+                egui::Event::PointerMoved(point),
+                button(point, egui::PointerButton::Secondary, true),
+                button(point, egui::PointerButton::Secondary, false),
+            ]);
+            let fit = plot::tests::shape_label(&menu, "自动缩放").expect("coherence plot context menu");
+            paint_main(&mut app, vec![
+                egui::Event::PointerMoved(fit), button(fit, egui::PointerButton::Primary, true),
+            ]);
+            paint_main(&mut app, vec![button(fit, egui::PointerButton::Primary, false)]);
+            let fitted = app.third.drawn_bounds()[1].unwrap();
+            assert!(fitted[0] > 0.9 && fitted[1] - fitted[0] < 0.1, "{fitted:?}");
+            report_bounds("coherence_fit_y", fitted);
+
+            for index in 0..plot::ALL_TRACES.len() {
+                let traces = [0, 1, 2].map(|offset| {
+                    plot::ALL_TRACES[(index + offset) % plot::ALL_TRACES.len()].0
+                });
+                for (panel, trace) in [&mut app.upper, &mut app.lower, &mut app.third]
+                    .into_iter().zip(traces)
+                {
+                    panel.replace_trace(trace);
+                }
+                paint_main(&mut app, vec![]);
+                let reports = [&app.upper, &app.lower, &app.third].map(|panel| panel.smoke_report(&[]));
+                let first = size(&reports[0]["data_rect"]);
+                for (report, trace) in reports.iter().zip(traces) {
+                    let drawn = size(&report["data_rect"]);
+                    assert!(drawn[0] > 300. && drawn[1] > 50., "{trace:?}: {drawn:?}");
+                    assert!((drawn[0] - first[0]).abs() <= 0.5 && (drawn[1] - first[1]).abs() <= 0.5,
+                        "{width}x{height} {traces:?}: {drawn:?} vs {first:?}");
+                    if matches!(trace, TraceKind::Time | TraceKind::Psd | TraceKind::Frf | TraceKind::Coherence) {
+                        assert!(!report["series_points"].as_array().unwrap().is_empty(), "{trace:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn workbench_main_plots_hide_short_spectra_and_the_frf_reference() {
+        let directory = std::env::temp_dir().join(format!("vna-short-workbench-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("short.json");
+        for (count, constant_response) in [(2, false), (3, false), (4, false), (5, false), (4, true)] {
+            let response = if constant_response { vec![7.; count] }
+                else { [0., 2., 1., 4., 8.][..count].to_vec() };
+            let dataset = vna_core::Dataset {
+                title: "Short workbench input".into(),
+                sample_rate: 1024.,
+                channel_names: vec!["ai0".into(), "ai1".into()],
+                units: vec!["m/s^2".into(); 2],
+                values: vec![[1., 3., -2., 7., -3.][..count].to_vec(), response],
+                metadata: Default::default(),
+            };
+            std::fs::write(&path, serde_json::to_vec(&dataset).unwrap()).unwrap();
+            let ctx = egui::Context::default();
+            let mut app = VnaEguiApp::new_with_context(&ctx, Options {
+                product: Product::Analysis, startup_path: Some(path.clone()), workspace_path: None,
+                startup_measurement_stdin: false, startup_acquisition: None,
+                smoke_ms: None, report: None, window_size: None,
+            }, Instant::now());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.sync_snapshot();
+                if !app.snapshot.busy && app.snapshot.analysis.is_some() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{}: {:?}", app.snapshot.status, app.snapshot.error);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(app.analysis_opts.method, SpectralMethod::Workbench);
+            for (trace, slot) in [
+                (TraceKind::Time, PlotSlot::Upper),
+                (TraceKind::Psd, PlotSlot::Lower),
+                (TraceKind::Cumulative, PlotSlot::Lower),
+                (TraceKind::Frf, PlotSlot::Third),
+                (TraceKind::Coherence, PlotSlot::Third),
+            ] {
+                let panel = match slot {
+                    PlotSlot::Upper => &mut app.upper,
+                    PlotSlot::Lower => &mut app.lower,
+                    PlotSlot::Third => &mut app.third,
+                };
+                panel.replace_trace(trace);
+                if trace == TraceKind::Frf {
+                    panel.value_mode = ValueMode::Db;
+                }
+                let curves = plot::collect_series(&app.snapshot, panel, slot, &app.visible_channels, app.dark).0;
+                let expected = match trace {
+                    TraceKind::Time => 2,
+                    _ if count < 4 => 0,
+                    TraceKind::Psd | TraceKind::Cumulative => if constant_response { 1 } else { 2 },
+                    _ => usize::from(!constant_response),
+                };
+                assert_eq!(curves.len(), expected, "{trace:?}, {count}, {constant_response}");
+                for curve in curves {
+                    if trace == TraceKind::Time {
+                        assert_eq!(curve.x.len(), count);
+                    } else {
+                        let expected = [1024. / count as f64, 2048. / count as f64];
+                        assert_eq!(curve.x, expected, "{trace:?}");
+                    }
+                    if matches!(trace, TraceKind::Frf | TraceKind::Coherence) {
+                        assert_eq!(curve.key, "ch_1");
+                    }
+                }
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 
     #[test]
@@ -3658,11 +5432,12 @@ mod tests {
         let ctx = egui::Context::default();
         let sample = root.join("../../../dsa/vna/sample.vna");
         let startup = Options {
-            product: Product::Analysis, startup_path: Some(sample), workspace_path: None,
+            product: Product::Analysis, startup_path: None, workspace_path: None,
             startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
             report: None, window_size: None,
         };
         let mut app = VnaEguiApp::new_with_context(&ctx, startup, Instant::now());
+        app.runtime.request(Request::Load { path: sample });
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             app.sync_snapshot();
@@ -3802,9 +5577,16 @@ mod tests {
         assert!((folder_button.y - locate(&initial, "加载文件").unwrap().y).abs() < 1.);
         let readme_button = locate(&initial, "查看 readme").unwrap();
         assert!((readme_button.y - locate(&initial, "刷新").unwrap().y).abs() < 1.);
-        let header = locate(&initial, "[+] 主处理").unwrap();
+        let header = locate(&initial, "主处理").unwrap();
         let range = locate(&initial, "起始时间").unwrap();
         assert!(range.y > header.y && range.y < 520.);
+        let commands = ["绘图", "保持:关", "清空图像", "导出数据"];
+        let row = locate(&initial, commands[0]).unwrap().y;
+        for label in commands {
+            let center = locate(&initial, label).unwrap();
+            assert!(center.y > range.y && center.y < 600. && (center.y - row).abs() < 2.,
+                "{label} at {center:?}");
+        }
         assert!(locate(&initial, "更多参数与 IDE 标定").is_none());
         let menu = click(&mut app, header, egui::PointerButton::Secondary);
         let advanced = locate(&menu, "更多参数与 IDE 标定").unwrap();
@@ -3814,8 +5596,252 @@ mod tests {
     }
 
     #[test]
-    fn advanced_display_settings_act_on_the_selected_plot_in_both_products() {
+    fn analysis_page_navigation_matches_qt() {
+        let ctx = egui::Context::default();
+        let startup = Options {
+            product: Product::Analysis, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+            report: None, window_size: Some((960, 600)),
+        };
+        let mut app = VnaEguiApp::new_with_context(&ctx, startup, Instant::now());
+        let width = if std::env::var_os("VNA_NAV_WIDE").is_some() { 1366. } else { 960. };
+        let height = if width > 960. { 768. } else { 600. };
+        ctx.set_pixels_per_point(if width > 960. { 2. } else { 1. });
+        let paint = |app: &mut VnaEguiApp, events| ctx.run(egui::RawInput {
+            events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height))),
+            ..Default::default()
+        }, |ctx| app.render_nav_rail(ctx, Palette::of(false))).shapes;
+        let first = paint(&mut app, vec![]).iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "VNA数据分析" =>
+                Some(text.pos + text.galley.size() / 2.),
+            _ => None,
+        }).unwrap();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: first, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        paint(&mut app, vec![egui::Event::PointerMoved(first), click(true)]);
+        paint(&mut app, vec![click(false)]);
+        let index = |page| match page {
+            NavPage::MainPlots => 0,
+            NavPage::Workspace => 1,
+            NavPage::Modal => 2,
+            NavPage::DataTools => 3,
+            NavPage::TraceTools => 4,
+            _ => unreachable!(),
+        };
+        let mut indices = vec![index(app.page)];
+        for key in [egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::ArrowDown,
+            egui::Key::End, egui::Key::ArrowDown, egui::Key::ArrowUp, egui::Key::Home]
+        {
+            for pressed in [true, false] {
+                paint(&mut app, vec![egui::Event::Key {
+                    key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            indices.push(index(app.page));
+        }
+        let trace = indices.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+        println!("analysis_navigation={trace}");
+        assert_eq!(indices, [0, 0, 1, 2, 4, 4, 3, 0]);
+    }
+
+    #[test]
+    fn failed_analysis_load_exposes_the_filename_and_cause_in_the_status_bar() {
+        let ctx = egui::Context::default();
+        let startup = Options {
+            product: Product::Analysis, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+            report: None, window_size: Some((960, 600)),
+        };
+        let mut app = VnaEguiApp::new_with_context(&ctx, startup, Instant::now());
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let file_name = format!("vna-missing-log-{}-{stamp}.dat", std::process::id());
+        let path = std::env::temp_dir().join(&file_name);
+        app.runtime.request(Request::Load { path: path.clone() });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let report = loop {
+            app.sync_snapshot();
+            if let Some(report) = app.snapshot.load_report.as_ref().filter(|report| report.finished && !app.snapshot.busy) {
+                break Arc::clone(report);
+            }
+            assert!(Instant::now() < deadline, "{:?}", app.snapshot.error);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let summary = report.summary();
+        assert_eq!(app.snapshot.status, summary);
+        assert_eq!(report.outcomes[0].path, path);
+        let error = report.outcomes[0].result.as_ref().unwrap_err();
+        assert_eq!(app.snapshot.error.as_ref(), Some(error));
+        let frame = |events| ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.))),
+            events, ..Default::default()
+        }, |ctx| app.render_bottom_bar(ctx, Palette::of(false)));
+        let mut frame = frame;
+        let initial = frame(vec![]);
+        let pos = initial.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == summary =>
+                Some(text.pos + text.galley.size() / 2.),
+            _ => None,
+        }).expect("load failure status");
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(vec![button(false)]);
+        let result = frame(vec![]);
+        assert!(result.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+            if text.galley.text().contains(&format!("{file_name}: {error}"))
+                && text.pos.y + text.galley.size().y < pos.y)));
+    }
+
+    #[test]
+    fn ignoring_an_error_does_not_hide_a_repeated_failure() {
         for product in [Product::Test, Product::Analysis] {
+            let ctx = egui::Context::default();
+            let startup = Options {
+                product, startup_path: None, workspace_path: None,
+                startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+                report: None, window_size: Some((960, 600)),
+            };
+            let mut app = VnaEguiApp::new_with_context(&ctx, startup, Instant::now());
+            let fail_save = |app: &mut VnaEguiApp| {
+                let previous = app.runtime.snapshot().revision;
+                app.runtime.request(Request::Save {
+                    path: PathBuf::from("unused.vna"),
+                    vna_display: None,
+                    notes: Some("a".repeat(1024 * 1024 + 1)),
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    app.sync_snapshot();
+                    if app.snapshot.revision > previous
+                        && app.snapshot.error.as_deref() == Some("工况说明超过 1 MiB")
+                    {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "{:?}", app.snapshot.error);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let frame = |app: &mut VnaEguiApp, events| ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.))),
+                events, ..Default::default()
+            }, |ctx| app.render_bottom_bar(ctx, Palette::of(false)));
+            let label_center = |output: &egui::FullOutput, label: &str| {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label =>
+                        Some(text.pos + text.galley.size() / 2.),
+                    _ => None,
+                })
+            };
+            fail_save(&mut app);
+            let long_error = format!("Cannot open MAT file: C:\\{}bad.vna", "nested-folder\\".repeat(24));
+            app.snapshot.error = Some(long_error.clone());
+            let output = frame(&mut app, vec![]);
+            assert!(label_center(&output, "错误详情").is_some());
+            let dismiss = label_center(&output, "忽略").expect("long error leaves room to dismiss");
+            assert!(dismiss.x < 960.);
+            let click = |app: &mut VnaEguiApp, pos| {
+                let button = |pressed| egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                };
+                frame(app, vec![egui::Event::PointerMoved(pos), button(true)]);
+                frame(app, vec![button(false)]);
+            };
+            click(&mut app, dismiss);
+            let dismissed = frame(&mut app, vec![]);
+            assert!(label_center(&dismissed, "忽略").is_none());
+
+            fail_save(&mut app);
+            app.snapshot.error = Some(long_error.clone());
+            let repeated = frame(&mut app, vec![]);
+            assert!(label_center(&repeated, "忽略").is_some());
+            let details = label_center(&repeated, "错误详情").expect("repeated error can be expanded");
+            click(&mut app, details);
+            let expanded = frame(&mut app, vec![]);
+            assert!(label_center(&expanded, &format!("错误: {long_error}"))
+                .is_some_and(|position| position.y < details.y));
+        }
+    }
+
+    #[test]
+    fn acquisition_top_bar_matches_legacy_average_progress() {
+        use vna_ui::runtime::AverageProgress;
+
+        let ctx = egui::Context::default();
+        let startup = Options {
+            product: Product::Test, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+            report: None, window_size: Some((960, 600)),
+        };
+        let mut app = VnaEguiApp::new_with_context(&ctx, startup, Instant::now());
+        let statuses = [
+            None,
+            Some((0, 6, AveragePhase::Starting, "平均  0 / 6  （等待采集）")),
+            Some((0, 6, AveragePhase::WaitingForTrigger, "平均  0 / 6  （等待触发）")),
+            Some((2, 6, AveragePhase::Capturing, "平均  2 / 6  （采集中）")),
+            Some((2, 6, AveragePhase::Rejected, "平均  2 / 6  （本帧剔除）")),
+            Some((0, 6, AveragePhase::Stopping, "平均  0 / 6  （停止中）")),
+            Some((2, 6, AveragePhase::Incomplete, "平均  2 / 6  （未完成）")),
+            Some((6, 6, AveragePhase::Complete, "平均  6 / 6  （完成）")),
+            Some((0, 0, AveragePhase::Stopped, "平均  0 次  （已停止）")),
+            None,
+            None,
+            Some((2, 6, AveragePhase::Pending, "平均  2 / 6  （暂存）")),
+            Some((0, 6, AveragePhase::Failed, "平均  0 / 6  （采集失败）")),
+        ];
+        for size in [(960., 600.), (1366., 768.)] {
+            let paint = |app: &mut VnaEguiApp, events| ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size.0, size.1))),
+                events,
+                ..Default::default()
+            }, |ctx| app.render_top_bar(ctx, Palette::of(false))).shapes;
+            let mut observations = Vec::new();
+            for (index, state) in statuses.into_iter().enumerate() {
+                if index == 9 {
+                    app.backend_index = BACKENDS.iter().position(|(name, _)| *name == "replay").unwrap();
+                }
+                app.snapshot.average_count = if index == 10 { 18 } else { 0 };
+                app.snapshot.average_progress = state.map(|(count, target, phase, _)| AverageProgress { count, target, phase });
+                let shapes = paint(&mut app, vec![]);
+                let label = shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text.starts_with("平均  ") =>
+                        Some(text.galley.job.text.as_str()),
+                    _ => None,
+                }).unwrap_or("");
+                assert_eq!(label, state.map_or("", |(_, _, _, text)| text));
+                if index == 9 {
+                    let pos = shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == "设置" =>
+                            Some(text.pos + text.galley.size() / 2.),
+                        _ => None,
+                    }).unwrap();
+                    let event = |pressed| egui::Event::PointerButton {
+                        pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                    };
+                    paint(&mut app, vec![egui::Event::PointerMoved(pos), event(true)]);
+                    paint(&mut app, vec![event(false)]);
+                    let opened = u8::from(app.acquisition_setup.is_some());
+                    assert_eq!(opened, 0);
+                    observations.push(format!("{opened}:{opened}"));
+                } else {
+                    observations.push(label.to_owned());
+                }
+            }
+            if size.0 == 960. {
+                println!("acquisition_menu_progress={}", observations.join("|"));
+            }
+        }
+    }
+
+    #[test]
+    fn advanced_display_settings_act_on_the_selected_plot_in_both_products() {
+        for (product, size) in [
+            (Product::Test, egui::vec2(960., 600.)),
+            (Product::Test, egui::vec2(1366., 768.)),
+            (Product::Analysis, egui::vec2(960., 600.)),
+            (Product::Analysis, egui::vec2(1366., 768.)),
+        ] {
             let ctx = egui::Context::default();
             let startup = Options {
                 product, startup_path: None, workspace_path: None,
@@ -3830,7 +5856,7 @@ mod tests {
             let shapes = |app: &mut VnaEguiApp, events| {
                 ctx.run(egui::RawInput {
                     events,
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.))),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                     ..Default::default()
                 }, |ctx| app.render_top_bar(ctx, Palette::of(false))).shapes
             };
@@ -3847,23 +5873,28 @@ mod tests {
                 shapes(app, vec![event(false)]);
             };
             let click = |app: &mut VnaEguiApp, label| click_with(app, label, egui::PointerButton::Primary);
-            click(&mut app, "显示");
+            let labels = |shapes: Vec<egui::epaint::ClippedShape>| shapes.into_iter().filter_map(|shape| {
+                match shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                    _ => None,
+                }
+            }).collect::<Vec<_>>();
             if product == Product::Test {
+                click(&mut app, "显示");
                 assert_eq!(app.lower.trace, TraceKind::Frf);
                 assert_eq!(app.lower.value_mode, ValueMode::Db);
                 assert_eq!(app.lower.log_axes(), [true, false]);
-                let labels = |shapes: Vec<egui::epaint::ClippedShape>| shapes.into_iter().filter_map(|shape| {
-                    match shape.shape {
-                        egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
-                        _ => None,
-                    }
-                }).collect::<Vec<_>>();
                 let display = labels(shapes(&mut app, vec![]));
                 let menu: Vec<&str> = display.iter().map(String::as_str)
                     .filter(|label| ["叠加上图", "叠加下图", "清除叠加", "标记",
-                        "打开当前图像", "高级图像", "浅色主题"].contains(label)).collect();
+                        "打开当前图像", "高级图像", "滚动刷新", "浅色主题"].contains(label)).collect();
                 assert_eq!(menu, ["叠加上图", "叠加下图", "清除叠加", "标记",
-                    "打开当前图像", "高级图像", "浅色主题"]);
+                    "打开当前图像", "高级图像", "滚动刷新", "浅色主题"]);
+                assert!(!app.rolling_preview);
+                click(&mut app, "滚动刷新");
+                assert!(app.rolling_preview);
+                click(&mut app, "滚动刷新");
+                assert!(!app.rolling_preview);
                 for extra in ["Single", "Control Panel", "联锁横轴", "Grids", "重置双图视角"] {
                     assert!(!display.iter().any(|label| label == extra));
                 }
@@ -3881,6 +5912,23 @@ mod tests {
                 assert!(app.lower.log_x && !app.lower.log_y);
                 assert!(app.lower.marker_a.is_none());
                 assert_eq!(app.third.marker_a, Some([0., 6.]));
+                for (label, trace) in [
+                    ("acor", TraceKind::AutoCorrelation),
+                    ("ccor", TraceKind::CrossCorrelation),
+                    ("impulse", TraceKind::ImpulseResponse),
+                    ("fft", TraceKind::Fft),
+                ] {
+                    click(&mut app, "显示");
+                    click(&mut app, "高级图像");
+                    click(&mut app, label);
+                    assert_eq!(app.lower.trace, trace);
+                    assert_eq!(app.lower.value_mode, ValueMode::Real);
+                    assert_eq!(app.lower.log_axes(), [false, false]);
+                    assert_eq!(app.upper.trace, TraceKind::Time);
+                }
+                click(&mut app, "显示");
+                click(&mut app, "高级图像");
+                click(&mut app, "cspec");
                 click_with(&mut app, "显示", egui::PointerButton::Secondary);
                 click(&mut app, "图窗工具");
                 assert!(labels(shapes(&mut app, vec![])).iter().any(|label| label == "导出 CSV"));
@@ -3891,13 +5939,81 @@ mod tests {
                 app.apply_display(&serde_json::from_slice(&display).unwrap(), false);
                 assert_eq!(app.lower.acquisition_value_log, Some(true));
                 assert_eq!(app.lower.log_axes(), [true, false]);
+                assert_eq!(app.upper.marker_a, Some([0., 2.]));
             } else {
+                let bar = labels(shapes(&mut app, vec![]));
+                assert_eq!(bar, ["帮助"]);
+                click(&mut app, "帮助");
+                click(&mut app, "工程和文件");
+                let file = labels(shapes(&mut app, vec![]));
+                assert!(file.iter().any(|label| label == "打开工程…"));
+                assert!(file.iter().any(|label| label == "保存工程…"));
+                assert!(!file.iter().any(|label| ["单图显示", "联锁横轴"].contains(&label.as_str())));
+                click(&mut app, "显示设置");
+                let display = labels(shapes(&mut app, vec![]));
+                assert!(display.iter().any(|label| label == "单图显示"));
+                click(&mut app, "联锁横轴");
+                assert!(app.link_x_axes);
                 click(&mut app, "高级图像");
                 click(&mut app, "清除标记");
                 assert!(app.third.marker_a.is_none());
                 assert_eq!(app.lower.marker_a, Some([0., 4.]));
+                app.snapshot.channels = vec!["ai0".into(), "ai1".into()];
+                for &(kind, fallback) in crate::plot::ALL_TRACES {
+                    click(&mut app, "帮助");
+                    click(&mut app, "显示设置");
+                    click(&mut app, "高级图像");
+                    click(&mut app, "曲线类型");
+                    click(&mut app, crate::analysis_main_controls::trace_name(kind).unwrap_or(fallback));
+                    assert_eq!(app.third.trace, kind);
+                    assert_eq!(app.upper.trace, TraceKind::Time);
+                    assert_eq!(app.lower.trace, TraceKind::Psd);
+                }
+                click(&mut app, "帮助");
+                click(&mut app, "显示设置");
+                click(&mut app, "高级图像");
+                click(&mut app, "曲线类型");
+                click(&mut app, "FFT 频谱");
+                assert_eq!(app.third.trace, TraceKind::Fft);
+                click(&mut app, "帮助");
+                click(&mut app, "显示设置");
+                click(&mut app, "高级图像");
+                click(&mut app, "数据源与通道平面");
+                click(&mut app, "FFT 通道平面");
+                assert!(app.third.fft_channel_plane);
+                click(&mut app, "X 通道");
+                click(&mut app, "ai1");
+                assert_eq!(app.third.xy_channel, 1);
+                click(&mut app, "X 分量");
+                click(&mut app, "虚部");
+                assert_eq!(app.third.xy_x_mode, ValueMode::Imag);
+                assert_eq!(app.upper.trace, TraceKind::Time);
+                shapes(&mut app, vec![egui::Event::Key {
+                    key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+                app.page = NavPage::Workspace;
+                click(&mut app, "帮助");
+                click(&mut app, "显示设置");
+                let display = labels(shapes(&mut app, vec![]));
+                assert!(display.iter().any(|label| label == "浅色主题"));
+                assert!(!display.iter().any(|label| {
+                    ["数据/处理栏", "单图显示", "联锁横轴", "高级图像"].contains(&label.as_str())
+                }));
+                assert_eq!(app.upper.marker_a, Some([0., 2.]));
+                app.analysis_tab = AnalysisTab::Foundation;
+                let profile = vna_formats::legacy_vna::LegacyDisplay { single: true, ..Default::default() };
+                app.snapshot.dataset = Some(Arc::new(vna_core::Dataset {
+                    title: "VNA".into(), sample_rate: 1024., channel_names: vec!["ai0".into()],
+                    values: vec![vec![1., 2.]], units: vec!["V".into()],
+                    metadata: [("legacy_display".into(), serde_json::to_value(profile).unwrap())].into(),
+                }));
+                click(&mut app, "工程和文件");
+                assert!(labels(shapes(&mut app, vec![])).iter().any(|label| label == "曲线工作区"));
+                click(&mut app, "应用 VNA 图形设置");
+                assert!(app.page == NavPage::MainPlots && app.analysis_tab == AnalysisTab::MainPlots);
+                assert!(app.single_plot);
             }
-            assert_eq!(app.upper.marker_a, Some([0., 2.]));
         }
     }
 
@@ -3915,15 +6031,42 @@ mod tests {
         app.active_plot = PlotSlot::Third;
         assert_eq!(app.active_plot_slot(), PlotSlot::Third);
         app.third.change_view([Some([0., 2.]), Some([-50., 10.])]);
+        for (index, panel) in [&mut app.upper, &mut app.lower, &mut app.third].into_iter().enumerate() {
+            let capture = vna_core::overlays::Capture::from_display(
+                panel.trace, &vna_core::traces::PowerDisplay { mode: panel.value_mode, ..Default::default() },
+                format!("Reference {}", index + 1), index, vec![1., 2., 3.], &[1., f64::NAN, 3.], None,
+            ).unwrap();
+            panel.overlays.push(capture);
+            panel.show_overlays = index != 2;
+        }
         let display = app.current_display();
         display.validate().unwrap();
         let stored = serde_json::to_vec(&display).unwrap();
+        app.upper.overlays.clear();
+        app.lower.overlays.clear();
         app.third = third_analysis_plot();
         app.apply_display(&serde_json::from_slice(&stored).unwrap(), true);
         assert_eq!(app.third.ranges(), [Some([0., 2.]), Some([-50., 10.])]);
         assert_eq!(app.third.history.previous, [[None; 2]]);
         assert_eq!(app.lower.ranges(), [None; 2]);
         assert_eq!([app.upper.analysis_scale, app.lower.analysis_scale, app.third.analysis_scale], [2.5; 3]);
+        assert_eq!(app.upper.overlays[0].name, "Reference 1");
+        assert_eq!(app.lower.overlays[0].name, "Reference 2");
+        assert_eq!(app.third.overlays[0].name, "Reference 3");
+        assert_eq!(app.third.overlays[0].y, [Some(1.), None, Some(3.)]);
+        assert!(!app.third.show_overlays);
+        app.third.show_overlays = true;
+        let mut csv = Vec::new();
+        app.third.write_csv(&app.snapshot, PlotSlot::Third, &[], false, &mut csv).unwrap();
+        let csv = String::from_utf8(csv).unwrap();
+        assert!(csv.contains("Reference 3"), "{csv}");
+        assert!(!csv.contains("Reference 1") && !csv.contains("Reference 2"), "{csv}");
+        let mut old = serde_json::to_value(&display).unwrap();
+        old.as_object_mut().unwrap().remove("analysis_third_overlays");
+        app.apply_display(&serde_json::from_value(old).unwrap(), true);
+        assert!(app.third.overlays.is_empty());
+        assert_eq!(app.upper.overlays[0].name, "Reference 1");
+        assert_eq!(app.lower.overlays[0].name, "Reference 2");
         app.apply_display(&Default::default(), true);
         assert_eq!(app.third.trace, TraceKind::Frf);
         assert_eq!(app.third.ranges(), [None; 2]);
@@ -4082,6 +6225,486 @@ mod tests {
         assert_eq!(app.session_draft.ai_channels[0].full_scale, 1.25);
     }
 
+    pub(crate) fn plot_bounds_id() -> egui::Id {
+        egui::Id::new("reference-layout-plot-bounds")
+    }
+
+    pub(crate) fn render_trace_layout(
+        app: &mut VnaEguiApp, ctx: &egui::Context, trace: &mut crate::trace_view::View,
+    ) {
+        app.page = NavPage::TraceTools;
+        app.trace_state = Some(std::mem::take(trace));
+        let palette = Palette::of(app.dark);
+        app.render_top_bar(ctx, palette);
+        app.render_bottom_bar(ctx, palette);
+        app.render_nav_rail(ctx, palette);
+        app.render_main_area(ctx, palette, false);
+        *trace = app.trace_state.take().unwrap();
+    }
+
+    pub(crate) fn trace_layout_app(ctx: &egui::Context) -> VnaEguiApp {
+        let mut app = VnaEguiApp::new_with_context(ctx, Options {
+            product: Product::Analysis, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+            report: None, window_size: None,
+        }, Instant::now());
+        app.startup_default_pending = false;
+        app
+    }
+
+    pub(crate) fn record_plot_bounds(ui: &egui::Ui, rect: egui::Rect) {
+        ui.ctx().data_mut(|data| {
+            let id = plot_bounds_id();
+            if data.get_temp::<Vec<(egui::Rect, egui::Rect)>>(id).is_some() {
+                data.get_temp_mut_or_default::<Vec<_>>(id).push((rect, ui.clip_rect()));
+            }
+        });
+    }
+
+    pub(crate) fn record_plot_data_bounds(ui: &egui::Ui, rect: egui::Rect) {
+        ui.ctx().data_mut(|data| {
+            if let Some(bounds) = data.get_temp_mut_or::<Option<Vec<egui::Rect>>>(
+                plot_bounds_id().with("data"), None,
+            ) {
+                bounds.push(rect);
+            }
+        });
+    }
+
+    #[test]
+    fn populated_foundation_fits_all_axes_and_keeps_warning_details() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsa/vna/sample.vna");
+        for (width, height) in [(960., 600.), (1366., 768.)] {
+            for scale in [1., 2.] {
+                let ctx = egui::Context::default();
+                let mut app = trace_layout_app(&ctx);
+                app.load_user_paths(vec![source.clone()]);
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height))),
+                    ..Default::default()
+                };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                let paint = |app: &mut VnaEguiApp, events| {
+                    app.sync_snapshot();
+                    let palette = Palette::of(app.dark);
+                    let mut input = input.clone();
+                    input.events = events;
+                    ctx.run(input, |ctx| {
+                        ctx.data_mut(|data| {
+                            data.insert_temp(plot_bounds_id(), Vec::<(egui::Rect, egui::Rect)>::new());
+                            data.insert_temp(plot_bounds_id().with("data"), Some(Vec::<egui::Rect>::new()));
+                        });
+                        app.render_top_bar(ctx, palette);
+                        app.render_bottom_bar(ctx, palette);
+                        app.render_nav_rail(ctx, palette);
+                        app.render_inspector(ctx, palette);
+                        app.render_main_area(ctx, palette, app.snapshot.busy);
+                    })
+                };
+                let limit = Instant::now() + Duration::from_secs(8);
+                while app.snapshot.busy || app.snapshot.datasets.is_empty() {
+                    paint(&mut app, vec![]);
+                    assert!(Instant::now() < limit, "{}: {:?}", app.snapshot.status, app.snapshot.error);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                app.analysis_tab = AnalysisTab::Foundation;
+                while app.snapshot.foundation_report.is_none() {
+                    paint(&mut app, vec![]);
+                    assert!(Instant::now() < limit, "{}: {:?}", app.snapshot.status, app.snapshot.error);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let warnings = app.snapshot.foundation_report.as_ref().unwrap().warnings.clone();
+                assert!(!warnings.is_empty());
+                let warning_label = format!("地面振动提示 ({})", warnings.len());
+                for _ in 0..3 {
+                    paint(&mut app, vec![]);
+                }
+                let output = paint(&mut app, vec![]);
+                let plots = ctx.data(|data| data.get_temp::<Vec<(egui::Rect, egui::Rect)>>(plot_bounds_id()).unwrap());
+                let bounds = ctx.data(|data| data.get_temp::<Option<Vec<egui::Rect>>>(plot_bounds_id().with("data")).flatten().unwrap());
+                assert_eq!(plots.len(), 3);
+                assert_eq!(bounds.len(), 3);
+                for (((plot, clip), rect), tick) in plots.into_iter().zip(bounds).zip(["10", "10⁶", "0.2"]) {
+                    assert!(clip.contains_rect(plot) && plot.bottom() <= height - 38., "{plot:?}, {clip:?}");
+                    assert!(output.shapes.iter().any(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == tick => {
+                            let center = text.pos + text.galley.size() / 2.;
+                            center.x < rect.left() && center.x > plot.left()
+                                && rect.y_range().contains(center.y) && shape.clip_rect.contains(center)
+                        }
+                        _ => false,
+                    }), "{width}x{height} @{scale}: missing vertical tick {tick} in {rect:?}");
+                    if tick == "0.2" {
+                        let mut labels: Vec<_> = output.shapes.iter().filter_map(|shape| {
+                            let egui::Shape::Text(text) = &shape.shape else { return None; };
+                            let center = text.pos + text.galley.size() / 2.;
+                            (center.x < rect.left() && center.x > plot.left()
+                                && rect.y_range().contains(center.y)
+                                && text.galley.text().parse::<f32>().is_ok())
+                                .then_some(center.y)
+                        }).collect();
+                        labels.sort_by(f32::total_cmp);
+                        assert_eq!(labels.len(), if width == 960. { 2 } else { 4 });
+                        assert!(labels.windows(2).all(|pair| pair[1] - pair[0] >= 10.));
+                    }
+                }
+                let warning_button = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == warning_label =>
+                        Some(text.pos + text.galley.size() / 2.),
+                    _ => None,
+                }).unwrap();
+                for pressed in [true, false] {
+                    paint(&mut app, vec![egui::Event::PointerMoved(warning_button), egui::Event::PointerButton {
+                        pos: warning_button, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+                let details = paint(&mut app, vec![]);
+                assert!(details.shapes.iter().any(|shape| matches!(
+                    &shape.shape, egui::Shape::Text(text) if text.galley.text() == warnings.join("\n")
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn reference_page_layouts_keep_plots_visible_at_both_sizes() {
+        let pages = [
+            ("VNA", NavPage::MainPlots, AnalysisTab::MainPlots, tools_view::ToolsTab::TableImport, 3),
+            ("Foundation", NavPage::MainPlots, AnalysisTab::Foundation, tools_view::ToolsTab::TableImport, 3),
+            ("Workspace", NavPage::Workspace, AnalysisTab::MainPlots, tools_view::ToolsTab::TableImport, 2),
+            ("Modal", NavPage::Modal, AnalysisTab::MainPlots, tools_view::ToolsTab::TableImport, 2),
+            ("Host frequency", NavPage::DataTools, AnalysisTab::MainPlots, tools_view::ToolsTab::TableImport, 1),
+            ("Host logs", NavPage::DataTools, AnalysisTab::MainPlots, tools_view::ToolsTab::LogGroups, 1),
+            ("IDE Trace", NavPage::TraceTools, AnalysisTab::MainPlots, tools_view::ToolsTab::TableImport, 2),
+        ];
+        for (width, height) in [(960, 600), (1366, 768)] {
+            for pixels_per_point in [1.0, 2.0] {
+                let ctx = egui::Context::default();
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+                for product in [Product::Test, Product::Analysis] {
+                    let startup = Options {
+                        product, startup_path: None, workspace_path: None,
+                        startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+                        report: None, window_size: Some((width, height)),
+                    };
+                    let mut app = VnaEguiApp::new_with_context(&ctx, startup, Instant::now());
+                    app.startup_default_pending = false;
+                    let p = Palette::of(app.dark);
+                    let test_page = [("Acquisition", NavPage::MainPlots, AnalysisTab::MainPlots,
+                        tools_view::ToolsTab::TableImport, 2)];
+                    let cases = if product == Product::Test { &test_page[..] } else { &pages[..] };
+                    for &(name, page, tab, tools_tab, count) in cases {
+                        app.page = page;
+                        app.analysis_tab = tab;
+                        app.tools_state.tab = tools_tab;
+                        let mut pane = None;
+                        let mut output = None;
+                        let mut paint = |events| {
+                            let mut input = egui::RawInput { events, screen_rect: Some(screen), ..Default::default() };
+                            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point =
+                                Some(pixels_per_point);
+                            ctx.run(input, |ctx| {
+                                ctx.data_mut(|data| {
+                                    data.insert_temp(plot_bounds_id(), Vec::<(egui::Rect, egui::Rect)>::new());
+                                    data.insert_temp(plot_bounds_id().with("data"), Some(Vec::<egui::Rect>::new()));
+                                });
+                                app.render_top_bar(ctx, p);
+                                app.render_bottom_bar(ctx, p);
+                                app.render_nav_rail(ctx, p);
+                                let panel_left = ctx.available_rect().left();
+                                app.render_inspector(ctx, p);
+                                pane = Some((panel_left, ctx.available_rect().left(), ctx.available_rect().bottom()));
+                                app.render_main_area(ctx, p, false);
+                            })
+                        };
+                        for _ in 0..3 {
+                            output = Some(paint(vec![]));
+                        }
+                        if name == "Workspace" && width == 960 {
+                            let splitter_id = egui::Id::new("workspace_plot_splitter");
+                            let start = ctx.read_response(splitter_id).unwrap().rect.center();
+                            let pointer = |pos, pressed| egui::Event::PointerButton {
+                                pos, pressed, modifiers: egui::Modifiers::NONE, button: egui::PointerButton::Primary,
+                            };
+                            let end = start + egui::vec2(35., 0.);
+                            paint(vec![egui::Event::PointerMoved(start), pointer(start, true),
+                                egui::Event::PointerMoved(end), pointer(end, false)]);
+                            paint(vec![]);
+                            assert!(ctx.read_response(splitter_id).unwrap().rect.center().x >= start.x + 30.,
+                                "the plot divider should widen the plots");
+                            paint(vec![egui::Event::PointerMoved(end), pointer(end, true)]);
+                            paint(vec![egui::Event::PointerMoved(start)]);
+                            paint(vec![pointer(start, false)]);
+                            output = Some(paint(vec![]));
+                        }
+                        let plots = ctx.data(|data| data.get_temp::<Vec<(egui::Rect, egui::Rect)>>(plot_bounds_id()).unwrap());
+                        if matches!(name, "Acquisition" | "VNA" | "Foundation" | "Workspace" | "IDE Trace") {
+                            let bounds = ctx.data(|data| data.get_temp::<Option<Vec<egui::Rect>>>(
+                                plot_bounds_id().with("data"),
+                            ).flatten().unwrap());
+                            assert_eq!(bounds.len(), count);
+                            if name == "VNA" {
+                                let reference_height = if width == 960 { 108.4 } else { 164.4 };
+                                let step = if bounds.len() >= 2 { bounds[1].top() - bounds[0].top() } else { 0. };
+                                for (index, rect) in bounds.iter().enumerate() {
+                                    assert!(rect.height() >= reference_height
+                                        && (rect.height() - bounds[0].height()).abs() <= 1.
+                                        && (rect.top() - (bounds[0].top() + index as f32 * step)).abs() <= 2.
+                                        && (rect.left() - 562.).abs() <= 4.
+                                        && (rect.right() - (width as f32 - 19.)).abs() <= 4.,
+                                        "{width}x{height} @{pixels_per_point} analysis data area {index}: {rect:?}");
+                                    let labels: Vec<_> = output.as_ref().unwrap().shapes.iter().filter_map(|shape| {
+                                        let egui::Shape::Text(text) = &shape.shape else { return None; };
+                                        let center = text.pos + text.galley.size() / 2.;
+                                        (center.x < rect.left() && center.x > rect.left() - 36.
+                                            && rect.y_range().contains(center.y)
+                                            && text.galley.job.text.parse::<f32>().is_ok())
+                                            .then_some(text.galley.job.text.as_str())
+                                    }).collect();
+                                    assert_eq!(labels, ["0.2", "0.4", "0.6", "0.8"],
+                                        "{width}x{height} @{pixels_per_point} vertical ticks for plot {index}");
+                                    let axis_lines = [[rect.left_top(), rect.left_bottom()],
+                                        [rect.left_bottom(), rect.right_bottom()]];
+                                    for line in axis_lines {
+                                        assert!(output.as_ref().unwrap().shapes.iter().any(|shape| matches!(
+                                            &shape.shape, egui::Shape::LineSegment { points, stroke }
+                                                if *points == line && stroke.color == p.axis
+                                                    && stroke.width * pixels_per_point == 1.
+                                        )), "{width}x{height} @{pixels_per_point} missing axis {line:?}");
+                                    }
+                                    if index == 0 {
+                                        println!("empty_main_y_ticks_{width}x{height}@{pixels_per_point}={}", labels.join(","));
+                                    }
+                                }
+                            }
+                            let first = bounds[0];
+                            for rect in &bounds[1..] {
+                                assert!((rect.height() - first.height()).abs() <= 1.5,
+                                    "{width}x{height} @{pixels_per_point} {name}: uneven drawing areas {bounds:?}");
+                                assert!((rect.left() - first.left()).abs() <= 1.5
+                                    && (rect.right() - first.right()).abs() <= 1.5,
+                                    "{width}x{height} @{pixels_per_point} {name}: unaligned drawing areas {bounds:?}");
+                            }
+                        }
+                        let (left, right, bottom) = pane.unwrap();
+                        println!("{width}x{height} @{pixels_per_point} {name}: {plots:?}");
+                        assert_eq!(plots.len(), count);
+                        let (reference_left, reference_right) = match name {
+                            "Acquisition" => (524.0, 11.0),
+                            "VNA" | "Foundation" => (520.0, 13.0),
+                            "Workspace" if width == 960 => (545.0, 315.0),
+                            "Workspace" => (545.0, 315.0),
+                            "Modal" => (if width == 960 { 604.0 } else { 667.0 }, 20.0),
+                            "Host frequency" | "Host logs" => (534.0, 14.0),
+                            "IDE Trace" => (522.0, 15.0),
+                            _ => unreachable!(),
+                        };
+                        let mut previous_bottom = 0.0;
+                        for (rect, clip) in plots {
+                            assert!(rect.width() >= 75.0 && rect.height() >= 60.0, "{rect:?}");
+                            let visible = screen.intersect(clip)
+                                .expand(if name == "Workspace" && width == 960 { 0.0 } else { 3.0 });
+                            assert!(visible.contains_rect(rect), "{name}: {rect:?} clipped by {visible:?}");
+                            assert!((rect.left() - reference_left).abs() <= 10.0, "{name}: {rect:?}");
+                            assert!((screen.right() - rect.right() - reference_right).abs() <= 10.0, "{name}: {rect:?}");
+                            if name == "IDE Trace" && previous_bottom == 0. {
+                                assert!((rect.top() - 130.).abs() <= 3.,
+                                    "{name} first drawing row at {width}x{height} @{pixels_per_point}: {rect:?}");
+                            }
+                            assert!(rect.top() >= previous_bottom, "{name}: stacked plots overlap");
+                            previous_bottom = rect.bottom();
+                        }
+                        if product == Product::Test {
+                            assert!((right - left - 516.0).abs() <= 1.0, "{left}..{right}");
+                            let shapes = output.unwrap().shapes;
+                            let channel_shapes: Vec<_> = shapes.iter().filter_map(|shape| match &shape.shape {
+                                egui::Shape::Text(text) if text.galley.job.text.contains("CH ") =>
+                                    Some((&text.galley.job.text, text.pos, shape.clip_rect)),
+                                _ => None,
+                            }).collect();
+                            for (label, expected) in [("1  CH 1", 1), ("2  CH 2", 1), ("3  CH 3", 1), ("4  CH 4", 1),
+                                ("1  CH 2", 1), ("2  CH 3", 1), ("3  CH 4", 1)]
+                            {
+                                assert_eq!(shapes.iter().filter(|shape| match &shape.shape {
+                                    egui::Shape::Text(text) => text.galley.job.text == label
+                                        && shape.clip_rect.contains(text.pos + text.galley.size() * 0.5),
+                                    _ => false,
+                                }).count(), expected, "{label} at {width}x{height}: {channel_shapes:?}");
+                            }
+                            let arm = shapes.iter().find_map(|shape| match &shape.shape {
+                                egui::Shape::Text(text) if text.galley.job.text == "预备" => Some(text.pos + text.galley.size()),
+                                _ => None,
+                            }).expect("trigger controls below processing panel");
+                            assert!(arm.y < bottom);
+                        } else {
+                            assert!((left - 204.0).abs() <= 1.0, "{left}");
+                            if name == "VNA" {
+                                assert!((right - 513.).abs() <= 1.);
+                                let [start, end] = ["analysis_time_start", "analysis_time_end"]
+                                    .map(|id| ctx.read_response(egui::Id::new(id)).unwrap().rect);
+                                assert!((start.center().y - end.center().y).abs() <= 1.
+                                    && (start.width() - end.width()).abs() <= 1. && end.right() < right,
+                                    "unaligned time inputs at {width}x{height} @{pixels_per_point}: {start:?} {end:?}");
+                                let shapes = &output.as_ref().unwrap().shapes;
+                                let label_left = |label| shapes.iter().find_map(|shape| match &shape.shape {
+                                    egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos.x),
+                                    _ => None,
+                                }).unwrap();
+                                assert!((label_left("起始时间") - label_left("PSD 来源")).abs() <= 1.);
+                                for label in ["加载文件", "FFT块长", "数据列表", "重命名", "起始时间",
+                                    "结束时间", "PSD 来源", "物理量", "主图倍率", "Low", "High",
+                                    "Detrend", "Order", "绘图", "保持:关", "清空图像", "导出数据"]
+                                {
+                                    assert!(shapes.iter().any(|shape| match &shape.shape {
+                                        egui::Shape::Text(text) if text.galley.job.text == label => {
+                                            let pos = text.pos + text.galley.size() * 0.5;
+                                            pos.x >= 210. && pos.x < 510. && pos.y < bottom && shape.clip_rect.contains(pos)
+                                        }
+                                        _ => false,
+                                    }), "{label} clipped at {width}x{height} @{pixels_per_point}: {:?}",
+                                        shapes.iter().filter_map(|shape| match &shape.shape {
+                                            egui::Shape::Text(text) if text.galley.job.text == label =>
+                                                Some((text.pos, shape.clip_rect)),
+                                            _ => None,
+                                        }).collect::<Vec<_>>());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn analysis_readme_wraps_and_copies_without_squeezing_the_plots() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsa/vna/sample.vna");
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir().join(format!("vna-readme-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let sample = directory.join(format!("{}004.vna", "长文件名".repeat(12)));
+        let readme = directory.join("readme.txt");
+        let body = format!("004: 工况 A\n{}{}\n{}", "中文记录".repeat(36), "a".repeat(90), "短行\n".repeat(50));
+        std::fs::copy(source, &sample).unwrap();
+        std::fs::write(&readme, &body).unwrap();
+
+        for (width, height) in [(960, 600), (1366, 768)] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(2.);
+            let mut app = VnaEguiApp::new_with_context(&ctx, Options {
+                product: Product::Analysis, startup_path: Some(sample.clone()), workspace_path: None,
+                startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+                report: None, window_size: Some((width, height)),
+            }, Instant::now());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.snapshot.datasets.is_empty() {
+                app.sync_snapshot();
+                assert!(Instant::now() < deadline, "{}: {:?}", app.snapshot.status, app.snapshot.error);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+            let p = Palette::of(false);
+            let paint = |app: &mut VnaEguiApp, events| {
+                let mut plot_column = egui::Rect::NOTHING;
+                let output = ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+                    ctx.data_mut(|data| {
+                        data.insert_temp(plot_bounds_id().with("data"), Some(Vec::<egui::Rect>::new()));
+                    });
+                    app.render_top_bar(ctx, p);
+                    app.render_bottom_bar(ctx, p);
+                    app.render_nav_rail(ctx, p);
+                    app.render_inspector(ctx, p);
+                    plot_column = ctx.available_rect();
+                    app.render_main_area(ctx, p, false);
+                });
+                (plot_column, output)
+            };
+            let click = |app: &mut VnaEguiApp, pos| {
+                let event = |pressed| egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                };
+                paint(app, vec![egui::Event::PointerMoved(pos), event(true)]);
+                paint(app, vec![event(false)]);
+                paint(app, vec![])
+            };
+            let text = |output: &egui::FullOutput, pattern: &dyn Fn(&str) -> bool| {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if pattern(&text.galley.job.text) =>
+                        Some((egui::Rect::from_min_size(text.pos, text.galley.size()),
+                            shape.clip_rect, text.galley.rows.len())),
+                    _ => None,
+                }).unwrap()
+            };
+            paint(&mut app, vec![]);
+            let (closed_column, output) = paint(&mut app, vec![]);
+            let button = text(&output, &|text| text == "查看 readme").0.center();
+            let (open_column, output) = click(&mut app, button);
+            assert!(app.show_readme_panel);
+            let (summary, summary_clip, summary_rows) = text(&output, &|text| text.starts_with("文件: 长文件名"));
+            let (preview, preview_clip, preview_rows) = text(&output, &|text| text.starts_with("004: 工况 A"));
+            assert!(summary_rows > 4 && preview_rows > body.lines().count());
+            assert!(summary.right() <= summary_clip.right() + 1.);
+            assert!(preview.right() <= preview_clip.right() + 1.);
+            assert!(preview_clip.height() >= 150.);
+            assert!(preview_clip.bottom() <= open_column.bottom() + 3., "{preview_clip:?} vs {open_column:?}");
+            let plots = ctx.data(|data| data.get_temp::<Option<Vec<egui::Rect>>>(
+                plot_bounds_id().with("data")).flatten().unwrap());
+            assert_eq!(plots.len(), 3);
+            assert!(plots.iter().all(|rect| rect.width() > 150. && open_column.contains_rect(*rect)), "{plots:?}");
+            assert!(plots.iter().all(|rect| (rect.height() - plots[0].height()).abs() <= 1.), "{plots:?}");
+            let readme_width = egui::containers::panel::PanelState::load(&ctx, egui::Id::new("readme_side_panel"))
+                .unwrap().rect.width();
+            assert!((readme_width - 245.).abs() <= 1., "readme width {readme_width}");
+            assert!(open_column.width() >= if width == 960 { 240. } else { 600. }, "{open_column:?}");
+            let point = preview.min + egui::vec2(8., 8.);
+            click(&mut app, point);
+            let select_all = egui::Event::Key {
+                key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND,
+            };
+            let (_, copied) = paint(&mut app, vec![select_all, egui::Event::Copy]);
+            assert_eq!(copied.platform_output.copied_text, body);
+            let (_, output) = paint(&mut app, vec![egui::Event::Text("不能修改".into())]);
+            assert_eq!(app.analysis_readme().unwrap().text(), body);
+            let close = text(&output, &|text| text == "收起 readme").0.center();
+            let (reopened_column, _) = click(&mut app, close);
+            assert!(!app.show_readme_panel);
+            assert_eq!(reopened_column, closed_column);
+            println!("readme_panel_{width}x{height}=wrapped/copied/restored");
+            println!("readme_plot_column_{width}x{height}={:.1}->{:.1}->{:.1}",
+                closed_column.width(), open_column.width(), reopened_column.width());
+        }
+        std::fs::remove_file(readme).unwrap();
+        std::fs::remove_file(sample).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn analysis_plot_stack_keeps_room_for_wrapped_controls_at_minimum_width() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760., 520.));
+        let mut app = VnaEguiApp::new_with_context(&ctx, Options {
+            product: Product::Analysis, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+            report: None, window_size: Some((760, 520)),
+        }, Instant::now());
+        let p = Palette::of(false);
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                ctx.data_mut(|data| data.insert_temp(plot_bounds_id(), Vec::<(egui::Rect, egui::Rect)>::new()));
+                app.render_top_bar(ctx, p);
+                app.render_bottom_bar(ctx, p);
+                app.render_nav_rail(ctx, p);
+                app.render_inspector(ctx, p);
+                app.render_main_area(ctx, p, false);
+            });
+        }
+        let plots = ctx.data(|data| data.get_temp::<Vec<(egui::Rect, egui::Rect)>>(plot_bounds_id()).unwrap());
+        assert_eq!(plots.len(), 3);
+        assert!(plots[0].1.contains_rect(plots[0].0));
+        assert!(plots.windows(2).all(|pair| pair[0].0.bottom() < pair[1].0.top()), "{plots:?}");
+        assert!(plots.iter().all(|(rect, _)| rect.height() >= 80.0), "{plots:?}");
+    }
+
     #[test]
     fn test_product_layout_fits_960x600() {
         let ctx = egui::Context::default();
@@ -4169,82 +6792,275 @@ mod tests {
         assert!(app.upper.cursor.is_none() && app.lower.cursor.is_none());
         assert!(app.upper.history.previous.is_empty() && app.lower.history.previous.is_empty());
     }
+
+    #[test]
+    fn batch1_busy_cancel_error_and_all_trace_slots_work_across_both_apps() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1366., 768.));
+
+        // 1. PythonVNATest busy, error details/dismiss/retry, and disabled "分析".
+        let mut test_app = VnaEguiApp::new_with_context(&ctx, Options {
+            product: Product::Test, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None,
+            smoke_ms: None, report: None, window_size: Some((1366, 768)),
+        }, Instant::now());
+        test_app.startup_default_pending = false;
+        let paint_test = |app: &mut VnaEguiApp, events| {
+            ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+                let p = Palette::of(app.dark);
+                app.render_top_bar(ctx, p);
+                app.render_bottom_bar(ctx, p);
+                egui::CentralPanel::default().show(ctx, |ui| app.render_test_toolbar(ui, p));
+            }).shapes
+        };
+        test_app.snapshot.running = true;
+        test_app.snapshot.acquisition_can_stop = true;
+        test_app.snapshot.error = Some("采集错误样本".into());
+        test_app.snapshot.error_revision = 1;
+        let shapes = paint_test(&mut test_app, vec![]);
+        let pos = |shapes: &[egui::epaint::ClippedShape], label: &str| {
+            shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos + text.galley.size() * 0.5),
+                _ => None,
+            })
+        };
+        let click_at = |paint_fn: &mut dyn FnMut(Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape>, p: egui::Pos2| {
+            paint_fn(vec![egui::Event::PointerMoved(p), egui::Event::PointerButton {
+                pos: p, pressed: true, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+            paint_fn(vec![egui::Event::PointerButton {
+                pos: p, pressed: false, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        };
+        let analysis_pos = pos(&shapes, "分析").unwrap();
+        click_at(&mut |ev| paint_test(&mut test_app, ev), analysis_pos);
+        assert!(test_app.snapshot.error.is_some());
+        assert!(pos(&shapes, "错误详情").is_some());
+        let ignore_pos = pos(&shapes, "忽略").unwrap();
+        click_at(&mut |ev| paint_test(&mut test_app, ev), ignore_pos);
+        let after_ignore = paint_test(&mut test_app, vec![]);
+        assert!(pos(&after_ignore, "错误详情").is_none());
+        test_app.snapshot.error_revision = 2;
+        let after_new_err = paint_test(&mut test_app, vec![]);
+        assert!(pos(&after_new_err, "错误详情").is_some());
+        let file_pos = pos(&after_new_err, "文件").unwrap();
+        for pressed in [true, false] {
+            paint_test(&mut test_app, vec![egui::Event::PointerMoved(file_pos),
+                egui::Event::PointerButton {
+                    pos: file_pos, pressed, button: egui::PointerButton::Secondary,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+        }
+        let file_tools = paint_test(&mut test_app, vec![]);
+        assert!(pos(&file_tools, "扩展采集工具").is_some());
+
+        // 2. VIanalysis busy -> "取消任务" visible, menu/inspector disabled, and all 14 traces across 3 slots.
+        let mut vi_app = VnaEguiApp::new_with_context(&ctx, Options {
+            product: Product::Analysis, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None,
+            smoke_ms: None, report: None, window_size: Some((1366, 768)),
+        }, Instant::now());
+        vi_app.startup_default_pending = false;
+        let paint_vi = |app: &mut VnaEguiApp, events| {
+            ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+                let p = Palette::of(app.dark);
+                app.render_top_bar(ctx, p);
+                app.render_bottom_bar(ctx, p);
+                app.render_nav_rail(ctx, p);
+                app.render_inspector(ctx, p);
+                app.render_main_area(ctx, p, app.snapshot.busy);
+            }).shapes
+        };
+        vi_app.snapshot.busy = true;
+        vi_app.snapshot.status = "正在计算…".into();
+        let busy_shapes = paint_vi(&mut vi_app, vec![]);
+        assert!(pos(&busy_shapes, "取消任务").is_some());
+        let clear_pos = pos(&busy_shapes, "清空图像").unwrap();
+        vi_app.upper.cleared = false;
+        click_at(&mut |ev| paint_vi(&mut vi_app, ev), clear_pos);
+        assert!(!vi_app.upper.cleared, "清空图像 must be disabled while busy");
+        vi_app.snapshot.busy = false;
+
+        // Verify all 14 traces can be chosen across slots cleanly via the header bar combos.
+        for &(kind, _) in crate::plot::ALL_TRACES {
+            vi_app.third.replace_trace(kind);
+            assert_eq!(vi_app.third.trace, kind);
+            assert_eq!(vi_app.upper.trace, TraceKind::Time);
+            assert_eq!(vi_app.lower.trace, TraceKind::Psd);
+        }
+        let _ = paint_vi(&mut vi_app, vec![]);
+    }
+
+    #[test]
+    fn host_loaded_files_stay_isolated_from_vna_data_list() {
+        let dir = std::env::temp_dir().join(format!(
+            "vna_host_iso_{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host_csv = dir.join("host_sensor_isolated.csv");
+        std::fs::write(&host_csv, "Freq,Mag\n1.0,2.0\n2.0,4.0\n3.0,6.0\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = VnaEguiApp::new_with_context(&ctx, Options {
+            product: Product::Analysis, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None,
+            smoke_ms: None, report: None, window_size: Some((1366, 768)),
+        }, Instant::now());
+        app.startup_default_pending = false;
+        app.runtime.request(Request::LoadHostFiles { paths: vec![host_csv.clone()] });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            app.sync_snapshot();
+            if app.snapshot.load_report.as_ref().is_some_and(|r| r.finished) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(app.snapshot.load_report.as_ref().is_some_and(|r| r.finished), "host file load timed out");
+        assert!(
+            !app.snapshot.tables.is_empty() || !app.snapshot.datasets.is_empty(),
+            "host file should be stored for ToolsView"
+        );
+        assert!(
+            analysis_series::rows(&app.snapshot.datasets).is_empty(),
+            "host datasets must not appear in VNA analysis_series::rows"
+        );
+        assert!(
+            app.snapshot.tables.iter().all(analysis_series::is_host_table),
+            "host tables must be tagged host_analysis"
+        );
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1366., 768.));
+        let output = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            let p = Palette::of(app.dark);
+            app.render_inspector(ctx, p);
+        });
+        let found_host_in_vna_list = output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) => text.galley.job.text.contains("host_sensor_isolated"),
+            _ => false,
+        });
+        assert!(!found_host_in_vna_list, "host file must not render in VNA 数据列表");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drag_channel_to_single_plot_updates_only_target_slot() {
+        let ctx = egui::Context::default();
+        let mut app = VnaEguiApp::new_with_context(&ctx, Options {
+            product: Product::Analysis, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None,
+            smoke_ms: None, report: None, window_size: Some((1366, 768)),
+        }, Instant::now());
+        app.startup_default_pending = false;
+
+        let ch1 = AnalysisChannelKey { dataset: 1, channel: "CH1".into() };
+        let ch2 = AnalysisChannelKey { dataset: 1, channel: "CH2".into() };
+        app.set_plotted_analysis_channels(Some(vec![ch1.clone()]));
+        app.analysis_plot_open[1] = false; // collapsed target plot should auto-expand on drop
+
+        app.plot_channels_in_single_slot(PlotSlot::Lower, vec![ch2.clone()], "CH2");
+
+        assert!(app.analysis_plot_open[1], "dropping onto a collapsed plot should expand it");
+        assert_eq!(app.active_plot, PlotSlot::Lower);
+        assert_eq!(app.upper.analysis_channels.as_deref(), Some(&[ch1.clone()][..]));
+        assert_eq!(app.lower.analysis_channels.as_deref(), Some(&[ch2][..]));
+        assert_eq!(app.third.analysis_channels.as_deref(), Some(&[ch1][..]));
+    }
+
+    #[test]
+    fn acquisition_singleline_parameter_fields_center_text_vertically() {
+        let ctx = egui::Context::default();
+        let mut app = VnaEguiApp::new_with_context(&ctx, Options {
+            product: Product::Test, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None,
+            smoke_ms: None, report: None, window_size: Some((1366, 768)),
+        }, Instant::now());
+        app.startup_default_pending = false;
+        app.session_draft.ai_channels[0].label = "CH_CENTER_TEST".into();
+        app.session_draft.ai_channels[0].engineering_unit = "m/s2".into();
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1366., 768.));
+        let output = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            let p = Palette::of(app.dark);
+            app.render_inspector(ctx, p);
+        });
+        for needle in ["CH_CENTER_TEST", "m/s2"] {
+            let text_rect = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == needle => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing text {needle}"));
+            let box_rect = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect.rect.contains_rect(text_rect.shrink(1.0))
+                        && rect.rect.height() >= 20.0
+                        && rect.rect.height() <= 32.0 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            }).min_by(|a, b| a.area().total_cmp(&b.area()))
+                .unwrap_or_else(|| panic!("missing enclosing input box for {needle} ({text_rect:?})"));
+            let dy = (text_rect.center().y - box_rect.center().y).abs();
+            assert!(
+                dy <= 1.5,
+                "text {needle} is not vertically centered in box {box_rect:?}: text={text_rect:?}, dy={dy}"
+            );
+        }
+    }
 }
 
-impl eframe::App for VnaEguiApp {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.sync_snapshot();
-        self.mimo_state.observe_results(&self.snapshot);
-        if self.dark != ctx.style().visuals.dark_mode {
-            theme::apply_theme(ctx, self.dark);
-        }
-        let p = Palette::of(self.dark);
-
-        let working = self.snapshot.running || self.snapshot.busy;
-        ctx.request_repaint_after(Duration::from_millis(if working { 33 } else { 100 }));
-        let close_prompt_opened = self.handle_close_request(ctx);
-        if !self.closing {
-            self.refresh_hardware_detection(ctx);
-            if self.product == Product::Test && !working {
-                self.refresh_channel_hardware();
-            }
-            self.update_acquisition_title(ctx);
-        }
-
-        self.render_nav_rail(ctx, p);
-        self.render_top_bar(ctx, p);
-        self.render_bottom_bar(ctx, p);
-        let previous_options = (self.product == Product::Analysis).then(|| self.analysis_opts.clone());
-        self.render_inspector(ctx, p);
-        self.render_analysis_advanced(ctx, p);
-        let now = Instant::now();
-        if previous_options.is_some_and(|previous| previous != self.analysis_opts)
-            && !matches!(self.analysis_redraw, Some(AnalysisRedraw::Immediate)) {
-            self.analysis_redraw = Some(AnalysisRedraw::AfterEdit(now + Duration::from_millis(180)));
-        }
-        let analysis_work_pending = if self.analysis_redraw.is_some() {
-            self.submit_analysis_redraw(now, ctx.input(|input| input.pointer.any_down()));
-            true
+impl VnaEguiApp {
+    fn render_main_area(&mut self, ctx: &egui::Context, p: Palette, working: bool) -> egui::Rect {
+        let margin = if self.product == Product::Analysis && self.page == NavPage::MainPlots {
+            let top = if self.analysis_tab == AnalysisTab::MainPlots { 0. } else { 4. };
+            Margin { left: 0., right: 5., top, bottom: 2. }
+        } else if self.product == Product::Analysis {
+            let top = if self.page == NavPage::TraceTools { 1. } else { 4. };
+            Margin { left: 6., right: 6., top, bottom: 4. }
         } else {
-            self.request_selected_transfer()
+            Margin { left: 2., right: 6., top: 4., bottom: 2. }
         };
-
-        let panel = egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(p.window_bg).inner_margin(Margin::same(8.0)))
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(p.window_bg).inner_margin(margin))
             .show(ctx, |ui| {
-                if self.product == Product::Test {
+                if self.product == Product::Test && (!self.show_inspector || self.page != NavPage::MainPlots) {
                     self.render_test_toolbar(ui, p);
                     ui.add_space(4.0);
                 }
                 match self.page {
-                NavPage::MainPlots => {
-                    if self.product == Product::Analysis {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if theme::tab_button(ui, self.analysis_tab == AnalysisTab::MainPlots, "主界面", p).clicked() {
-                                self.analysis_tab = AnalysisTab::MainPlots;
-                            }
-                            if theme::tab_button(ui, self.analysis_tab == AnalysisTab::Foundation, "地面振动", p).clicked() {
-                                self.analysis_tab = AnalysisTab::Foundation;
-                            }
-                        });
-                        ui.add_space(2.0);
-                    }
-                    let active_tab = if self.product == Product::Analysis {
-                        self.analysis_tab
-                    } else {
-                        AnalysisTab::MainPlots
-                    };
-                    match active_tab {
-                        AnalysisTab::MainPlots => self.render_main_plots(ui, p),
-                        AnalysisTab::Foundation => {
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                foundation_view::render(ui, &mut self.foundation_state, &self.snapshot, &self.runtime, p,
-                                    self.analysis_hold_plots, &mut self.status_toast);
+                    NavPage::MainPlots => {
+                        if self.product == Product::Analysis {
+                            let main_plots = self.analysis_tab == AnalysisTab::MainPlots;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.spacing_mut().interact_size.y = if main_plots { 19. } else { 29. };
+                                self.analysis_tab = theme::tab_group(ui, self.analysis_tab,
+                                    [(AnalysisTab::MainPlots, "主界面"), (AnalysisTab::Foundation, "地面振动")], p);
                             });
+                            egui::Frame::none()
+                                .inner_margin(if main_plots {
+                                    Margin { left: 6., right: 6., top: 0., bottom: 0. }
+                                } else {
+                                    Margin { left: 6., right: 6., top: 4., bottom: 4. }
+                                })
+                                .show(ui, |ui| match self.analysis_tab {
+                                    AnalysisTab::MainPlots => {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        self.render_main_plots(ui, p);
+                                    }
+                                    AnalysisTab::Foundation => {
+                                        egui::ScrollArea::vertical().show(ui, |ui| {
+                                            foundation_view::render(ui, &mut self.foundation_state, &self.snapshot,
+                                                &self.runtime, p, self.analysis_hold_plots, &mut self.status_toast);
+                                        });
+                                    }
+                                });
+                        } else {
+                            self.render_main_plots(ui, p);
                         }
                     }
-                }
                 NavPage::Workspace => {
                     self.workspace_state.set_analysis_options(&self.workspace_analysis_opts);
                     let mut filter_message = None;
@@ -4342,8 +7158,117 @@ impl eframe::App for VnaEguiApp {
                 }
                 }
                 ui.min_rect()
-            });
+            }).inner
+    }
+}
 
+const THIRD_PARTY_NOTICES: &str = include_str!(concat!(env!("OUT_DIR"), "/third-party-notices.txt"));
+
+impl eframe::App for VnaEguiApp {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.update_with_hwnd(ctx, Tray::hwnd_from_frame(frame), "opengl");
+    }
+}
+
+impl VnaEguiApp {
+    pub(crate) fn update_with_hwnd(
+        &mut self,
+        ctx: &egui::Context,
+        hwnd: Option<windows_sys::Win32::Foundation::HWND>,
+        renderer: &str,
+    ) {
+        self.sync_snapshot();
+        self.mimo_state.observe_results(&self.snapshot);
+        if self.dark != ctx.style().visuals.dark_mode {
+            theme::apply_theme(ctx, self.dark);
+        }
+        let p = Palette::of(self.dark);
+
+        let working = self.snapshot.running || self.snapshot.busy || self.update_ui.is_active();
+        if working || self.closing {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else if self.modal_state.playing {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else {
+            let now_tick = Instant::now();
+            if let Some(timeout) = self.smoke_timeout {
+                let remaining = timeout.saturating_sub(self.entered.elapsed());
+                ctx.request_repaint_after(remaining.min(Duration::from_millis(100)));
+            }
+            if let Some(AnalysisRedraw::AfterEdit(deadline)) = self.analysis_redraw {
+                ctx.request_repaint_after(deadline.saturating_duration_since(now_tick).max(Duration::from_millis(16)));
+            }
+            if self.product == Product::Test {
+                if let Some(detection) = &self.device_detection {
+                    if detection.enabled {
+                        let wait = detection.next_probe.saturating_duration_since(now_tick).max(Duration::from_millis(250));
+                        ctx.request_repaint_after(wait);
+                    }
+                }
+            }
+        }
+        match self.update_ui.poll(self.runtime.shutdown_finished()) {
+            crate::update_ui::UpdateTick::None => {}
+            crate::update_ui::UpdateTick::CloseAppNow => {
+                self.update_exit_bypass = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            crate::update_ui::UpdateTick::LaunchFailed => {
+                self.closing = false;
+                self.update_exit_bypass = false;
+            }
+        }
+        let close_prompt_opened = self.handle_close_request(ctx);
+        if !self.closing {
+            self.refresh_hardware_detection(ctx);
+            if self.product == Product::Test && !working {
+                self.refresh_channel_hardware();
+            }
+            self.update_acquisition_title(ctx);
+        }
+
+        self.render_top_bar(ctx, p);
+        self.render_bottom_bar(ctx, p);
+        self.render_nav_rail(ctx, p);
+        let previous_options = (self.product == Product::Analysis).then(|| self.analysis_opts.clone());
+        self.render_inspector(ctx, p);
+        self.render_analysis_advanced(ctx, p);
+        let now = Instant::now();
+        if previous_options.is_some_and(|previous| previous != self.analysis_opts)
+            && !matches!(self.analysis_redraw, Some(AnalysisRedraw::Immediate)) {
+            self.analysis_redraw = Some(AnalysisRedraw::AfterEdit(now + Duration::from_millis(180)));
+        }
+        let analysis_work_pending = if self.analysis_redraw.is_some() {
+            self.submit_analysis_redraw(now, ctx.input(|input| input.pointer.any_down()));
+            true
+        } else {
+            self.request_selected_transfer()
+        };
+
+        self.content_rect = self.render_main_area(ctx, p, working);
+        if let Some((_, ref drag_label)) = self.dragging_analysis_channels {
+            let still_down = ctx.input(|i| i.pointer.primary_down() && !i.key_pressed(egui::Key::Escape));
+            if !still_down {
+                self.dragging_analysis_channels = None;
+            } else if let Some(pos) = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos())) {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                let text = format!("拖放至目标图窗：{drag_label}");
+                egui::Area::new(egui::Id::new("analysis_channel_drag_ghost"))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(pos + egui::vec2(14.0, 14.0))
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        egui::Frame::none()
+                            .fill(p.card_bg)
+                            .stroke(Stroke::new(1.2, p.accent))
+                            .rounding(Rounding::same(6.0))
+                            .inner_margin(Margin::symmetric(8.0, 4.0))
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(text).size(11.5).strong().color(p.accent));
+                            });
+                    });
+            }
+        }
         self.upper.render_detached(ctx, PlotSlot::Upper, p, &mut self.status_toast);
         self.lower.render_detached(ctx, PlotSlot::Lower, p, &mut self.status_toast);
         self.third.render_detached(ctx, PlotSlot::Third, p, &mut self.status_toast);
@@ -4363,13 +7288,25 @@ impl eframe::App for VnaEguiApp {
         if self.device_dialog.is_none() { self.handle_dropped_files(ctx); }
         self.render_device_dialog(ctx);
         self.render_acquisition_setup(ctx, p);
-        if let Some(session) = self.acq_state.render_dasp_dialog(ctx, &self.session_draft, !working, p, &mut self.status_toast) {
+        if let Some((session, path)) = self.acq_state.render_dasp_dialog(ctx, &self.session_draft, !working, p, &mut self.status_toast) {
+            if let Some(directory) = path.parent().filter(|directory| !directory.as_os_str().is_empty()) {
+                self.last_test_directory = Some(directory.to_owned());
+            }
             self.apply_acquisition_session(session);
         }
-        if self.quality_dialog.as_ref().is_some_and(|dialog| !dialog.render(ctx, &mut self.status_toast)) {
+        if self.quality_dialog.as_ref().is_some_and(|dialog| {
+            !dialog.render(ctx, &mut self.last_test_export_directory, &mut self.status_toast)
+        }) {
             self.quality_dialog = None;
         }
-        self.render_close_prompt(ctx, frame, p, close_prompt_opened);
+        self.render_close_prompt(ctx, hwnd, p, close_prompt_opened);
+        self.render_third_party_notices(ctx);
+        if self.update_ui.render(ctx, p, self.product, self.snapshot.running || self.snapshot.busy)
+            == crate::update_ui::UpdateUiAction::BeginUpdateShutdown
+        {
+            self.update_exit_bypass = true;
+            self.begin_close();
+        }
         if self.product == Product::Analysis {
             if let Some(report) = self.batch_progress.visible_report(
                 self.snapshot.derivation_report.as_deref(), now,
@@ -4380,10 +7317,59 @@ impl eframe::App for VnaEguiApp {
                 }
             }
         }
+        if let Some(toast) = self.status_toast.clone() {
+            let is_trace_failure = self
+                .trace_state
+                .as_ref()
+                .and_then(|view| view.load_failure_details(&toast))
+                .is_some();
+            if !is_trace_failure {
+                let shown_at = match &self.toast_tracker {
+                    Some((prev, at)) if *prev == toast => *at,
+                    _ => {
+                        self.toast_tracker = Some((toast.clone(), now));
+                        now
+                    }
+                };
+                let elapsed = now.saturating_duration_since(shown_at);
+                if elapsed >= Duration::from_secs(4) {
+                    self.status_toast = None;
+                    self.toast_tracker = None;
+                } else {
+                    ctx.request_repaint_after(Duration::from_secs(4) - elapsed);
+                    let screen = ctx.screen_rect();
+                    egui::Area::new(egui::Id::new("floating_status_toast"))
+                        .order(egui::Order::Foreground)
+                        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -34.0))
+                        .show(ctx, |ui| {
+                            egui::Frame::popup(ui.style())
+                                .fill(p.card_bg)
+                                .stroke(Stroke::new(1.0, p.accent))
+                                .rounding(Rounding::same(6.0))
+                                .inner_margin(Margin::symmetric(12.0, 7.0))
+                                .show(ui, |ui| {
+                                    ui.set_max_width((screen.width() * 0.45).max(200.0));
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::Label::new(
+                                            egui::RichText::new(&toast).size(12.0).color(p.text),
+                                        ).wrap(true));
+                                        if ui.small_button("×").clicked() {
+                                            self.status_toast = None;
+                                            self.toast_tracker = None;
+                                        }
+                                    });
+                                });
+                        });
+                }
+            } else {
+                self.toast_tracker = None;
+            }
+        } else {
+            self.toast_tracker = None;
+        }
         let first_frame = self.frames_painted == 0;
         self.frames_painted += 1;
         self.first_frame_ms.get_or_insert_with(|| self.entered.elapsed().as_secs_f64() * 1000.0);
-        self.content_rect = panel.inner;
         if self.startup_default_pending && !self.closing {
             self.startup_default_pending = false;
             self.device_detection = Some(crate::device_choice::Detection::load());
@@ -4392,10 +7378,10 @@ impl eframe::App for VnaEguiApp {
             }
         }
         if first_frame || self.snapshot.revision != self.last_session_rev || self.closing {
-            self.write_report(ctx);
+            self.write_report(ctx, renderer);
         }
         self.last_session_rev = self.snapshot.revision;
-        if self.closing && self.runtime.shutdown_finished() {
+        if self.closing && self.runtime.shutdown_finished() && !self.update_ui.blocks_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }

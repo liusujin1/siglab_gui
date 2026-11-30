@@ -2,7 +2,11 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifdef VNA_FORMATS_STATIC
+#define API
+#else
 #define API __declspec(dllexport)
+#endif
 
 typedef struct { double r, i; } complex_pair;
 

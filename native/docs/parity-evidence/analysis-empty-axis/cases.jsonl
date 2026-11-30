@@ -1,0 +1,2 @@
+{"fn": "empty_main_vertical_ticks", "args": [960, 600], "ok": "0.2,0.4,0.6,0.8"}
+{"fn": "empty_main_vertical_ticks", "args": [1366, 768], "ok": "0.2,0.4,0.6,0.8"}

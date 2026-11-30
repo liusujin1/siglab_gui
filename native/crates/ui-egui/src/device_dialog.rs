@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use vna_core::{Error, Result};
 use vna_ui::runtime::{Request, Runtime, Snapshot};
 
-use crate::{acquisition_view, dialogs};
+use crate::{acquisition_setup::file_menu_window, acquisition_view, dialogs, theme::Palette};
 
 const JSON: &[(&str, &str)] = &[("设备配置 (*.json)", "*.json")];
 
@@ -281,55 +281,30 @@ impl Draft {
                 }
             }
         }
-        let screen = ctx.screen_rect();
         let mut close = !ctx.memory(|memory| memory.any_popup_open())
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let mut confirm = false;
-        egui::Area::new(egui::Id::new("device_dialog_backdrop"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                let (backdrop, _) =
-                    ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
-                ui.painter()
-                    .rect_filled(backdrop, 0., egui::Color32::from_black_alpha(70));
-                let size = egui::vec2(550., 490.).min(screen.size() - egui::vec2(16., 16.));
-                let bounds = egui::Rect::from_center_size(screen.center(), size);
-                ui.allocate_ui_at_rect(bounds, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_width((size.x - 16.).max(1.));
-                        ui.heading("设备连接");
-                        egui::ScrollArea::vertical()
-                            .max_height((size.y - 76.).max(1.))
-                            .show(ui, |ui| {
-                                let idle =
-                                    !snapshot.busy && !snapshot.running && self.probe.is_none();
-                                ui.add_enabled_ui(idle, |ui| {
-                                    self.fields(ui, backends, snapshot, runtime)
-                                });
-                                if !self.report.is_empty() {
-                                    ui.separator();
-                                    ui.label(&self.report);
-                                    if ui.button("复制报告").clicked() {
-                                        ui.output_mut(|output| {
-                                            output.copied_text.clone_from(&self.report)
-                                        });
-                                    }
-                                }
-                            });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            close |= ui.button("取消").clicked();
-                            confirm = ui
-                                .add_enabled(
-                                    !snapshot.busy && !snapshot.running && self.probe.is_none(),
-                                    egui::Button::new("应用"),
-                                )
-                                .clicked();
-                        });
-                    });
-                });
+        let mut open = true;
+        let p = Palette::of(ctx.style().visuals.dark_mode);
+        let (window, body) = file_menu_window(ctx, egui::Id::new("device_connection"), "设备连接",
+            egui::vec2(550., 530.), p, &mut open);
+        window.show(ctx, |ui| {
+            ui.set_width(body.x);
+            let idle = !snapshot.busy && !snapshot.running && self.probe.is_none();
+            egui::ScrollArea::vertical().max_height(body.y - 38.).auto_shrink([false, false]).show(ui, |ui| {
+                ui.add_enabled_ui(idle, |ui| self.fields(ui, backends, snapshot, runtime));
+                ui.separator();
+                let mut report = self.report.as_str();
+                ui.add(egui::TextEdit::multiline(&mut report).font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY).desired_rows(2));
             });
-        if close {
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close |= ui.add_sized([72., 24.], egui::Button::new("取消")).clicked();
+                confirm = ui.add_enabled(idle, egui::Button::new("应用").min_size(egui::vec2(72., 24.))).clicked();
+            });
+        });
+        if close || !open {
             return match decision(self.probe.is_some(), false, false) {
                 Decision::WaitForProbe => {
                     if !self.pending_close {
@@ -368,46 +343,93 @@ impl Draft {
             "ni" => "NI USB-4431",
             _ => "模拟信号源",
         };
-        ui.horizontal(|ui| {
-            ui.label("设备类型");
-            egui::ComboBox::from_id_source("draft_acq_backend")
-                .selected_text(family)
-                .show_ui(ui, |ui| {
-                    let network = if self.usb_interface { "usb" } else { "netdaq" };
-                    for (backend, label) in [
-                        ("ni", "NI USB-4431"),
-                        (network, "NetDAQ / USBDAQ"),
-                        ("simulated", "模拟信号源"),
-                    ] {
-                        if let Some(index) = backend_index(backend) {
-                            ui.selectable_value(&mut self.index, index, label);
-                        }
-                    }
-                });
-        });
-        if matches!(backends[self.index].0, "usb" | "netdaq") {
-            ui.horizontal(|ui| {
-                ui.label("NetDAQ / USBDAQ 接口");
-                egui::ComboBox::from_id_source("draft_transport")
-                    .selected_text(if self.usb_interface {
-                        "USB2404V10（0547:1003）"
-                    } else {
-                        "TCP 网络采集仪"
-                    })
+        let field_width = (ui.available_width() - 158.).max(80.);
+        ui.spacing_mut().interact_size.y = 24.;
+        egui::Grid::new("connection_fields")
+            .num_columns(2)
+            .min_col_width(150.)
+            .spacing([8., 5.])
+            .show(ui, |ui| {
+                ui.label("设备类型");
+                egui::ComboBox::from_id_source("draft_acq_backend")
+                    .width(field_width)
+                    .selected_text(family)
                     .show_ui(ui, |ui| {
+                        let network = if self.usb_interface { "usb" } else { "netdaq" };
                         for (backend, label) in [
-                            ("netdaq", "TCP 网络采集仪"),
-                            ("usb", "USB2404V10（0547:1003）"),
+                            ("ni", "NI USB-4431"),
+                            (network, "NetDAQ / USBDAQ"),
+                            ("simulated", "模拟信号源"),
                         ] {
                             if let Some(index) = backend_index(backend) {
-                                if ui.selectable_value(&mut self.index, index, label).changed() {
-                                    self.usb_interface = backend == "usb";
-                                }
+                                ui.selectable_value(&mut self.index, index, label);
                             }
                         }
                     });
+                ui.end_row();
+                let network = matches!(backends[self.index].0, "usb" | "netdaq");
+                ui.label("NetDAQ / USBDAQ 接口");
+                ui.add_enabled_ui(network, |ui| {
+                    egui::ComboBox::from_id_source("draft_transport").width(field_width)
+                        .selected_text(if self.usb_interface { "USB2404V10（0547:1003）" } else { "TCP 网络采集仪" })
+                        .show_ui(ui, |ui| {
+                            for (backend, label) in [("netdaq", "TCP 网络采集仪"), ("usb", "USB2404V10（0547:1003）")] {
+                                if let Some(index) = backend_index(backend) {
+                                    if ui.selectable_value(&mut self.index, index, label).changed() {
+                                        self.usb_interface = backend == "usb";
+                                    }
+                                }
+                            }
+                        });
+                });
+                ui.end_row();
+                let usb = backends[self.index].0 == "usb";
+                ui.label("USB 设备序号（从 0 开始）");
+                ui.add_enabled_ui(usb, |ui| ui.add_sized([field_width, 24.],
+                    egui::DragValue::new(&mut self.usb_index).clamp_range(0..=15)));
+                ui.end_row();
+                ui.label("NetDAQ 地址");
+                ui.add_enabled_ui(network && !usb, |ui| ui.add_sized([field_width, 24.],
+                    egui::TextEdit::singleline(&mut self.tcp.host).hint_text("设备 IP 或主机名")
+                        .min_size(egui::vec2(field_width, 24.)).vertical_align(egui::Align::Center)));
+                ui.end_row();
+                for (label, port) in [("控制端口", &mut self.tcp.control), ("数据端口", &mut self.tcp.stream)] {
+                    ui.label(label);
+                    ui.add_enabled_ui(network && !usb, |ui| ui.add_sized([field_width, 24.],
+                        egui::DragValue::new(port).clamp_range(1..=65535)));
+                    ui.end_row();
+                }
+                ui.label("超时（秒）");
+                let timeout = if usb { &mut self.usb_timeout } else { &mut self.tcp.timeout };
+                ui.add_enabled_ui(network, |ui| ui.add_sized([field_width, 24.],
+                    egui::DragValue::new(timeout).speed(0.1).fixed_decimals(2).clamp_range(0.1..=10.)));
+                ui.end_row();
+                ui.label("设备配置 / DASP 参数配置");
+                let profile = if usb { &mut self.profiles.usb_profile } else { &mut self.profiles.tcp_profile };
+                ui.add_enabled_ui(network, |ui| {
+                    ui.horizontal(|ui| {
+                        let path = profile.as_deref().and_then(|path| path.to_str()).unwrap_or_default();
+                        let mut text = path;
+                        let profile_w = (field_width - 92.).max(40.);
+                        ui.add_sized([profile_w, 24.],
+                            egui::TextEdit::singleline(&mut text)
+                                .min_size(egui::vec2(profile_w, 24.)).vertical_align(egui::Align::Center))
+                            .on_hover_text(path);
+                        if ui.add_sized([84., 24.], egui::Button::new("选择配置")).clicked() {
+                            if let Some(path) = dialogs::open_file("选择设备配置", JSON) {
+                                *profile = Some(path);
+                            }
+                        }
+                    });
+                });
+                ui.end_row();
+                ui.label("只读查询通道");
+                let example = if usb { "可选，如 0,1,2,3" } else { "可选，如 1,2,3,4" };
+                ui.add_enabled_ui(network, |ui| ui.add_sized([field_width, 24.],
+                    egui::TextEdit::singleline(&mut self.probe_channels).hint_text(example)
+                        .min_size(egui::vec2(field_width, 24.)).vertical_align(egui::Align::Center)));
+                ui.end_row();
             });
-        }
         let backend = backends[self.index].0;
         match backend {
             "ni" => {
@@ -432,105 +454,49 @@ impl Draft {
                     );
                 }
             }
-            "usb" | "netdaq" => {
-                egui::Grid::new("connection_fields")
-                    .num_columns(2)
-                    .show(ui, |ui| {
-                        if backend == "usb" {
-                            ui.label("USB 设备序号（从 0 开始）");
-                            ui.add(egui::DragValue::new(&mut self.usb_index).clamp_range(0..=15));
-                            ui.end_row();
-                        } else {
-                            ui.label("NetDAQ 地址");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.tcp.host)
-                                    .hint_text("设备 IP 或主机名"),
-                            );
-                            ui.end_row();
-                            ui.label("控制端口");
-                            ui.add(
-                                egui::DragValue::new(&mut self.tcp.control).clamp_range(1..=65535),
-                            );
-                            ui.end_row();
-                            ui.label("数据端口");
-                            ui.add(
-                                egui::DragValue::new(&mut self.tcp.stream).clamp_range(1..=65535),
-                            );
-                            ui.end_row();
-                        }
-                        ui.label("只读查询通道");
-                        let example = if backend == "usb" { "可选，如 0,1,2,3" } else { "可选，如 1,2,3,4" };
-                        ui.add(egui::TextEdit::singleline(&mut self.probe_channels).hint_text(example));
-                        ui.end_row();
-                        let (label, timeout) = if backend == "usb" {
-                            ("探测超时（秒）", &mut self.usb_timeout)
-                        } else {
-                            ("超时（秒）", &mut self.tcp.timeout)
-                        };
-                        ui.label(label);
-                        ui.add(
-                            egui::DragValue::new(timeout)
-                                .speed(0.1)
-                                .clamp_range(0.1..=10.),
-                        );
-                        ui.end_row();
-                    });
-                let profile = if backend == "usb" {
-                    &mut self.profiles.usb_profile
+            _ => {}
+        }
+        ui.set_max_width(field_width + 158.);
+        ui.label("NetDAQ 为实验性后端。USB 支持已确认的电压/DC 与 IEPE 模式。Avg 使用主机软件触发，AO 暂不支持。");
+        ui.horizontal_wrapped(|ui| {
+            let network = matches!(backend, "usb" | "netdaq");
+            if ui.add_enabled(network, egui::Button::new("只读探测")).clicked() {
+                if backend == "usb" {
+                    self.start_usb_probe(snapshot, runtime, None);
                 } else {
-                    &mut self.profiles.tcp_profile
-                };
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("选择配置").clicked() {
-                        if let Some(path) = dialogs::open_file("选择设备配置", JSON) {
-                            *profile = Some(path);
+                    match self.tcp.endpoint().and_then(|device| {
+                        parse_tcp_channels(&self.probe_channels).map(|channels| (device, channels))
+                    }) {
+                        Ok((device, channels)) => {
+                            self.probe = Some(snapshot.device_query_revision);
+                            self.report = "正在读取设备描述、固件及所选通道的当前配置…".into();
+                            runtime.request(Request::ProbeNetDaq { device, channels });
                         }
-                    }
-                    if backend == "usb" && ui.button("使用随包 USB2404 配置").clicked() {
-                        *profile = None;
-                    }
-                    if backend == "netdaq" && profile.is_some() && ui.button("清除配置").clicked()
-                    {
-                        *profile = None;
-                    }
-                });
-                if let Some(path) = profile {
-                    ui.label(path.display().to_string());
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("配置预览 / 校验").clicked() {
-                        self.report = self
-                            .preview(backend)
-                            .unwrap_or_else(|error| error.to_string());
-                    }
-                    if backend == "netdaq" && ui.button("只读探测").clicked() {
-                        match self.tcp.endpoint().and_then(|device| {
-                            parse_tcp_channels(&self.probe_channels).map(|channels| (device, channels))
-                        }) {
-                            Ok((device, channels)) => {
-                                self.probe = Some(snapshot.device_query_revision);
-                                self.report = "正在读取设备描述、固件及所选通道的当前配置…".into();
-                                runtime.request(Request::ProbeNetDaq { device, channels });
-                            }
-                            Err(error) => self.report = error.to_string(),
-                        }
-                    }
-                    if backend == "usb" && ui.button("只读探测").clicked() {
-                        self.start_usb_probe(snapshot, runtime, None);
-                    }
-                });
-                if backend == "usb" && ui.button("从 DASP 参数建立 USB 兼容配置…").clicked()
-                {
-                    if let Some(path) = dialogs::open_file(
-                        "选择 DASP 原通道参数",
-                        &[("DASP 参数 (*.ini;*.par)", "*.ini;*.par")],
-                    ) {
-                        self.start_usb_probe(snapshot, runtime, Some(path));
+                        Err(error) => self.report = error.to_string(),
                     }
                 }
             }
-            _ => {}
-        }
+            if ui.add_enabled(!self.report.is_empty(), egui::Button::new("复制报告")).clicked() {
+                ui.output_mut(|output| output.copied_text.clone_from(&self.report));
+            }
+            if ui.add_enabled(network, egui::Button::new("配置预览 / 校验")).clicked() {
+                self.report = self.preview(backend).unwrap_or_else(|error| error.to_string());
+            }
+            if backend == "netdaq" && self.profiles.tcp_profile.is_some() && ui.button("清除配置").clicked() {
+                self.profiles.tcp_profile = None;
+            }
+        });
+        ui.add_enabled_ui(backend == "usb", |ui| {
+            let size = [ui.available_width(), 24.];
+            if ui.add_sized(size, egui::Button::new("从 DASP 参数建立 USB 兼容配置...")).clicked() {
+                if let Some(path) = dialogs::open_file("选择 DASP 原通道参数", &[("DASP 参数 (*.ini;*.par)", "*.ini;*.par")]) {
+                    self.start_usb_probe(snapshot, runtime, Some(path));
+                }
+            }
+            if ui.add_sized(size, egui::Button::new("使用随包 USB2404 配置")).clicked() {
+                self.profiles.usb_profile = None;
+            }
+        });
     }
 }
 

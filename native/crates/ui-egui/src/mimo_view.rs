@@ -161,10 +161,10 @@ impl MimoViewState {
 
     pub(crate) fn show_workspace_result(
         &mut self, ui: &mut egui::Ui, snapshot: &Snapshot, runtime: &Runtime,
-        p: Palette, display: MimoDisplay, height: f32,
+        p: Palette, display: MimoDisplay, plot_bottom: f32, transfer_ready: bool,
     ) -> bool {
         let Some(result) = snapshot.mimo_result.as_ref().filter(|_| self.show_result) else { return false; };
-        self.result_view.render(ui, result, snapshot, runtime, p, display, height);
+        self.result_view.render(ui, result, snapshot, runtime, p, display, plot_bottom, transfer_ready);
         true
     }
 
@@ -1004,7 +1004,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 render_result_options(ui, &mut state, &model, &result, &runtime, palette);
                 assert!(state.show_workspace_result(ui, &snapshot, &runtime, palette,
-                    MimoDisplay { quantity: Quantity::Original, highpass: None }, 160.));
+                    MimoDisplay { quantity: Quantity::Original, highpass: None }, 160., true));
             });
         });
         let painted = |label| output.shapes.iter().any(|shape| match &shape.shape {
@@ -1036,7 +1036,7 @@ mod tests {
             if show_mimo {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     assert!(state.show_workspace_result(ui, &snapshot, &runtime, palette,
-                        MimoDisplay { quantity: Quantity::Original, highpass: None }, 180.));
+                        MimoDisplay { quantity: Quantity::Original, highpass: None }, 180., true));
                 });
             }
             state.render_detached(ctx, palette, &mut None);
@@ -1045,7 +1045,7 @@ mod tests {
             output.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos + text.galley.size() / 2.),
                 _ => None,
-            }).unwrap()
+            }).unwrap_or_else(|| panic!("missing {label}"))
         };
         let mouse = |pos, pressed| egui::Event::PointerButton {
             pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
@@ -1065,6 +1065,50 @@ mod tests {
         position(&dialog, "频率分辨率");
         drop(paint);
 
+        for scale in [1., 2.] {
+            let mut compact_state = MimoViewState::default();
+            compact_state.observe_results(&snapshot);
+            let context = egui::Context::default();
+            crate::theme::install_cjk_fonts(&context);
+            crate::theme::apply_theme(&context, false);
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.))),
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+            let mut paint = |events| {
+                let mut input = input.clone();
+                input.events = events;
+                context.run(input, |ctx| {
+                    let record = crate::app::tests::plot_bounds_id();
+                    ctx.data_mut(|data| data.insert_temp(record, Vec::<(egui::Rect, egui::Rect)>::new()));
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let pane_right = ui.next_widget_position().x + 100.;
+                        ui.allocate_ui_with_layout(egui::vec2(100., 160.), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            assert!(compact_state.show_workspace_result(ui, &snapshot, &runtime, palette,
+                                MimoDisplay { quantity: Quantity::Original, highpass: None }, 168., true));
+                        });
+                        let plots = ctx.data(|data| data.get_temp::<Vec<(egui::Rect, egui::Rect)>>(record).unwrap());
+                        assert_eq!(plots.len(), 1);
+                        assert!(plots[0].0.right() <= pane_right + 0.5, "{:?}", plots[0].0);
+                    });
+                })
+            };
+            paint(vec![]);
+            let initial = paint(vec![]);
+            position(&initial, "PSD");
+            let menu = position(&initial, "...");
+            paint(vec![egui::Event::PointerMoved(menu)]);
+            paint(vec![egui::Event::PointerMoved(menu), mouse(menu, true)]);
+            let release = paint(vec![egui::Event::PointerMoved(menu), mouse(menu, false)]);
+            let opened = paint(vec![]);
+            for action in ["图窗", "插值", "导出数据"] {
+                assert!(release.shapes.iter().chain(&opened.shapes).any(|shape| matches!(
+                    &shape.shape, egui::Shape::Text(text) if text.galley.text() == action
+                )), "@{scale} missing {action}, menu at {menu:?}, PSD at {:?}", position(&initial, "PSD"));
+            }
+        }
+
         state.open_configuration(TransferPath::BaseToTop, 0.);
         state.pending_calculation = Some(snapshot.revision);
         snapshot.revision += 1;
@@ -1080,5 +1124,171 @@ mod tests {
         snapshot.last_derivation_ids = vec![10];
         state.observe_results(&snapshot);
         assert!(!state.show_result, "a later scalar derivation takes over the same plot");
+    }
+
+    #[test]
+    fn mimo_three_axis_full_path_calculates_detaches_synthesizes_and_reopens() {
+        use std::time::{Duration, Instant};
+        use vna_core::{ground::Quantity, Dataset};
+
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("vna-mimo-3axis-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("six_axis.json");
+        let n = 512usize;
+        let rate = 256.0;
+        let mut values = Vec::with_capacity(6);
+        for axis in 0..3 {
+            let base: Vec<f64> = (0..n).map(|i| {
+                let t = i as f64 / rate;
+                (2.0 * std::f64::consts::PI * (8.0 + 5.0 * axis as f64) * t).sin() + 0.1 * ((i * (axis + 1)) % 7) as f64
+            }).collect();
+            values.push(base);
+        }
+        for out in 0..3 {
+            let resp: Vec<f64> = (0..n).map(|i| {
+                1.5 * values[out][i] + 0.25 * values[(out + 1) % 3][i]
+            }).collect();
+            values.push(resp);
+        }
+        let dataset = Dataset {
+            title: "Three Axis".into(),
+            sample_rate: rate,
+            channel_names: (0..6).map(|i| format!("ch{i}")).collect(),
+            values,
+            units: vec!["m/s^2".into(); 6],
+            metadata: Default::default(),
+        };
+        std::fs::write(&source, serde_json::to_vec(&dataset).unwrap()).unwrap();
+
+        let runtime = Runtime::start(vna_ui::Product::Analysis);
+        fn wait(step: &str, runtime: &Runtime, ready: impl Fn(&Snapshot) -> bool) -> Snapshot {
+            let start = Instant::now();
+            loop {
+                let snapshot = runtime.snapshot();
+                if !snapshot.busy && ready(&snapshot) {
+                    return snapshot;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "{step}: {}: {:?}", snapshot.status, snapshot.error);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        runtime.request(Request::Load { path: source.clone() });
+        let _loaded = wait("load", &runtime, |s| !s.datasets.is_empty());
+
+        let estimate_opts = EstimateOptions { block_size: 128, ..Default::default() };
+        runtime.request(Request::Mimo(MimoRequest::Estimate {
+            inputs: vec![0, 1, 2],
+            outputs: vec![3, 4, 5],
+            options: estimate_opts,
+        }));
+        let modeled = wait("estimate", &runtime, |s| s.mimo_model.is_some());
+        assert_eq!(modeled.mimo_model.as_ref().unwrap().input_names.len(), 3);
+        assert_eq!(modeled.mimo_model.as_ref().unwrap().output_names.len(), 3);
+
+        runtime.request(Request::Mimo(MimoRequest::Evaluate {
+            target: MimoTarget::ImportedPsd {
+                sources: vec![MimoPsdSource::Vc(vc::Level::C); 3],
+                settings: MimoDatasetPsd {
+                    scale: 1.0,
+                    from_time: false,
+                    block_size: 128,
+                    filter: Default::default(),
+                    time_window_seconds: None,
+                },
+            },
+            direction: Direction::Inverse,
+            floor: 1e-6,
+        }));
+        let evaluated = wait("evaluate", &runtime, |s| {
+            s.revision > modeled.revision
+                && s.mimo_result.as_ref().is_some_and(|r| r.verification.is_some())
+        });
+        let mut state = MimoViewState::default();
+        state.observe_results(&evaluated);
+        assert!(state.has_workspace_result(&evaluated));
+
+        // Render result view, trigger preview, cursor, and detached plot window.
+        let context = egui::Context::default();
+        context.set_embed_viewports(false);
+        let palette = Palette::of(false);
+        let display = MimoDisplay { quantity: Quantity::Original, highpass: None };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.));
+        let mut render_result = |snap: &Snapshot, events| {
+            context.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(state.show_workspace_result(ui, snap, &runtime, palette, display, 460., true));
+                });
+                state.render_detached(ctx, palette, &mut None);
+            })
+        };
+        render_result(&evaluated, vec![]);
+        let previewed = wait("preview", &runtime, |s| s.mimo_plot.is_some());
+        assert_eq!(previewed.mimo_plot.as_ref().unwrap().curves.len(), 6);
+        let out = render_result(&previewed, vec![]);
+        let open_pos = out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "图窗" => Some(text.pos + text.galley.size() * 0.5),
+            _ => None,
+        }).expect("detached plot button");
+        render_result(&previewed, vec![
+            egui::Event::PointerMoved(open_pos),
+            egui::Event::PointerButton { pos: open_pos, pressed: true, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE },
+        ]);
+        let detached_out = render_result(&previewed, vec![
+            egui::Event::PointerButton { pos: open_pos, pressed: false, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE },
+        ]);
+        assert!(detached_out.viewport_output.keys().any(|&id| id != egui::ViewportId::ROOT));
+
+        // Synthesize 3-axis time histories.
+        let before_curves = previewed.workspace.curves.len();
+        runtime.request(Request::Mimo(MimoRequest::Synthesize {
+            group: MatrixGroup::Primary,
+            sample_rate: 256.,
+            count: 256,
+            seed: 7,
+        }));
+        let synthesized = wait("synthesize", &runtime, |s| s.workspace.curves.len() == before_curves + 3);
+        assert!(synthesized.workspace.curves[before_curves..].iter().all(|c| c.trace == TraceKind::Time));
+
+        // Save project, delete original file, and reopen.
+        let project = dir.join("three_axis_mimo.vnaproject");
+        runtime.request(Request::SaveProject {
+            path: project.clone(),
+            display: Default::default(),
+            modal_draft: None,
+        });
+        let _saved = wait("save", &runtime, |s| s.status == "分析工程已保存");
+        std::fs::remove_file(&source).unwrap();
+
+        let reopened_rt = Runtime::start(vna_ui::Product::Analysis);
+        reopened_rt.request(Request::Load { path: project.clone() });
+        let reopened = wait("reopen", &reopened_rt, |s| s.mimo_model.is_some() && s.mimo_result.is_some());
+        assert_eq!(reopened.mimo_model.as_ref().unwrap().input_names.len(), 3);
+        assert_eq!(reopened.mimo_result.as_ref().unwrap().spectrum.values[0].len(), 3);
+        let context = egui::Context::default();
+        let mut workspace = crate::workspace_view::WorkspaceViewState::default();
+        let mut mimo = MimoViewState::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let snapshot = reopened_rt.snapshot();
+            assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+            mimo.observe_results(&snapshot);
+            let _ = context.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::workspace_view::render_workspace_page(
+                        ui, &mut workspace, &snapshot, &reopened_rt, palette, &mut None,
+                        &mut mimo, display, |_, _| {},
+                    );
+                });
+            });
+            if !snapshot.busy && snapshot.mimo_plot.as_ref().is_some_and(|plot| plot.curves.len() == 6) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "reopened MIMO PSD: {}", snapshot.status);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let _ = std::fs::remove_file(project);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

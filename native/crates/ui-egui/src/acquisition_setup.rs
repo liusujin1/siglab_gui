@@ -1,5 +1,5 @@
-use crate::{acquisition_view, channel_hardware::{self, HardwareControls}, theme::Palette};
-use egui::{Align2, Button, Color32, Context, DragValue, Id, ScrollArea, Ui, Vec2};
+use crate::{acquisition_view, channel_hardware::{self, HardwareControls}, theme::{self, Palette}};
+use egui::{Align, Button, Color32, Context, DragValue, Id, Layout, ScrollArea, Ui, Vec2};
 use vna_core::{ChannelConfig, Error, Result, SessionConfig};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,39 +106,86 @@ impl SetupDialog {
         idle: bool,
         p: Palette,
     ) -> Option<SetupAction> {
-        let (title, width): (&str, f32) = match self.kind {
-            SetupKind::Channels => ("通道设置", 914.),
-            SetupKind::Excitation => ("设置", 756.),
-            SetupKind::Modal => ("模态参数", 530.),
-            SetupKind::DcRemoval => ("自动去直流（软件 AC 耦合）", 590.),
+        let (title, width, height): (&str, f32, f32) = match self.kind {
+            SetupKind::Channels => ("通道设置", 930., 215.),
+            SetupKind::Excitation => ("设置", 883., 216.),
+            SetupKind::Modal => ("模态参数", 490., 630.),
+            SetupKind::DcRemoval => ("自动去直流（软件 AC 耦合）", 590., 330.),
         };
         let screen = ctx.screen_rect();
+        let body_width = width.min(screen.width() - 24.) - 20.;
+        let height = height.min(screen.height() - 16.);
         let mut open = true;
         let mut action = None;
-        let dialog_id = Id::new("acquisition_setup");
-        modal_backdrop(ctx, dialog_id);
-        egui::Window::new(title)
-            .id(dialog_id)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .open(&mut open)
-            .default_width(width.min((screen.width() - 48.).max(260.)))
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ScrollArea::both().max_height((screen.height() - 120.).max(140.)).show(ui, |ui| {
+        let dialog_id = Id::new(("acquisition_setup", title));
+        let compact_form = self.kind != SetupKind::DcRemoval;
+        let (window, dialog_body) = if compact_form {
+            modal_backdrop(ctx, dialog_id);
+            let window = egui::Window::new(title).id(dialog_id).open(&mut open)
+                .collapsible(false).default_width(body_width)
+                .default_pos(screen.center() - Vec2::new(body_width + 20., height) * 0.5)
+                .constrain_to(screen)
+                .movable(true).resizable(false)
+                .frame(egui::Frame::window(&ctx.style())
+                    .fill(p.panel_bg).stroke(egui::Stroke::new(1., p.border))
+                    .rounding(egui::Rounding::same(6.)).inner_margin(egui::Margin::symmetric(9., 5.)));
+            let max_content_height = (screen.height() - 120.).min(if self.kind == SetupKind::Modal {
+                // Keep the title, separator, and action row within the requested height.
+                height - 86.
+            } else {
+                f32::INFINITY
+            });
+            (window, Vec2::new(body_width, max_content_height.max(100.)))
+        } else {
+            file_menu_window(ctx, dialog_id, title, Vec2::new(width, height), p, &mut open)
+        };
+        window.show(ctx, |ui| {
+                ui.set_width(dialog_body.x);
+                if compact_form {
+                    ui.spacing_mut().interact_size.y = 24.;
+                    ui.spacing_mut().item_spacing = Vec2::new(8., 6.);
+                    ui.set_width(body_width);
+                }
+                let min_body_height = match self.kind {
+                    SetupKind::Channels => 138.,
+                    SetupKind::Excitation => 139.,
+                    _ => 0.,
+                };
+                let scroll = if self.kind == SetupKind::Modal {
+                    ScrollArea::vertical().auto_shrink([false, true])
+                } else {
+                    ScrollArea::both().auto_shrink([false, compact_form])
+                };
+                let scroll_height = if compact_form { dialog_body.y } else { dialog_body.y - 40. };
+                scroll.max_height(scroll_height).show(ui, |ui| {
+                    ui.set_min_height(min_body_height);
                     ui.add_enabled_ui(idle, |ui| match self.kind {
-                        SetupKind::Channels => render_channels(ui, &mut self.draft, backend, hardware),
+                        SetupKind::Channels => render_channels(ui, &mut self.draft, backend, hardware, p),
                         SetupKind::Excitation => render_excitation(ui, &mut self.draft, backend),
-                        SetupKind::Modal => render_modal(ui, &mut self.draft),
-                        SetupKind::DcRemoval => render_dc_removal(ui, &mut self.draft),
+                        SetupKind::Modal => render_modal(ui, &mut self.draft, p),
+                        SetupKind::DcRemoval => render_dc_removal(ui, &mut self.draft, p),
                     });
                 });
                 if let Some(error) = &self.error {
                     ui.colored_label(p.danger, error);
                 }
                 ui.separator();
-                ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(Vec2::new(dialog_body.x, 24.), Layout::right_to_left(Align::Center), |ui| {
+                    let close_label = if matches!(self.kind, SetupKind::Modal | SetupKind::DcRemoval) { "取消" } else { "关闭" };
+                    if ui.add_sized([72., 24.], Button::new(close_label)).clicked() {
+                        action = Some(SetupAction::Close);
+                    }
+                    if self.kind == SetupKind::Channels {
+                        if ui.add_enabled(idle, Button::new("另存为").min_size([72., 24.].into())).clicked() {
+                            action = Some(SetupAction::Save);
+                        }
+                        if ui.add_sized([72., 24.], Button::new("撤销")).clicked() {
+                            self.draft = current.clone();
+                            self.error = None;
+                        }
+                    }
                     if self.kind != SetupKind::Excitation
-                        && ui.add_enabled(idle, Button::new("应用")).clicked()
+                        && ui.add_enabled(idle, Button::new("应用").min_size([72., 24.].into())).clicked()
                     {
                         match self.updated_session(current, backend) {
                             Ok(next) => {
@@ -153,24 +200,11 @@ impl SetupDialog {
                             Err(error) => self.error = Some(error.to_string()),
                         }
                     }
-                    if self.kind == SetupKind::Channels {
-                        if ui.button("撤销").clicked() {
-                            self.draft = current.clone();
-                            self.error = None;
-                        }
-                        if ui.add_enabled(idle, Button::new("另存为")).clicked() {
-                            action = Some(SetupAction::Save);
-                        }
-                    }
                     if self.kind == SetupKind::DcRemoval && backend == "usb" {
                         let label = if self.clear_baselines { "待清除（应用后生效）" } else { "清除记忆基线" };
                         if ui.add_enabled(idle && !self.clear_baselines, Button::new(label)).clicked() {
                             self.clear_baselines = true;
                         }
-                    }
-                    let close_label = if matches!(self.kind, SetupKind::Modal | SetupKind::DcRemoval) { "取消" } else { "关闭" };
-                    if ui.button(close_label).clicked() {
-                        action = Some(SetupAction::Close);
                     }
                 });
             });
@@ -211,6 +245,24 @@ pub(crate) fn modal_backdrop(ctx: &Context, dialog_id: Id) {
     ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, dialog_id));
 }
 
+pub(crate) fn file_menu_window<'a>(
+    ctx: &Context, id: Id, title: &'a str, requested: Vec2, p: Palette, open: &'a mut bool,
+) -> (egui::Window<'a>, Vec2) {
+    let screen = ctx.screen_rect();
+    let size = requested.min(screen.size() - Vec2::splat(24.));
+    let body = size - Vec2::new(22., 71.);
+    let max_body = (screen.size() - Vec2::new(44., 95.)).max(body);
+    modal_backdrop(ctx, id);
+    let window = egui::Window::new(title).id(id).open(open)
+        .default_pos(screen.center() - size * 0.5)
+        .constrain_to(screen)
+        .default_size(body).max_size(max_body).collapsible(false).movable(true).resizable(false)
+        .frame(egui::Frame::window(&ctx.style())
+            .fill(p.panel_bg).stroke(egui::Stroke::new(1., p.border))
+            .rounding(egui::Rounding::same(6.)).inner_margin(egui::Margin::same(10.)));
+    (window, body)
+}
+
 pub(crate) fn supports_dc_removal(backend: &str) -> bool {
     matches!(backend, "usb" | "netdaq" | "replay")
 }
@@ -219,20 +271,22 @@ fn dc_cutoff_limit(session: &SessionConfig) -> f64 {
     (session.acquisition.sample_rate * 0.49).max(0.001)
 }
 
-fn render_dc_removal(ui: &mut Ui, session: &mut SessionConfig) {
+fn render_dc_removal(ui: &mut Ui, session: &mut SessionConfig, p: Palette) {
     let limit = dc_cutoff_limit(session);
-    egui::Grid::new("dc_removal_channels").striped(true).show(ui, |ui| {
+    let cutoff_width = (ui.available_width() - 282.).max(115.);
+    egui::Grid::new("dc_removal_channels").spacing([8., 5.]).striped(true).show(ui, |ui| {
         for title in ["通道", "标签", "启用", "截止频率 (Hz)"] {
-            ui.strong(title);
+            ui.label(egui::RichText::new(title).color(p.text).strong());
         }
         ui.end_row();
         for channel in &mut session.ai_channels {
-            ui.label(&channel.name);
-            ui.label(&channel.label);
-            ui.checkbox(&mut channel.dc_removal_enabled, "");
-            ui.add_enabled(channel.dc_removal_enabled,
-                DragValue::new(&mut channel.dc_removal_cutoff_hz)
-                    .speed(0.01).clamp_range(0.001..=limit).max_decimals(3));
+            ui.add_sized([64., 24.], egui::Label::new(&channel.name).truncate(true));
+            ui.add_sized([130., 24.], egui::Label::new(&channel.label).truncate(true));
+            ui.add_sized([58., 24.], egui::Checkbox::without_text(&mut channel.dc_removal_enabled));
+            ui.add_enabled_ui(channel.dc_removal_enabled, |ui| {
+                ui.add_sized([cutoff_width, 24.], DragValue::new(&mut channel.dc_removal_cutoff_hz)
+                    .speed(0.01).clamp_range(0.001..=limit).fixed_decimals(3));
+            });
             ui.end_row();
         }
     });
@@ -276,13 +330,16 @@ fn sync_channel_selection(session: &mut SessionConfig, backend: &str) {
     }
 }
 
-fn render_channels(ui: &mut Ui, session: &mut SessionConfig, backend: &str, hardware: &HardwareControls) {
+fn render_channels(ui: &mut Ui, session: &mut SessionConfig, backend: &str, hardware: &HardwareControls, p: Palette) {
     let usb = backend == "usb";
     let uses_profile = usb || backend == "netdaq";
     let lock_first = first_channel_locked(backend);
     let mut enabled_count = session.ai_channels.iter().filter(|ch| ch.enabled).count();
-    egui::Grid::new("channel_setup_table").striped(true).spacing([8., 6.]).show(ui, |ui| {
-        for label in [
+    let widths = [92., 102., 102., 70., 128., 80., 94., 78., 96.];
+    let previous_spacing = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 3.;
+    ui.horizontal(|ui| {
+        for (label, width) in [
             "On/Off",
             "Full Scale",
             if usb { "输入模式" } else { "Coupling" },
@@ -291,14 +348,17 @@ fn render_channels(ui: &mut Ui, session: &mut SessionConfig, backend: &str, hard
             "EU/Volt",
             "EU",
             "Per EU",
-            "Invert",
             "0 dB Vref",
-        ] {
-            ui.strong(label);
+        ].into_iter().zip(widths) {
+            let (cell, _) = ui.allocate_exact_size(Vec2::new(width, 23.), egui::Sense::hover());
+            ui.painter().rect_filled(cell, 3., p.cell_bg);
+            ui.painter().text(cell.center(), egui::Align2::CENTER_CENTER, label,
+                egui::FontId::proportional(12.), p.text);
         }
-        ui.end_row();
-        for (index, ch) in session.ai_channels.iter_mut().enumerate() {
-            ui.push_id(index, |ui| {
+    });
+    for (index, ch) in session.ai_channels.iter_mut().enumerate() {
+        ui.push_id(index, |ui| ui.horizontal(|ui| {
+            channel_cell(ui, widths[0], |ui| {
                 let locked = (lock_first && index == 0) || (ch.enabled && enabled_count == 1);
                 if ui
                     .add_enabled(!locked, egui::Checkbox::new(&mut ch.enabled, format!("Ch {}", index + 1)))
@@ -310,19 +370,31 @@ fn render_channels(ui: &mut Ui, session: &mut SessionConfig, backend: &str, hard
                         enabled_count -= 1;
                     }
                 }
+            });
+            let input = hardware.input(ch);
+            channel_cell(ui, widths[1], |ui| {
                 if uses_profile {
-                    let input = hardware.input(ch);
-                    channel_hardware::render_device_range(ui, ch, input, true, 82.);
-                    channel_hardware::render_device_coupling(ui, ch, input, true, 62.);
+                    channel_hardware::render_device_range(ui, ch, input, true, widths[1]);
                 } else {
-                    acquisition_view::render_full_scale_combo(ui, &mut ch.full_scale, 82.);
-                    render_coupling(ui, ch);
+                    acquisition_view::render_full_scale_combo(ui, &mut ch.full_scale, widths[1]);
                 }
-                ui.add_enabled(!uses_profile, DragValue::new(&mut ch.offset).speed(0.01));
-                ui.add(egui::TextEdit::singleline(&mut ch.label).desired_width(95.));
-                ui.add(DragValue::new(&mut ch.sensitivity).speed(0.01));
-                ui.add(egui::TextEdit::singleline(&mut ch.engineering_unit).desired_width(65.));
-                egui::ComboBox::from_id_source("per_eu").selected_text(&ch.per_eu_mode).width(56.).show_ui(
+            });
+            channel_cell(ui, widths[2], |ui| {
+                if uses_profile {
+                    channel_hardware::render_device_coupling(ui, ch, input, true, widths[2]);
+                } else {
+                    render_coupling(ui, ch, widths[2]);
+                }
+            });
+            channel_cell(ui, widths[3], |ui| {
+                ui.add_enabled_ui(!uses_profile, |ui| ui.add_sized([widths[3], 24.],
+                    DragValue::new(&mut ch.offset).speed(0.01)));
+            });
+            ui.add_sized([widths[4], 24.], egui::TextEdit::singleline(&mut ch.label).clip_text(true).min_size(egui::vec2(widths[4], 24.)).vertical_align(egui::Align::Center));
+            ui.add_sized([widths[5], 24.], DragValue::new(&mut ch.sensitivity).speed(0.01));
+            ui.add_sized([widths[6], 24.], egui::TextEdit::singleline(&mut ch.engineering_unit).clip_text(true).min_size(egui::vec2(widths[6], 24.)).vertical_align(egui::Align::Center));
+            channel_cell(ui, widths[7], |ui| {
+                egui::ComboBox::from_id_source("per_eu").selected_text(&ch.per_eu_mode).width(widths[7]).show_ui(
                     ui,
                     |ui| {
                         for mode in ["Off", "/Volt", "/mV", "/uV", "/kV"] {
@@ -330,12 +402,11 @@ fn render_channels(ui: &mut Ui, session: &mut SessionConfig, backend: &str, hard
                         }
                     },
                 );
-                ui.label("");
-                ui.add(DragValue::new(&mut ch.db_reference).speed(0.01));
             });
-            ui.end_row();
-        }
-    });
+            ui.add_sized([widths[8], 24.], DragValue::new(&mut ch.db_reference).speed(0.01));
+        }));
+    }
+    ui.spacing_mut().item_spacing.y = previous_spacing;
     sync_channel_selection(session, backend);
     if !lock_first {
         ui.horizontal(|ui| {
@@ -358,13 +429,20 @@ fn render_channels(ui: &mut Ui, session: &mut SessionConfig, backend: &str, hard
     }
 }
 
-fn render_coupling(ui: &mut Ui, channel: &mut ChannelConfig) {
+fn channel_cell(ui: &mut Ui, width: f32, contents: impl FnOnce(&mut Ui)) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 24.), egui::Sense::hover());
+    let mut cell = ui.child_ui(rect, Layout::left_to_right(Align::Center));
+    cell.set_clip_rect(rect.intersect(ui.clip_rect()));
+    contents(&mut cell);
+}
+
+fn render_coupling(ui: &mut Ui, channel: &mut ChannelConfig, width: f32) {
     let current = match channel.coupling.as_str() {
         "bias" => "Bias",
         "ac" => "AC",
         _ => "DC",
     };
-    egui::ComboBox::from_id_source("coupling").selected_text(current).width(62.).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_source("coupling").selected_text(current).width(width).show_ui(ui, |ui| {
         for (key, label) in [("ac", "AC"), ("dc", "DC"), ("bias", "Bias")] {
             if ui.selectable_value(&mut channel.coupling, key.into(), label).changed() {
                 channel.iepe_enabled = key == "bias";
@@ -380,7 +458,7 @@ fn render_excitation(ui: &mut Ui, session: &mut SessionConfig, backend: &str) {
     let config = &mut session.acquisition.excitation;
     let can_toggle = backend == "simulated" || config.enabled;
     ui.add_enabled(can_toggle, egui::Checkbox::new(&mut config.enabled, "启用 AO 激励"))
-        .on_disabled_hover_text("当前 Rust 预览版尚未验证此后端的实体 AO 输出");
+        .on_disabled_hover_text("当前版本尚未验证此后端的实体 AO 输出");
     ui.horizontal_wrapped(|ui| {
         ui.label("AO");
         let mut ao = session.ao_channel.as_deref().unwrap_or("ao0").to_owned();
@@ -395,9 +473,9 @@ fn render_excitation(ui: &mut Ui, session: &mut SessionConfig, backend: &str) {
             }
         });
         ui.label("Amp");
-        ui.add(DragValue::new(&mut config.amplitude).speed(0.1).clamp_range(0. ..=10.));
+        ui.add_sized([80., 24.], DragValue::new(&mut config.amplitude).speed(0.1).clamp_range(0. ..=10.));
         ui.label("Offset");
-        ui.add(DragValue::new(&mut config.offset).speed(0.1).clamp_range(-10. ..=10.));
+        ui.add_sized([80., 24.], DragValue::new(&mut config.offset).speed(0.1).clamp_range(-10. ..=10.));
     });
     ui.horizontal_wrapped(|ui| {
         for (label, value, min) in [
@@ -406,13 +484,9 @@ fn render_excitation(ui: &mut Ui, session: &mut SessionConfig, backend: &str) {
             ("Chirp Stop", &mut config.chirp_stop_hz, 1.),
         ] {
             ui.label(label);
-            ui.add(DragValue::new(value).speed(1.).clamp_range(min..=50000.));
+            ui.add_sized([80., 24.], DragValue::new(value).speed(1.).clamp_range(min..=50000.));
         }
     });
-}
-
-fn modal_responses(session: &SessionConfig) -> impl Iterator<Item = &ChannelConfig> {
-    session.ai_channels.iter().filter(|ch| ch.enabled && ch.name != session.acquisition.reference_channel)
 }
 
 fn validate_modal_settings(session: &SessionConfig) -> Result<()> {
@@ -421,10 +495,8 @@ fn validate_modal_settings(session: &SessionConfig) -> Result<()> {
         return Err(Error::Invalid("力峰值下限必须小于上限".into()));
     }
     if modal.smart_hit_enabled {
-        if !modal_responses(session).any(|ch| {
-            modal.smart_hit_response_channels.as_ref().map_or(true, |selection| selection.contains(&ch.name))
-        }) {
-            return Err(Error::Invalid("请至少选择一个判定响应通道".into()));
+        if vna_core::impact::judgment_channels(session).next().is_none() {
+            return Err(Error::Invalid("智能选锤需要在第 2–4 路中启用至少一个响应通道".into()));
         }
         let bandwidth = session.acquisition.bandwidth_hz;
         let upper =
@@ -436,91 +508,93 @@ fn validate_modal_settings(session: &SessionConfig) -> Result<()> {
     Ok(())
 }
 
-fn render_modal(ui: &mut Ui, session: &mut SessionConfig) {
-    let responses: Vec<_> =
-        modal_responses(session).map(|ch| (ch.name.clone(), ch.display_name().to_owned())).collect();
+fn render_modal(ui: &mut Ui, session: &mut SessionConfig, p: Palette) {
     let unit = session
         .ai_channels
         .iter()
         .find(|ch| ch.name == session.acquisition.reference_channel)
         .map_or("V", |ch| ch.engineering_unit.as_str());
     let modal = &mut session.acquisition.modal;
-    egui::Grid::new("modal_percentages").spacing([12., 6.]).show(ui, |ui| {
-        for (label, fraction, minimum, maximum) in [
-            ("双击幅值 %", &mut modal.double_hit_threshold, 10., 100.),
-            ("双击延迟 %", &mut modal.double_hit_delay_fraction, 20., 50.),
-            ("力窗宽度 %", &mut modal.force_window_fraction, 5., 100.),
-            ("指数窗衰减 %", &mut modal.exponential_decay_fraction, 1., 100.),
-        ] {
-            ui.label(label);
-            percent(ui, fraction, minimum, maximum);
+    ui.spacing_mut().item_spacing.y = 4.0;
+    let half_w = ((ui.available_width() - 10.0) * 0.5).max(160.0);
+    let compact_label_w = (half_w - 86.0).max(80.0);
+    let label_width = (ui.available_width() * 0.50).min(220.);
+    egui::Grid::new("modal_percentages").spacing([8., 4.]).show(ui, |ui| {
+        let pairs = [
+            (("双击幅值 %", &mut modal.double_hit_threshold, 10., 100.),
+             ("双击延迟 %", &mut modal.double_hit_delay_fraction, 20., 50.)),
+            (("力窗宽度 %", &mut modal.force_window_fraction, 5., 100.),
+             ("指数窗衰减 %", &mut modal.exponential_decay_fraction, 1., 100.)),
+        ];
+        for ((l1, f1, min1, max1), (l2, f2, min2, max2)) in pairs {
+            let (rect1, _) = ui.allocate_exact_size(Vec2::new(compact_label_w, 22.), egui::Sense::hover());
+            ui.painter().rect_filled(rect1, 4., p.cell_bg);
+            ui.painter().text(rect1.left_center() + Vec2::new(6., 0.), egui::Align2::LEFT_CENTER,
+                l1, theme::plot_font(ui.ctx(), 9), p.text);
+            percent(ui, f1, min1, max1, 74.);
+            let (rect2, _) = ui.allocate_exact_size(Vec2::new(compact_label_w, 22.), egui::Sense::hover());
+            ui.painter().rect_filled(rect2, 4., p.cell_bg);
+            ui.painter().text(rect2.left_center() + Vec2::new(6., 0.), egui::Align2::LEFT_CENTER,
+                l2, theme::plot_font(ui.ctx(), 9), p.text);
+            percent(ui, f2, min2, max2, 74.);
             ui.end_row();
         }
     });
-    ui.separator();
-    ui.strong("智能选锤 · 平均采集");
-    ui.checkbox(&mut modal.smart_hit_enabled, "启用智能选锤");
-    ui.label("每帧触发＋线性平均≥3次时生效；自动检查过载和双击。");
-    ui.checkbox(&mut modal.smart_hit_auto_range_enabled, "首锤自动量程/触发（仅参考通道，本次锁定）");
-    egui::Grid::new("modal_smart_hit").spacing([12., 6.]).show(ui, |ui| {
-        ui.label("首锤捕获阈值 V");
-        ui.add_enabled(
-            modal.smart_hit_enabled && modal.smart_hit_auto_range_enabled,
-            DragValue::new(&mut modal.smart_hit_initial_trigger_v)
-                .speed(0.001)
-                .clamp_range(0.000001..=9.999999)
-                .max_decimals(6),
-        );
-        ui.end_row();
-        ui.label("FRF 一致性容差 %");
-        percent(ui, &mut modal.smart_hit_tolerance, 0.1, 200.);
-        ui.end_row();
-        for (label, value) in [
-            ("判定频率下限 Hz", &mut modal.smart_hit_min_hz),
-            ("判定频率上限 Hz（0=跟随带宽）", &mut modal.smart_hit_max_hz),
-        ] {
-            ui.label(label);
-            ui.add(DragValue::new(value).clamp_range(0. ..=1e6));
+    theme::group_box_frame(p)
+        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+        .show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.checkbox(&mut modal.smart_hit_enabled, "启用智能选锤");
+        ui.label(egui::RichText::new("每帧触发＋线性平均≥3次时生效；自动检查过载和双击。").size(11.5).color(p.muted_text));
+        ui.label(egui::RichText::new("第 2–4 路中任一启用的响应通道通过即可。").size(11.5).color(p.muted_text));
+        ui.checkbox(&mut modal.smart_hit_auto_range_enabled, "首锤自动量程/触发（仅参考通道，本次锁定）");
+        egui::Grid::new("modal_smart_hit").spacing([10., 4.]).show(ui, |ui| {
+            modal_field_label(ui, label_width, "首锤捕获阈值 V");
+            ui.add_enabled_ui(
+                modal.smart_hit_enabled && modal.smart_hit_auto_range_enabled,
+                |ui| ui.add_sized([100., 22.], DragValue::new(&mut modal.smart_hit_initial_trigger_v)
+                    .speed(0.001)
+                    .clamp_range(0.000001..=9.999999)
+                    .max_decimals(6)),
+            );
             ui.end_row();
-        }
+            modal_field_label(ui, label_width, "FRF 一致性容差 %");
+            percent(ui, &mut modal.smart_hit_tolerance, 0.1, 200., 100.);
+            ui.end_row();
+            for (label, value) in [
+                ("判定频率下限 Hz", &mut modal.smart_hit_min_hz),
+                ("判定频率上限 Hz（0=跟随带宽）", &mut modal.smart_hit_max_hz),
+            ] {
+                modal_field_label(ui, label_width, label);
+                ui.add_sized([100., 22.], DragValue::new(value).clamp_range(0. ..=1e6));
+                ui.end_row();
+            }
+        });
         ui.checkbox(&mut modal.smart_hit_force_limits, "限制敲击力范围（使用参考通道工程单位）");
-        ui.end_row();
-        for (label, value) in
-            [("力峰值下限", &mut modal.smart_hit_force_min), ("力峰值上限", &mut modal.smart_hit_force_max)]
-        {
-            ui.label(format!("{label} {unit}"));
-            ui.add_enabled(modal.smart_hit_force_limits, DragValue::new(value).clamp_range(0. ..=1e12));
-            ui.end_row();
-        }
-    });
-    ui.label("参与判定通道（勾选项均须通过）");
-    ScrollArea::vertical().id_source("setup_smart_responses").max_height(76.).show(ui, |ui| {
-        let mut selected: Vec<_> = responses
-            .iter()
-            .map(|(name, _)| {
-                modal.smart_hit_response_channels.as_ref().map_or(true, |selection| selection.contains(name))
-            })
-            .collect();
-        let mut edited = false;
-        for ((name, label), selected) in responses.iter().zip(&mut selected) {
-            edited |= ui.push_id(name, |ui| ui.checkbox(selected, label)).inner.changed();
-        }
-        if edited {
-            modal.smart_hit_response_channels = (!selected.iter().all(|chosen| *chosen)).then(|| {
-                responses
-                    .iter()
-                    .zip(selected)
-                    .filter(|(_, chosen)| *chosen)
-                    .map(|((name, _), _)| name.clone())
-                    .collect()
-            });
-        }
+        egui::Grid::new("modal_force_limits").spacing([10., 4.]).show(ui, |ui| {
+            for (label, value) in
+                [("力峰值下限", &mut modal.smart_hit_force_min), ("力峰值上限", &mut modal.smart_hit_force_max)]
+            {
+                modal_field_label(ui, label_width, format!("{label} {unit}"));
+                ui.add_enabled_ui(modal.smart_hit_force_limits,
+                    |ui| ui.add_sized([100., 22.], DragValue::new(value).clamp_range(0. ..=1e12)));
+                ui.end_row();
+            }
+        });
     });
 }
 
-fn percent(ui: &mut Ui, fraction: &mut f64, minimum: f64, maximum: f64) {
+fn modal_field_label(ui: &mut Ui, width: f32, label: impl Into<egui::WidgetText>) {
+    let label = label.into();
+    ui.allocate_ui_with_layout(Vec2::new(width, 24.), Layout::left_to_right(Align::Center),
+        |ui| ui.add(egui::Label::new(label).truncate(true)));
+}
+
+fn percent(ui: &mut Ui, fraction: &mut f64, minimum: f64, maximum: f64, width: f32) {
     let mut value = (*fraction * 100.).clamp(minimum, maximum);
-    if ui.add(DragValue::new(&mut value).speed(1.).clamp_range(minimum..=maximum).suffix(" %")).changed() {
+    if ui.add_sized([width, 24.], DragValue::new(&mut value).speed(1.)
+        .clamp_range(minimum..=maximum).max_decimals(1).suffix(" %")).changed() {
         *fraction = value / 100.;
     }
 }
@@ -562,14 +636,14 @@ mod tests {
     fn modal_setup_uses_only_enabled_responses_and_rejects_invalid_ranges() {
         let ctx = Context::default();
         let mut current = SessionConfig::default();
-        current.ai_channels[2].enabled = false;
+        for channel in &mut current.ai_channels[1..] {
+            channel.enabled = false;
+        }
         current.acquisition.modal.smart_hit_enabled = false;
         let mut dialog = SetupDialog::new(&ctx, SetupKind::Modal, &current);
-        let modal = &mut dialog.draft.acquisition.modal;
-        modal.smart_hit_enabled = true;
-        modal.smart_hit_response_channels = Some(vec!["ai0".into(), "ai2".into()]);
-        assert!(dialog.updated_session(&current, "usb").unwrap_err().to_string().contains("判定响应通道"));
-        dialog.draft.acquisition.modal.smart_hit_response_channels = Some(vec!["ai1".into()]);
+        dialog.draft.acquisition.modal.smart_hit_enabled = true;
+        assert!(dialog.updated_session(&current, "usb").unwrap_err().to_string().contains("第 2–4 路"));
+        current.ai_channels[3].enabled = true;
         dialog.draft.acquisition.modal.smart_hit_min_hz = current.acquisition.bandwidth_hz;
         assert!(dialog.updated_session(&current, "usb").unwrap_err().to_string().contains("有效频率上限"));
         dialog.draft.acquisition.modal.smart_hit_min_hz = 10.;
@@ -581,7 +655,7 @@ mod tests {
         dialog.draft.acquisition.modal.force_window_fraction = 0.35;
         let committed = dialog.updated_session(&current, "usb").unwrap();
         assert!(!current.acquisition.modal.smart_hit_enabled);
-        assert_eq!(committed.acquisition.modal.smart_hit_response_channels, Some(vec!["ai1".into()]));
+        assert!(committed.acquisition.modal.smart_hit_enabled);
         assert_eq!(committed.acquisition.modal.force_window_fraction, 0.35);
         assert_eq!(committed.ai_channels, current.ai_channels);
     }
@@ -623,8 +697,8 @@ mod tests {
             })
         }
         for (kind, controls, button) in [
-            (SetupKind::Channels, &["传函参考通道", "撤销", "另存为"][..], "应用"),
-            (SetupKind::Modal, &["双击延迟 %", "参与判定通道（勾选项均须通过）", "取消"][..], "应用"),
+            (SetupKind::Channels, &["传函参考通道", "Full Scale", "0 dB Vref", "撤销", "另存为"][..], "应用"),
+            (SetupKind::Modal, &["双击延迟 %", "启用智能选锤", "第 2–4 路中任一启用的响应通道通过即可。", "取消"][..], "应用"),
             (SetupKind::Excitation, &["启用 AO 激励", "Chirp Start", "Chirp Stop"][..], "关闭"),
             (SetupKind::DcRemoval, &["截止频率 (Hz)", "清除记忆基线", "取消"][..], "应用"),
         ] {
@@ -658,12 +732,47 @@ mod tests {
                 modifiers: Modifiers::NONE,
             };
             paint(vec![]);
+            paint(vec![]);
             let shapes = paint(vec![]);
+            if kind == SetupKind::Modal {
+                let left = |label| shapes.iter().find_map(|clipped| match &clipped.shape {
+                    Shape::Text(text) if text.galley.job.text == label => Some(text.pos.x),
+                    _ => None,
+                }).unwrap();
+                let enable = left("启用智能选锤");
+                assert!((enable - left("首锤自动量程/触发（仅参考通道，本次锁定）")).abs() < 0.5);
+                assert!((enable - left("限制敲击力范围（使用参考通道工程单位）")).abs() < 0.5);
+                assert!(text_position(&shapes, "参与判定通道（勾选项均须通过）").is_none());
+            }
             for label in controls {
                 assert!(
                     text_position(&shapes, label).is_some_and(|pos| screen.contains(pos)),
-                    "{kind:?}: {label}"
+                    "{kind:?}: {label} at {:?}, dialog areas {:?}",
+                    text_position(&shapes, label),
+                    ctx.memory(|memory| ["通道设置", "设置", "模态参数", "自动去直流（软件 AC 耦合）"]
+                        .map(|title| memory.area_rect(Id::new(("acquisition_setup", title)))))
                 );
+            }
+            if let Some((title, width)) = match kind {
+                SetupKind::Channels => Some(("通道设置", 930.)),
+                SetupKind::Excitation => Some(("设置", 883.)),
+                SetupKind::Modal => Some(("模态参数", 490.)),
+                _ => None,
+            } {
+                let id = Id::new(("acquisition_setup", title));
+                let rect = || ctx.memory(|memory| memory.area_rect(id)).unwrap();
+                let before = rect();
+                assert!((before.width() - width).abs() < 3., "{kind:?}: {before:?}");
+                assert!(screen.contains_rect(before), "{kind:?}: {before:?} outside {screen:?}");
+                let start = before.min + Vec2::new(150., 17.);
+                let delta = if kind == SetupKind::Modal { Vec2::new(42., 0.) } else { Vec2::new(0., 42.) };
+                let end = start + delta;
+                paint(vec![Event::PointerMoved(start)]);
+                paint(vec![Event::PointerMoved(start), pointer(start, true)]);
+                paint(vec![Event::PointerMoved(end)]);
+                paint(vec![pointer(end, false)]);
+                assert!((rect().min - before.min).dot(delta.normalized()) > 30.,
+                    "{kind:?} did not move from {before:?} to {:?}", rect());
             }
             let behind = text_position(&shapes, "UI behind the dialog").unwrap();
             paint(vec![Event::PointerMoved(behind), pointer(behind, true)]);

@@ -172,7 +172,7 @@ impl App {
             let (client_size, controls_fit) = measure_main_layout(self);
             let mut document=serde_json::json!({"native_version":vna_core::NATIVE_VERSION,
                 "baseline":vna_core::BASELINE_VERSION,
-                "product":if self.options.product==Product::Test {"PythonVNATest"}else{"VIanalysis"},
+                "product":if self.options.product==Product::Test {"VNATest"}else{"VIanalysis"},
                 "first_paint_after_entry_ms":self.ready_ms,"frames_painted":self.paints,
                 "last_paint_ms":self.paint_ms,"last_dsp_ms":self.snapshot.dsp_ms,
                 "samples_received":self.snapshot.samples,"average_count":self.snapshot.average_count,
@@ -197,6 +197,8 @@ impl App {
                 "elapsed_seconds":self.entered.elapsed().as_secs_f64(),"dpi":self.dpi,
                 "client_size_dip":client_size,"main_layout_fits":controls_fit});
             document["single_plot"] = self.single_plot.into();
+            document["running"] = self.snapshot.running.into();
+            document["busy"] = self.snapshot.busy.into();
             if self.options.product == Product::Test {
                 document["acquisition_backend"] = self.snapshot.backend.clone().into();
                 if let Ok(session) = session(self) {
@@ -280,7 +282,7 @@ pub fn run(options:Options)->Result<()> {
             last_workspace_upper:vec![],last_workspace_lower:vec![],modal_draft:crate::modal_window::Draft::default(),
             views:Default::default(),plot_bounds:[None;2],drag:None,image_export:None,last_log_plot:[0;2],
             dataset_ids:vec![],selected_dataset:None,overlays:Default::default(),vc_levels:vec![],integration_index:1}));
-        let title=if product==Product::Test {"PythonVNATest · Rust 预览"}else{"VIanalysis · Rust 预览"};
+        let title=if product==Product::Test {"VNATest"}else{"VIanalysis"};
         let (width,height)=app.borrow().options.window_size.unwrap_or((1360,820));
         let work = work_area();
         let width = (width * dpi / 96).min(work.right - work.left);
@@ -462,7 +464,8 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
                 set_session_controls(&app, &app.snapshot.session);
             }
             if restored_display.is_some(){app.dataset_ids.clear();app.notes_dirty=false;}
-            if app.last_revision!=app.snapshot.revision {
+            let revision_changed = app.last_revision!=app.snapshot.revision;
+            if revision_changed {
                 app.last_revision=app.snapshot.revision;update_controls(&mut app);InvalidateRect(hwnd,std::ptr::null(),0);
             }
             if let Some(display)=restored_display{
@@ -482,6 +485,8 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
                     let details = app.snapshot.acquisition_import_notices.join("\r\n");
                     MessageBoxW(hwnd, wide(&details).as_ptr(), wide("旧版采集配置").as_ptr(), MB_OK | MB_ICONINFORMATION);
                 }
+                app.report();
+            } else if revision_changed {
                 app.report();
             }
             if app.snapshot.error!=app.last_error {
@@ -1480,10 +1485,14 @@ fn project_display(app:&App)->vna_formats::project::Display{
         overlays:app.overlays.clone(),vc_levels:app.vc_levels.clone(),
         integration_index:app.integration_index,single_plot:app.single_plot,link_x_axes:false,hold_plots:false,
         analysis_third: app.snapshot.project_display.as_ref().and_then(|display| display.analysis_third.clone()),
+        analysis_third_overlays: app.snapshot.project_display.as_ref()
+            .map_or_else(Vec::new, |display| display.analysis_third_overlays.clone()),
         analysis_scale: app.snapshot.project_display.as_ref().map_or(1., |display| display.analysis_scale),
         analysis_psd_from_time: app.snapshot.project_display.as_ref().is_some_and(|display| display.analysis_psd_from_time),
         analysis_selection: app.snapshot.project_display.as_ref().and_then(|display| display.analysis_selection.clone()),
         analysis_plotted_channels: app.snapshot.project_display.as_ref().and_then(|display| display.analysis_plotted_channels.clone()),
+        host_log_controls: app.snapshot.project_display.as_ref().and_then(|display| display.host_log_controls.clone()),
+        workspace_controls: app.snapshot.project_display.as_ref().and_then(|display| display.workspace_controls.clone()),
         visible_channels:app.display_channels.iter().zip(&app.visible).filter(|(_,visible)|**visible).map(|(name,_)|name.clone()).collect(),
         all_channels_hidden:!app.display_channels.is_empty() && !app.visible.iter().any(|&visible| visible),
         views:std::array::from_fn(|i|{
@@ -2633,7 +2642,7 @@ unsafe fn paint(app:&mut App){
     SelectObject(dc,old_font);EndPaint(app.hwnd,&ps);app.paints+=1;app.paint_ms=started.elapsed().as_secs_f64()*1000.0;
     if app.ready_ms.is_none(){
         app.ready_ms=Some(app.entered.elapsed().as_secs_f64()*1000.0);app.report();
-        let product=if app.options.product==Product::Test{"PythonVNATest"}else{"VIanalysis"};
+        let product=if app.options.product==Product::Test{"VNATest"}else{"VIanalysis"};
         SetWindowTextW(app.hwnd,wide(&format!("{product} · Rust 预览 {} · 基线 {}",
             vna_core::NATIVE_VERSION,vna_core::BASELINE_VERSION)).as_ptr());
     }

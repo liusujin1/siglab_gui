@@ -1,0 +1,18 @@
+[package]
+name = "vna-app-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "vna_app"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vna-core.workspace = true
+vna-formats.workspace = true
+vna-daq.workspace = true
+vna-ui.workspace = true
+vna-ui-egui.workspace = true
+windows-sys.workspace = true

@@ -1,9 +1,9 @@
 use std::{path::{Path,PathBuf},time::{Duration,Instant},sync::atomic::AtomicBool};
 use vna_core::{Frame,SessionConfig};
-use vna_ui::{Product,runtime::{Mode,Request,Runtime,Snapshot}};
+use vna_ui::{Product,runtime::{AveragePhase,Mode,Request,Runtime,Snapshot}};
 
 fn runtime()->Runtime{
-    Runtime::with_host_executable(Product::Test,Some(PathBuf::from(env!("CARGO_BIN_EXE_PythonVNATest"))))
+    Runtime::with_host_executable(Product::Test,Some(PathBuf::from(env!("CARGO_BIN_EXE_VNATest"))))
 }
 fn wait(runtime:&Runtime,predicate:impl Fn(&Snapshot)->bool)->Snapshot{
     let start=Instant::now();
@@ -19,7 +19,8 @@ fn start(runtime:&Runtime,session:SessionConfig,backend:&str,profile:Option<&Pat
 }
 fn stop(runtime:&Runtime){
     let before=Instant::now();runtime.request(Request::Stop);
-    wait(runtime,|s|!s.running&&!s.busy&&s.status=="已停止");
+    let stopped = wait(runtime,|s|!s.running&&!s.busy&&s.status=="已停止");
+    assert!(!stopped.acquisition_can_stop);
     assert!(before.elapsed()<Duration::from_millis(500),"simulated/native host stop exceeded 500 ms");
 }
 
@@ -31,6 +32,7 @@ fn stopping_during_startup_does_not_start_a_late_capture() {
         runtime.request(Request::Stop);
         let stopped = wait(&runtime, |state| !state.running && !state.busy && state.status == "已停止");
         assert_eq!(stopped.samples, 0);
+        assert!(!stopped.acquisition_can_stop);
     }
 }
 
@@ -40,6 +42,7 @@ fn passive_discovery_does_not_block_start_or_change_active_capture() {
     runtime.request(Request::DiscoverHardware);
     start(&runtime, SessionConfig::default(), "simulated", None, Mode::Instant, None);
     let initial = wait(&runtime, |state| state.running && state.samples > 0);
+    assert!(initial.acquisition_can_stop);
 
     runtime.request(Request::DiscoverHardware);
     let progressed = wait(&runtime, |state| state.samples > initial.samples);
@@ -209,12 +212,20 @@ fn peak_hold_stops_at_target_but_exponential_average_keeps_running() {
     start(&run, session.clone(), "simulated", None, Mode::Average, None);
     let peak = wait(&run, |view| !view.running && !view.busy && view.acquisition_quality.is_some());
     assert_eq!(peak.average_count, 2);
+    assert_eq!(peak.average_progress.unwrap().phase, AveragePhase::Complete);
     assert_eq!(peak.trigger.as_ref().unwrap().frames, 2);
 
     session.acquisition.averaging.mode = "exponential".into();
     start(&run, session, "simulated", None, Mode::Average, None);
     let exponential = wait(&run, |view| view.running && view.average_count > 2);
     assert!(exponential.acquisition_quality.is_none());
+    let progress = exponential.average_progress.unwrap();
+    assert_eq!(progress.phase, AveragePhase::Capturing);
+    assert_eq!(progress.count, exponential.average_count);
+    stop(&run);
+    start(&run, SessionConfig::default(), "simulated", None, Mode::Instant, None);
+    let instant = wait(&run, |view| view.running && view.measurement.is_some());
+    assert!(instant.average_progress.is_none());
     stop(&run);
 }
 
@@ -271,13 +282,24 @@ fn test_notes_survive_capture_and_save_without_replacing_other_conditions() {
     let notes = "四通道激励\n候选配置";
     runtime.request(Request::SetNotes { notes: notes.into() });
     let configured = wait(&runtime, |snapshot| snapshot.notes == notes);
-    start(&runtime, configured.session, "simulated", None, Mode::Instant, None);
+    let mut session = configured.session;
+    session.ai_channels[1].engineering_unit = "m/s^2".into();
+    session.ai_channels[1].sensitivity = 2.5;
+    start(&runtime, session, "simulated", None, Mode::Instant, None);
     wait(&runtime, |snapshot| snapshot.frame.is_some());
     stop(&runtime);
     let json = folder.path().join("capture006.json");
     runtime.request(Request::Save { path: json.clone(), vna_display: None, notes: None });
     wait(&runtime, |snapshot| json.exists() && !snapshot.busy);
     assert_eq!(vna_formats::session::read_session(&json).unwrap().notes, notes);
+
+    let csv = folder.path().join("export.csv");
+    runtime.request(Request::ExportTestMeasurement { path: csv.clone() });
+    let exported = wait(&runtime, |snapshot| !snapshot.busy && snapshot.status.starts_with("已导出到"));
+    assert_eq!(exported.source_path.as_deref(), Some(json.as_path()));
+    assert_eq!(exported.notes, notes);
+    let frame = exported.frame.as_ref().unwrap();
+    assert_eq!(vna_formats::text::read_numeric_table(&csv, frame.sample_rate).unwrap().values, frame.volts);
 
     // The preview build generates the optional format bridge before cargo test.
     let bridge = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/format-bridge/Release/vna_formats.dll");
@@ -327,7 +349,7 @@ fn test_notes_survive_capture_and_save_without_replacing_other_conditions() {
         vna: vna.clone(), editor, text: "003：原有工况\n006：完成复测\n007：下一组\n".into(),
         notes: edited_notes.into(), edited: false,
     });
-    let updated = wait(&runtime, |snapshot| snapshot.notes == "完成复测");
+    let updated = wait(&runtime, |snapshot| !snapshot.busy && snapshot.notes == "完成复测");
     assert_eq!(updated.session.notes, "完成复测");
     assert_eq!(updated.readme.unwrap().condition.as_deref(), Some("完成复测"));
     let next = folder.path().join("capture007.vna");
@@ -340,10 +362,232 @@ fn test_notes_survive_capture_and_save_without_replacing_other_conditions() {
     assert_eq!(vna_formats::load_dataset(&next, 0.).unwrap().metadata["notes"], "下一组草稿");
     assert_eq!(std::fs::read_to_string(&readme).unwrap(), "\u{feff}003：原有工况\n006：完成复测\n007：下一组草稿\n");
     let analysis = Runtime::start(Product::Analysis);
-    analysis.request(Request::Load { path: vna });
+    analysis.request(Request::Load { path: vna.clone() });
     let reopened = wait(&analysis, |snapshot| !snapshot.busy && snapshot.dataset.is_some());
     assert_eq!(reopened.notes, "完成复测");
     assert_eq!(reopened.readme.as_ref().unwrap().number.as_deref(), Some("006"));
+
+    let reopened_test = Runtime::start(Product::Test);
+    reopened_test.request(Request::Load { path: vna });
+    wait(&reopened_test, |snapshot| !snapshot.busy && snapshot.dataset.is_some());
+    let saved_session = folder.path().join("capture007.json");
+    let mut json_display = expected_display.clone();
+    json_display.single = true;
+    reopened_test.request(Request::Save {
+        path: saved_session.clone(), vna_display: Some(json_display.clone()), notes: Some("JSON 复测".into()),
+    });
+    wait(&reopened_test, |snapshot| !snapshot.busy && snapshot.source_path.as_ref() == Some(&saved_session));
+    assert_eq!(vna_formats::session::read_session(&saved_session).unwrap().notes, "JSON 复测");
+    let restored = vna_formats::session::read_dataset(&saved_session).unwrap();
+    assert_eq!(restored.values, recorded.values);
+    assert_eq!(restored.metadata["channel_calibrations"], recorded.metadata["channel_calibrations"]);
+    assert_eq!(restored.metadata["channel_calibrations"][1]["factor"], 2.5);
+    assert_eq!(restored.metadata["notes"], "JSON 复测");
+    assert_eq!(restored.metadata["legacy_display"], serde_json::to_value(json_display).unwrap());
+    let document: serde_json::Value = serde_json::from_slice(&std::fs::read(&saved_session).unwrap()).unwrap();
+    let display = &document["measurement"]["metadata"]["legacy_display_state"];
+    assert_eq!(display["layout"], "single");
+    assert_eq!(display["top"]["mode"], "autospectrum");
+    assert_eq!(display["top"]["value_mode"], "dB_per_sqrt_hz");
+    reopened_test.request(Request::Load { path: saved_session });
+    let loaded = wait(&reopened_test, |snapshot| !snapshot.busy && snapshot.dataset.as_ref().is_some_and(|data|
+        data.metadata.get("legacy_display") == restored.metadata.get("legacy_display")));
+    assert_eq!(loaded.notes, "JSON 复测");
+    assert_eq!(loaded.readme.as_ref().unwrap().condition.as_deref(), Some("下一组草稿"));
+}
+
+#[test]
+fn acquisition_configuration_saves_and_reopens_without_a_measurement() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut session = SessionConfig::default();
+    session.title = "采集配置".into();
+    session.notes = "传感器记录".into();
+    session.acquisition.sample_rate = 2560.;
+    session.acquisition.frame_size = 1024;
+    session.acquisition.anti_alias_filters_enabled = false;
+    session.acquisition.averaging.count = 7;
+    session.ai_channels[1].coupling = "dc".into();
+    session.ai_channels[1].sensitivity = 2.5;
+    session.ai_channels[1].label = "Shared label".into();
+    session.ai_channels[2].label = session.ai_channels[1].label.clone();
+    session.acquisition.trigger.enabled = true;
+    session.acquisition.trigger.mode = "Every Frame".into();
+    session.acquisition.trigger.source = "ai1".into();
+    session.acquisition.trigger.level_percent = Some(35.);
+    session.acquisition.trigger.level = 3.5;
+    session.acquisition.trigger.pretrigger_samples = -5;
+    let display: vna_formats::legacy_vna::LegacyDisplay = serde_json::from_value(serde_json::json!({
+        "single": true,
+        "panels": [{
+            "trace": "time", "value_mode": "real", "log_axes": [false, false],
+            "x": [0.0, 0.25], "channels": ["ai1"], "reference": "ai1", "integration_index": 1
+        }, null],
+    })).unwrap();
+    let run = Runtime::start(Product::Test);
+    let json = folder.path().join("capture008.json");
+    run.request(Request::SaveTestConfiguration {
+        path: json.clone(), session: session.clone(), vna_display: Some(display.clone()), notes: None, readme: None,
+    });
+    let saved = wait(&run, |state| !state.busy && state.source_path.as_ref() == Some(&json));
+    assert_eq!(saved.session, session);
+    let (json_session, json_display) = vna_formats::session::read_configuration_only(&json).unwrap().unwrap();
+    assert_eq!(json_session, session);
+    assert_eq!(serde_json::to_value(json_display).unwrap(), serde_json::to_value(&display).unwrap());
+
+    let reopened = runtime();
+    start(&reopened, SessionConfig::default(), "simulated", None, Mode::Instant, None);
+    wait(&reopened, |state| state.frame.is_some());
+    stop(&reopened);
+    reopened.request(Request::Load { path: json.clone() });
+    let loaded = wait(&reopened, |state| !state.busy && state.source_path.as_ref() == Some(&json));
+    assert_eq!(loaded.session, session);
+    assert!(loaded.measurement.is_none() && loaded.frame.is_none() && loaded.dataset.is_none());
+    assert_eq!(loaded.notes, "传感器记录");
+    assert_eq!(serde_json::to_value(loaded.test_configuration_display.as_deref()).unwrap(),
+        serde_json::to_value(&display).unwrap());
+
+    let bridge = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/format-bridge/Release/vna_formats.dll");
+    assert!(bridge.is_file(), "build the release format bridge before exercising VNA configuration");
+    std::env::set_var("VNA_FORMATS_DLL", bridge);
+    let vna = folder.path().join("capture009.vna");
+    run.request(Request::SaveTestConfiguration {
+        path: vna.clone(), session: session.clone(), vna_display: Some(display), notes: None, readme: None,
+    });
+    wait(&run, |state| !state.busy && state.source_path.as_ref() == Some(&vna));
+    let settings = vna_formats::legacy_vna::read_configuration_only(&vna).unwrap().unwrap();
+    assert_eq!(settings.session, session);
+    assert!(settings.display.single);
+    assert_eq!(settings.display.panels[0].as_ref().unwrap().x, Some([0., 0.25]));
+    let panel = settings.display.panels[0].as_ref().unwrap();
+    assert_eq!(panel.channels.as_deref(), Some(&["ai1".into()][..]));
+    assert_eq!(panel.reference.as_deref(), Some("ai1"));
+
+    reopened.request(Request::Load { path: vna.clone() });
+    let loaded = wait(&reopened, |state| !state.busy && state.source_path.as_ref() == Some(&vna));
+    assert_eq!(loaded.session, session);
+    let display = loaded.test_configuration_display.unwrap();
+    assert!(display.single);
+    let panel = display.panels[0].as_ref().unwrap();
+    assert_eq!(panel.channels.as_deref(), Some(&["ai1".into()][..]));
+    assert_eq!(panel.reference.as_deref(), Some("ai1"));
+    assert!(loaded.measurement.is_none() && loaded.frame.is_none() && loaded.dataset.is_none());
+
+    let invalid = folder.path().join("broken.vna");
+    std::fs::write(&invalid, b"not a VNA").unwrap();
+    reopened.request(Request::Load { path: invalid });
+    let failed = wait(&reopened, |state| !state.busy && state.error.is_some());
+    assert_eq!(failed.source_path.as_ref(), Some(&vna));
+    assert_eq!(failed.session, session);
+}
+
+#[cfg(windows)]
+#[test]
+fn numbered_vna_readme_conflict_and_blocked_replacement_preserve_draft_for_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use vna_formats::text::ReadmeEditor;
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("capture001.vna");
+    let target = directory.path().join("capture002.vna");
+    let readme = directory.path().join("readme.txt");
+    std::fs::write(&readme, b"001: old\n002: original\n").unwrap();
+    let old_editor = ReadmeEditor::open(&source).unwrap();
+    let existing = "001: changed outside\n002: original\n";
+    std::fs::write(&readme, existing).unwrap();
+    let draft = "001: changed outside\n002: draft\n".to_owned();
+    let runtime = runtime();
+    let save = |editor| {
+        runtime.request(Request::SaveTestConfiguration {
+            path: target.clone(), session: SessionConfig::default(), vna_display: None, notes: None,
+            readme: Some((editor, draft.clone(), "old".into())),
+        });
+    };
+    save(old_editor);
+    let conflict = wait(&runtime, |snapshot| !snapshot.busy && snapshot.error.is_some());
+    assert!(conflict.error.unwrap().contains("readme 已被其他程序修改"));
+    assert!(!target.exists());
+    assert_eq!(std::fs::read_to_string(&readme).unwrap(), existing);
+
+    let editor = ReadmeEditor::open(&source).unwrap();
+    // Simulate an external reader that permits reads and writes but blocks atomic replacement.
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let handle = std::fs::OpenOptions::new().read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&readme).unwrap();
+    // The previous failure remains visible until this request is processed.
+    save(editor.clone());
+    let wait_for_result = |accepted: &dyn Fn(&Snapshot) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let snapshot = runtime.snapshot();
+            if !snapshot.busy && accepted(&snapshot) { break snapshot; }
+            assert!(Instant::now() < deadline, "{} {:?}", snapshot.status, snapshot.error);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let failed = wait_for_result(&|snapshot| snapshot.error.as_ref().is_some_and(|error| error.contains("VNA 已保存")));
+    assert_ne!(failed.source_path.as_deref(), Some(target.as_path()));
+    assert!(target.exists());
+    assert_eq!(std::fs::read_to_string(&readme).unwrap(), existing);
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+
+    drop(handle);
+    save(editor);
+    let saved = wait_for_result(&|snapshot| snapshot.source_path.as_deref() == Some(target.as_path()));
+    assert!(saved.error.is_none());
+    assert_eq!(saved.notes, "draft");
+    assert_eq!(std::fs::read_to_string(&readme).unwrap(), "\u{feff}001: changed outside\n002：draft\n");
+}
+
+#[test]
+fn test_spectral_vna_saves_as_json_and_reopens_without_time_data() {
+    use vna_formats::mat::{load_for_analysis, AnalysisSource};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bridge = root.join("../target/format-bridge/Release/vna_formats.dll");
+    assert!(bridge.is_file(), "build the release format bridge before exercising VNA archives");
+    std::env::set_var("VNA_FORMATS_DLL", bridge);
+    let folder = tempfile::tempdir().unwrap();
+    let source = folder.path().join("存档.vna");
+    let saved = folder.path().join("保存.json");
+    let fixture = root.join("../../dsa/vna/sample.vna");
+    let AnalysisSource::Legacy(dataset, _, Some(archive)) =
+        load_for_analysis(&fixture, 1000., &Default::default()).unwrap() else { panic!("Missing VNA archive"); };
+    let mut session = SessionConfig::default();
+    session.acquisition.sample_rate = dataset.sample_rate;
+    session.ai_channels = dataset.channel_names.iter().map(|name| vna_core::ChannelConfig {
+        name: name.clone(), ..Default::default()
+    }).collect();
+    let display = serde_json::from_value(dataset.metadata["legacy_display"].clone()).unwrap();
+    vna_formats::legacy_vna::write_archived_spectra(&source, &session, Some(&display), &archive).unwrap();
+    let runtime = Runtime::start(Product::Test);
+    runtime.request(Request::Load { path: source.clone() });
+    let snapshot = wait(&runtime, |state| !state.busy && state.source_path.as_ref() == Some(&source));
+    let original = snapshot.dataset.as_ref().unwrap();
+    let channel_names = original.channel_names.clone();
+    assert!(snapshot.frame.is_none());
+
+    runtime.request(Request::Save { path: saved.clone(), vna_display: Some(display), notes: Some("状态确认".into()) });
+    wait(&runtime, |state| !state.busy && state.source_path.as_ref() == Some(&saved));
+    std::fs::remove_file(source).unwrap();
+    let reopened = Runtime::start(Product::Test);
+    reopened.request(Request::Load { path: saved.clone() });
+    let restored = wait(&reopened, |state| !state.busy && state.source_path.as_ref() == Some(&saved));
+    assert!(restored.frame.is_none());
+    assert_eq!(restored.channels, channel_names);
+    assert_eq!(restored.notes, "状态确认");
+    let restored_data = restored.dataset.as_ref().unwrap();
+    assert_eq!(original.sample_rate, restored_data.sample_rate);
+    assert_eq!(original.metadata["legacy_display"], restored_data.metadata["legacy_display"]);
+    assert_eq!(original.metadata["channel_calibrations"], restored_data.metadata["channel_calibrations"]);
+    let raw: serde_json::Value = serde_json::from_reader(std::fs::File::open(saved).unwrap()).unwrap();
+    assert_eq!(raw["measurement"]["time_data"]["channels"], serde_json::json!({}));
+    assert!(raw["measurement"]["frf"]["ai0->ai1"]["imag"].is_array());
+
+    let original: Vec<_> = snapshot.workspace.curves.iter().map(|curve| (&curve.trace, &curve.unit, &curve.data)).collect();
+    let restored: Vec<_> = restored.workspace.curves.iter().map(|curve| (&curve.trace, &curve.unit, &curve.data)).collect();
+    assert_eq!(original.len(), restored.len());
+    for expected in original {
+        assert!(restored.contains(&expected), "Missing archived trace {:?}", expected.0);
+    }
 }
 
 #[test]
@@ -355,6 +599,9 @@ fn offline_vna_reexport_retains_recorded_settings_without_reconfiguring_the_sess
     let source = folder.path().join("input.vna");
     let output = folder.path().join("output.vna");
     let mut session = SessionConfig::default();
+    session.acquisition.processing_window = "hann".into();
+    session.acquisition.averaging.count = 20;
+    session.acquisition.frame_size = 1024;
     session.ai_channels.truncate(1);
     let channel = &mut session.ai_channels[0];
     channel.label = "参考力".into();
@@ -373,9 +620,24 @@ fn offline_vna_reexport_retains_recorded_settings_without_reconfiguring_the_sess
         volts: vec![(0..1024).map(|i| (i as f64 * 0.13).sin()).collect()],
         frame_index: 0, start_unix_ns: 0, metadata: Default::default() };
     vna_formats::legacy_vna::write(&source, &session, &frame, None).unwrap();
+    let acquisition = Runtime::start(Product::Test);
+    acquisition.request(Request::Load { path: source.clone() });
+    let test_view = wait(&acquisition, |snapshot| !snapshot.busy && snapshot.dataset.is_some());
+    let configuration = test_view.test_measurement_configuration.as_ref().unwrap();
+    assert_eq!(configuration.ai_channels.len(), 4);
+    assert!(configuration.ai_channels[1..].iter().all(|channel| !channel.enabled));
+    assert_eq!(configuration.ai_channels[0].coupling, "dc");
+    assert_eq!(configuration.ai_channels[0].full_scale, 1.4);
+    assert_eq!(configuration.acquisition.frame_size, 1024);
+    assert_eq!(configuration.acquisition.processing_window, "hann");
+    assert_eq!(configuration.acquisition.averaging.count, 20);
+    assert!(!configuration.acquisition.trigger.enabled);
+    assert_eq!(test_view.dataset.as_ref().unwrap().values, frame.volts);
+
     let runtime = Runtime::start(Product::Analysis);
     runtime.request(Request::Load { path: source });
     let loaded = wait(&runtime, |snapshot| !snapshot.busy && snapshot.dataset.is_some());
+    assert!(loaded.test_measurement_configuration.is_none());
     assert!(!loaded.session.ai_channels[0].iepe_enabled);
     assert!(!loaded.session.ai_channels[0].dc_removal_enabled);
     let original = loaded.dataset.unwrap();
@@ -574,8 +836,13 @@ fn waiting_trigger_times_out_without_failing_or_adding_fake_average_frames(){
     start(&runtime,session.clone(),"simulated",None,Mode::Average,None);
     let waiting=wait(&runtime,|s|s.running&&s.trigger.as_ref().map_or(false,|v|v.timeouts>=2));
     assert!(waiting.samples>0);assert_eq!(waiting.average_count,0);assert!(waiting.measurement.is_none());
+    let progress = waiting.average_progress.unwrap();
+    assert_eq!(progress.count, 0);
+    assert_eq!(progress.target, session.acquisition.averaging.count);
+    assert_eq!(progress.phase, AveragePhase::WaitingForTrigger);
     assert!(waiting.status.contains("等待触发"));stop(&runtime);
     let stopped = runtime.snapshot();
+    assert_eq!(stopped.average_progress.unwrap().phase, AveragePhase::Incomplete);
     let report = stopped.acquisition_quality.unwrap();
     assert_eq!(report.backend, "simulated");
     assert_eq!(report.channels["ai0"].samples, stopped.samples);
@@ -590,7 +857,8 @@ fn isolated_replay_establishes_a_good_pair_rejects_outliers_and_applies_software
     let folder=tempfile::tempdir().unwrap();let path=folder.path().join("hammer.npz");
     let mut volts=vec![vec![0.;4608];4];
     for (index,gain) in [8.,2.,2.,8.,2.].into_iter().enumerate(){
-        let at=128+index*768;volts[0][at]=1.;volts[1][at+3]=gain;volts[2][at+5]=3.;volts[3][at+8]=4.;
+        let at=128+index*768;volts[0][at]=1.;volts[1][at+3]=gain + if index == 4 { 3. } else { 0. };
+        volts[2][at+5]=gain * 0.75;volts[3][at+8]=gain;
     }
     let frame=Frame{sample_rate:1024.,channel_names:(0..4).map(|i|format!("ai{i}")).collect(),volts,
         frame_index:0,start_unix_ns:0,metadata:Default::default()};
@@ -615,7 +883,8 @@ fn isolated_replay_establishes_a_good_pair_rejects_outliers_and_applies_software
     let first=complete.first_hit.unwrap();assert_eq!(first.full_scale_v,1.25);assert_eq!(first.trigger_level_v,0.35);
     assert!(!first.hardware_reconfigured);assert_eq!(complete.session.ai_channels[0].full_scale,1.25);
     let measure=complete.measurement.unwrap();
-    for value in &measure.frf[1]{assert!((value.norm()-2.).abs()<1e-10);}
+    for value in &measure.frf[1]{assert!((value.norm()-3.).abs()<1e-10);}
+    for value in &measure.frf[3]{assert!((value.norm()-2.).abs()<1e-10);}
     let raw=complete.frame.unwrap();assert_eq!(raw.volts[0].iter().copied().fold(0.,f64::max),1.);
     let frame_end = raw.metadata["sample_start_index"].as_u64().unwrap() + raw.volts[0].len() as u64;
     assert!((frame_end..=4608).contains(&complete.samples));
@@ -631,6 +900,7 @@ fn replay_recording_keeps_single_sample_tail_and_never_averages_a_partial_frame(
     let runtime=runtime();start(&runtime,session,"replay",Some(&source),Mode::Record,Some(recorded.clone()));
     let done=wait(&runtime,|s|!s.busy&&!s.running&&s.samples==65);
     assert_eq!(done.frame.unwrap().volts[0].len(),16);assert_eq!(done.average_count,0);
+    assert_eq!(done.time[0], volts[0][48..64]);
     let report = done.acquisition_quality.unwrap();
     assert_eq!(report.backend, "replay");
     assert_eq!(report.frames, 3);
@@ -707,7 +977,9 @@ fn replay_dc_removal_keeps_raw_recording_and_never_filters_a_saved_capture_twice
     assert!((channel.mean_v.unwrap() - raw_mean).abs() < 1e-12);
     let processed = channel.processed_voltage.as_ref().unwrap();
     assert_eq!(processed.samples, 65);
-    assert_eq!(processed.last_frame_mean_v, done.time[0][63]);
+    assert_eq!(done.time[0], capture.volts[0]);
+    // The quality report still includes the final sample, outside the complete preview frame.
+    assert!((processed.last_frame_mean_v - 0.17626075635141158).abs() < 1e-10);
     assert!((processed.mean_v - raw_mean).abs() > 0.1);
 
     let reread = vna_formats::recording::RecordingReader::open(&recorded).unwrap().read(65).unwrap().unwrap();
@@ -819,6 +1091,22 @@ fn acquisition_defaults_are_backend_specific_and_preserve_existing_measurements(
 }
 
 #[test]
+fn multichannel_vna_measurement_retains_the_first_four_acquisition_settings() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dsa/vna/sample.vna");
+    let runtime = Runtime::start(Product::Test);
+    runtime.request(Request::Load { path: source.clone() });
+    let loaded = wait(&runtime, |snapshot| snapshot.source_path.as_ref() == Some(&source) && !snapshot.busy);
+    assert!(loaded.error.is_none(), "{:?}", loaded.error);
+    assert_eq!(loaded.dataset.as_ref().unwrap().channel_names.len(), 8);
+    let config = loaded.test_measurement_configuration.unwrap();
+    assert_eq!(config.acquisition.sample_rate, 12800.);
+    assert_eq!(config.acquisition.bandwidth_hz, 5000.);
+    assert_eq!(config.acquisition.frame_size, 512);
+    assert_eq!(config.ai_channels.iter().map(|channel| (channel.full_scale, channel.coupling.as_str(), channel.enabled))
+        .collect::<Vec<_>>(), [(0.625, "dc", true), (2.5, "ac", true), (2.5, "ac", true), (0.625, "ac", true)]);
+}
+
+#[test]
 fn legacy_default_files_restore_supported_settings_without_loading_a_measurement() {
     let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dsa/vna");
     let source = sources.join("default.vna");
@@ -858,4 +1146,65 @@ fn legacy_default_files_restore_supported_settings_without_loading_a_measurement
     let failed = wait(&run, |view| !view.busy && view.error.is_some());
     assert!(std::sync::Arc::ptr_eq(&configuration, failed.restored_acquisition_default.as_ref().unwrap()));
     assert_eq!(failed.backend, "simulated");
+}
+
+#[test]
+fn ni_unqualified_ao_and_missing_device_errors_recover_cleanly_in_isolated_host() {
+    let run = runtime();
+    let wait_any = |predicate: &dyn Fn(&Snapshot) -> bool| -> Snapshot {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = run.snapshot();
+            if predicate(&state) {
+                return state;
+            }
+            assert!(Instant::now() < deadline, "timeout: {} {:?}", state.status, state.error);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // 1. Unqualified NI AO excitation must be rejected without wedging the host.
+    let mut ao_session = SessionConfig::default();
+    ao_session.acquisition.excitation.enabled = true;
+    run.request(Request::Start {
+        session: ao_session,
+        backend: "ni".into(),
+        device: Some("DevDoesNotExist".into()),
+        profile: None,
+        mode: Mode::Instant,
+        record_directory: None,
+    });
+    let ao_failed = wait_any(&|s| !s.running && !s.busy && s.error.is_some());
+    let ao_msg = ao_failed.error.as_deref().unwrap().to_string();
+    assert!(
+        ao_msg.contains("NI AO") || ao_msg.contains("nicaiu"),
+        "unexpected NI AO error: {ao_msg}"
+    );
+    assert!(!ao_failed.hardware_stop_uncertain);
+
+    // 2. Recover cleanly to simulated capture (clears previous error) and stop within 500 ms.
+    let mut sim = SessionConfig::default();
+    sim.acquisition.sample_rate = 2560.0;
+    sim.acquisition.frame_size = 128;
+    start(&run, sim.clone(), "simulated", None, Mode::Instant, None);
+    let running = wait_any(&|s| s.running && s.samples >= 128 && s.error.is_none());
+    assert!(running.error.is_none());
+    stop(&run);
+
+    // 3. Nonexistent NI device fails cleanly without uncertain stop state, then recovers again.
+    run.request(Request::Start {
+        session: SessionConfig::default(),
+        backend: "ni".into(),
+        device: Some("DevDoesNotExist".into()),
+        profile: None,
+        mode: Mode::Instant,
+        record_directory: None,
+    });
+    let missing_failed = wait_any(&|s| !s.running && !s.busy && s.error.is_some());
+    assert!(!missing_failed.hardware_stop_uncertain);
+
+    start(&run, sim, "simulated", None, Mode::Instant, None);
+    let recovered = wait_any(&|s| s.running && s.samples >= 128 && s.error.is_none());
+    assert!(recovered.error.is_none());
+    stop(&run);
 }

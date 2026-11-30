@@ -556,17 +556,36 @@ impl ModalViewState {
         let paths = self.file_paths();
         let names: Vec<_> = paths.iter().map(|path| key(path)).collect();
         theme::white_list_frame(p).show(ui, |ui| {
+            let height = ui.available_height().clamp(48., 112.);
             egui::ScrollArea::vertical()
                 .id_source("modal_files")
-                .max_height(112.)
-                .min_scrolled_height(72.)
+                .max_height(height)
+                .min_scrolled_height(height.min(72.))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let row_h = ui.spacing().interact_size.y.max(20.0);
+                    let row_w = ui.available_width().max(60.0);
                     for (index, path) in paths.iter().enumerate() {
                         let selected = self.sources.selection.selected().contains(&names[index]);
-                        let row = ui
-                            .selectable_label(selected, file_name(path))
-                            .on_hover_text(path);
+                        let (rect, row) = ui.allocate_exact_size(egui::vec2(row_w, row_h), egui::Sense::click());
+                        let visuals = ui.style().interact_selectable(&row, selected);
+                        if selected || row.hovered() {
+                            ui.painter().rect(rect, visuals.rounding, visuals.weak_bg_fill, visuals.bg_stroke);
+                        } else if index % 2 != 0 {
+                            ui.painter().rect_filled(rect, 0.0, p.panel_bg.gamma_multiply(0.65));
+                        }
+                        if index + 1 < paths.len() {
+                            ui.painter().hline(rect.x_range(), rect.bottom(), egui::Stroke::new(0.75, p.subtle_border));
+                        }
+                        ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).text(
+                            rect.left_center() + egui::vec2(6.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            file_name(path),
+                            egui::TextStyle::Body.resolve(ui.style()),
+                            visuals.text_color(),
+                        );
+                        let row = row.on_hover_text(path);
                         if row.clicked() {
                             let modifiers = ui.input(|input| input.modifiers);
                             self.sources.selection.click(

@@ -34,46 +34,54 @@ impl<T> Default for TargetSelection<T> {
     }
 }
 
-impl<T: Copy + Eq> TargetSelection<T> {
+impl<T: Clone + Eq> TargetSelection<T> {
     pub fn replace(&mut self, selected: Vec<T>) {
-        self.committed = selected.iter().map(|&id| vec![id]).collect();
+        self.committed = selected.iter().cloned().map(|id| vec![id]).collect();
         self.current.clear();
         self.deselect = false;
         self.selected = selected;
     }
 
     pub fn retain(&mut self, available: &[T]) {
+        self.retain_where(|id| available.contains(id));
+    }
+
+    pub fn retain_where(&mut self, keep: impl Fn(&T) -> bool) {
         for range in &mut self.committed {
-            range.retain(|id| available.contains(id));
+            range.retain(&keep);
         }
         self.committed.retain(|range| !range.is_empty());
         for range in &mut self.current {
-            range.retain(|id| available.contains(id));
+            range.retain(&keep);
         }
         self.current.retain(|range| !range.is_empty());
-        self.selected.retain(|id| available.contains(id));
-        if self.anchor.is_some_and(|id| !available.contains(&id)) {
+        self.selected.retain(&keep);
+        if self.anchor.as_ref().is_some_and(|id| !keep(id)) {
             self.anchor = None;
         }
-        if self.current_id.is_some_and(|id| !available.contains(&id)) {
+        if self.current_id.as_ref().is_some_and(|id| !keep(id)) {
             self.current_id = None;
         }
     }
 
     pub fn click(&mut self, ordered: &[T], index: usize, control: bool, shift: bool) -> bool {
-        let id = ordered[index];
-        self.current_id = Some(id);
+        let id = ordered[index].clone();
+        self.current_id = Some(id.clone());
         if shift {
             let anchor = self
                 .anchor
-                .and_then(|id| ordered.iter().position(|row| *row == id))
+                .as_ref()
+                .and_then(|id| ordered.iter().position(|row| row == id))
                 .unwrap_or(0);
             // The original list collects the anchor-side range first and
             // the clicked-side range second, including for upward selection.
             self.current = if anchor < index {
                 vec![ordered[anchor..index].to_vec(), vec![id]]
             } else if anchor > index {
-                vec![vec![ordered[anchor]], ordered[index..anchor].to_vec()]
+                vec![
+                    vec![ordered[anchor].clone()],
+                    ordered[index..anchor].to_vec(),
+                ]
             } else {
                 vec![vec![id]]
             };
@@ -81,7 +89,7 @@ impl<T: Copy + Eq> TargetSelection<T> {
         } else {
             let deselect = control && self.selected.contains(&id);
             self.committed = if control { self.merged() } else { Vec::new() };
-            self.current = vec![vec![id]];
+            self.current = vec![vec![id.clone()]];
             self.deselect = deselect;
             self.anchor = Some(id);
         }
@@ -89,15 +97,49 @@ impl<T: Copy + Eq> TargetSelection<T> {
     }
 
     pub fn current_index(&self, ordered: &[T]) -> Option<usize> {
-        let id = self.current_id?;
-        ordered.iter().position(|row| *row == id)
+        let id = self.current_id()?;
+        ordered.iter().position(|row| row == id)
+    }
+
+    pub fn current_id(&self) -> Option<&T> {
+        self.current_id.as_ref()
+    }
+
+    pub fn remove_selected(&mut self, ordered: &mut Vec<T>) -> usize {
+        let count = self.selected.len();
+        if count == 0 {
+            return 0;
+        }
+        let replacement = self
+            .current_index(ordered)
+            .filter(|&index| self.selected.contains(&ordered[index]))
+            .and_then(|index| {
+                // QListWidget falls back to the closest preceding surviving row, then the next.
+                ordered[..index]
+                    .iter()
+                    .rev()
+                    .chain(&ordered[index + 1..])
+                    .find(|id| !self.selected.contains(id))
+                    .cloned()
+            });
+        ordered.retain(|id| !self.selected.contains(id));
+        self.retain(ordered);
+        if let Some(id) = replacement {
+            self.focus_row(id);
+        }
+        count
     }
 
     pub fn focus(&mut self, ordered: &[T]) {
         if self.current_index(ordered).is_none() {
-            self.current_id = ordered.first().copied();
-            self.anchor = self.current_id;
+            self.current_id = ordered.first().cloned();
+            self.anchor.clone_from(&self.current_id);
         }
+    }
+
+    pub fn focus_row(&mut self, id: T) {
+        self.current_id = Some(id.clone());
+        self.anchor = Some(id);
     }
 
     pub fn key(
@@ -124,8 +166,8 @@ impl<T: Copy + Eq> TargetSelection<T> {
                 return self.click(ordered, index, true, false);
             }
             TargetKey::Space => {
-                let id = ordered[index];
-                self.anchor = Some(id);
+                let id = ordered[index].clone();
+                self.anchor = Some(id.clone());
                 if self.selected.contains(&id) {
                     return false;
                 }
@@ -146,8 +188,7 @@ impl<T: Copy + Eq> TargetSelection<T> {
             return false;
         }
         if control {
-            self.current_id = Some(ordered[next]);
-            self.anchor = self.current_id;
+            self.focus_row(ordered[next].clone());
             return false;
         }
         self.click(ordered, next, false, shift)

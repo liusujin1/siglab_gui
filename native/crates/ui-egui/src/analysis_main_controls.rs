@@ -31,3 +31,13 @@ pub fn spectral_y_label(trace: TraceKind) -> Option<&'static str> {
         _ => None,
     }
 }
+
+pub fn time_y_label(unit: &str) -> Option<&'static str> {
+    match unit {
+        "m/s^2" => Some("Acceleration (m/s^2)"),
+        "um/s" => Some("Velocity (um/s)"),
+        "um" => Some("Displacement (um)"),
+        "N" => Some("Force (N)"),
+        _ => None,
+    }
+}

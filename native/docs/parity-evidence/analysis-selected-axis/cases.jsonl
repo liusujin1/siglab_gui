@@ -1,0 +1,10 @@
+{"fn": "selected_axis_range", "args": [960, 600, "empty_time"], "ok": "0.000000000,1.000000000"}
+{"fn": "selected_axis_range", "args": [960, 600, "time_x"], "ok": "-0.001596875,0.041518750"}
+{"fn": "selected_axis_range", "args": [960, 600, "psd_x"], "ok": "1.305898809,3.791011204"}
+{"fn": "selected_axis_range", "args": [960, 600, "coherence_y"], "ok": "0.000000000,1.000000000"}
+{"fn": "selected_axis_range", "args": [960, 600, "coherence_fit_y"], "ok": "0.958829865,1.003051176"}
+{"fn": "selected_axis_range", "args": [1366, 768, "empty_time"], "ok": "0.000000000,1.000000000"}
+{"fn": "selected_axis_range", "args": [1366, 768, "time_x"], "ok": "-0.001596875,0.041518750"}
+{"fn": "selected_axis_range", "args": [1366, 768, "psd_x"], "ok": "1.305898809,3.791011204"}
+{"fn": "selected_axis_range", "args": [1366, 768, "coherence_y"], "ok": "0.000000000,1.000000000"}
+{"fn": "selected_axis_range", "args": [1366, 768, "coherence_fit_y"], "ok": "0.958829865,1.003051176"}

@@ -8,7 +8,7 @@ pub(super) fn x_tick(value: f64, spacing: f64) -> String {
     format!("{value:.places$}")
 }
 
-pub(super) fn y_tick(value: f64) -> String {
+pub(crate) fn y_tick(value: f64) -> String {
     if !value.is_finite() {
         return String::new();
     }
@@ -28,7 +28,7 @@ pub(super) fn y_tick(value: f64) -> String {
     text
 }
 
-pub(super) fn log_tick(coordinate: f64) -> String {
+pub(crate) fn log_tick(coordinate: f64) -> String {
     let value = 10_f64.powf(coordinate);
     let exponent = value.log10();
     if !exponent.is_finite() || (exponent - exponent.round()).abs() >= 1e-6 {
@@ -41,4 +41,38 @@ pub(super) fn log_tick(coordinate: f64) -> String {
     } else {
         format_significant(value, if value >= 1. { 6 } else { 3 })
     }
+}
+
+pub(crate) fn log_y_tick(coordinate: f64) -> String {
+    let value = 10_f64.powf(coordinate);
+    let exponent = value.log10();
+    if !exponent.is_finite() || (exponent - exponent.round()).abs() >= 1e-6 {
+        return String::new();
+    }
+    let exp = exponent.round() as i32;
+    if !(-3..=3).contains(&exp) {
+        return format!("10{}", superscript_i32(exp));
+    }
+    format_significant(value, if value >= 1. { 6 } else { 3 })
+}
+
+fn superscript_i32(value: i32) -> String {
+    value
+        .to_string()
+        .chars()
+        .map(|ch| match ch {
+            '-' => '⁻',
+            '0' => '⁰',
+            '1' => '¹',
+            '2' => '²',
+            '3' => '³',
+            '4' => '⁴',
+            '5' => '⁵',
+            '6' => '⁶',
+            '7' => '⁷',
+            '8' => '⁸',
+            '9' => '⁹',
+            other => other,
+        })
+        .collect()
 }

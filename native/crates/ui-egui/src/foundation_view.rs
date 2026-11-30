@@ -39,7 +39,8 @@ impl Channels {
     }
 
     fn edit(&mut self, ui: &mut egui::Ui, id: &'static str, width: f32) -> egui::Response {
-        let response = ui.add(
+        let response = ui.add_sized(
+            [width, ui.spacing().interact_size.y],
             egui::TextEdit::singleline(&mut self.text)
                 .id(egui::Id::new(id))
                 .desired_width(width),
@@ -77,7 +78,6 @@ pub struct State {
     requested_at_revision: Option<u64>,
     redraw_pending: bool,
     suppress_redraw: bool,
-    dark: Option<bool>,
 }
 
 impl Default for State {
@@ -101,7 +101,6 @@ impl Default for State {
             requested_at_revision: None,
             redraw_pending: false,
             suppress_redraw: false,
-            dark: None,
         }
     }
 }
@@ -194,6 +193,12 @@ impl State {
         self.suppress_redraw = false;
     }
 
+    pub(crate) fn request_background_redraw(&mut self) {
+        if !self.suppress_redraw {
+            self.redraw_pending = true;
+        }
+    }
+
     pub fn clear_plots(&mut self) {
         self.redraw_pending = false;
         self.suppress_redraw = true;
@@ -222,11 +227,6 @@ impl State {
         hold: bool,
         toast: &mut Option<String>,
     ) {
-        if self.dark.replace(p.dark).is_some_and(|before| before != p.dark) {
-            for plot in &mut self.plots {
-                plot.retheme_foundation(p.dark);
-            }
-        }
         let key = (report.map(Arc::downgrade), self.levels, sources);
         if !self.redraw_pending && self
             .presented
@@ -265,7 +265,9 @@ impl State {
         }
     }
 
-    fn request_update(&mut self, snapshot: &Snapshot, runtime: &Runtime, selection: &Selection) -> bool {
+    fn request_update(
+        &mut self, snapshot: &Snapshot, runtime: &Runtime, selection: &Selection, background: bool,
+    ) -> bool {
         let sources = [&selection.vibration_source, &selection.stiffness_source];
         let current = sources.map(|source| SourceVersion::read(snapshot, source.as_ref()));
         let sources_changed = self
@@ -281,7 +283,8 @@ impl State {
         let submit = (self.requested.as_ref() != Some(selection) || sources_changed)
             && sources.into_iter().any(Option::is_some);
         if submit {
-            runtime.request(Request::Foundation(selection.clone()));
+            let request = if background { Request::BackgroundFoundation } else { Request::Foundation };
+            runtime.request(request(selection.clone()));
         }
         self.requested = Some(selection.clone());
         self.source_versions = current;
@@ -291,6 +294,7 @@ impl State {
     fn sync_plots(
         &mut self, snapshot: &Snapshot, runtime: &Runtime, p: Palette,
         hold: bool, toast: &mut Option<String>, selection: &Selection, sources: [bool; 2],
+        background: bool,
     ) {
         if snapshot.busy || self.requested_at_revision == Some(snapshot.revision) {
             return;
@@ -299,13 +303,13 @@ impl State {
         if self.suppress_redraw {
             return;
         }
-        if self.request_update(snapshot, runtime, selection) {
+        if self.request_update(snapshot, runtime, selection, background) {
             self.requested_at_revision = Some(snapshot.revision);
             return;
         }
         let active = selection.vibration_source.is_some() || selection.stiffness_source.is_some();
         let report = snapshot.foundation_report.as_ref().filter(|report| &report.selection == selection && active);
-        if finished && snapshot.error.is_some() {
+        if finished && report.is_none() && snapshot.error.is_some() {
             self.redraw_pending = false;
             return;
         }
@@ -327,7 +331,7 @@ impl State {
         let vibration = selected_source(&vibration, &self.vibration);
         let stiffness = selected_source(&stiffness, &self.stiffness);
         self.sync_plots(snapshot, runtime, p, hold, toast, &self.selection(vibration, stiffness),
-            [vibration.is_some(), stiffness.is_some()]);
+            [vibration.is_some(), stiffness.is_some()], true);
     }
 
     pub fn render_detached(&mut self, ctx: &egui::Context, p: Palette, toast: &mut Option<String>) {
@@ -343,11 +347,7 @@ impl State {
         for ((slot, _, _, _), plot) in PLOTS.into_iter().zip(&mut self.plots) {
             match target {
                 Panel(id) if id == plot.id => {
-                    if plot.foundation_has_data() {
-                        plot.export_csv(&Snapshot::default(), slot, &[], dark, status);
-                    } else {
-                        *status = Some("当前图窗没有可导出的可见曲线".into());
-                    }
+                    plot.export_analysis_csv(&Snapshot::default(), slot, &[], dark, status);
                     return true;
                 }
                 Detached(viewport) if plot.export_detached_analysis(viewport, slot, dark, status) => return true,
@@ -485,12 +485,17 @@ pub fn render(
     state.select_defaults(&vibration, &stiffness);
     let previous_sources = [state.vibration.clone(), state.stiffness.clone()];
     let previous_channels = [state.vibration_channels.committed.clone(), state.responses.committed.clone()];
-    let combo_width = (ui.available_width() - 215.).clamp(90., 260.);
+    let width = ui.available_width();
+    let channel_width = if width >= 660. { 84. } else { 62. };
+    let combo_width = (width - 2. * 64. - channel_width - 34.).clamp(90., 260.);
+    let label_width = ((width - combo_width - channel_width - 34.) * 0.5).max(62.);
     ui.add_enabled_ui(!snapshot.busy, |ui| {
         egui::Grid::new("foundation-files")
+            .min_col_width(0.)
             .spacing([6., 4.])
             .show(ui, |ui| {
-                ui.label("振动文件");
+                let row_height = ui.spacing().interact_size.y;
+                ui.add_sized([label_width, row_height], egui::Label::new("振动文件"));
                 if choose_source(
                     ui,
                     "foundation-vibration-file",
@@ -505,14 +510,14 @@ pub fn render(
                         state.default_vibration_channels(source);
                     }
                 }
-                ui.label("振动通道");
+                ui.add_sized([label_width, row_height], egui::Label::new("振动通道"));
                 state
                     .vibration_channels
-                    .edit(ui, "foundation-vibration-channels", 68.)
+                    .edit(ui, "foundation-vibration-channels", channel_width)
                     .on_hover_text("振动响应通道，使用逗号或分号分隔");
                 ui.end_row();
 
-                ui.label("动刚度文件");
+                ui.add_sized([label_width, row_height], egui::Label::new("动刚度文件"));
                 if choose_source(
                     ui,
                     "foundation-stiffness-file",
@@ -522,10 +527,10 @@ pub fn render(
                 ) {
                     state.restored_reference = None;
                 }
-                ui.label("响应通道");
+                ui.add_sized([label_width, row_height], egui::Label::new("响应通道"));
                 state
                     .responses
-                    .edit(ui, "foundation-response-channels", 50.)
+                    .edit(ui, "foundation-response-channels", if width >= 660. { 64. } else { 50. })
                     .on_hover_text("默认以通道 1 为参考；多个响应通道可用逗号或分号分隔");
                 ui.end_row();
             });
@@ -552,38 +557,46 @@ pub fn render(
         .find(|source| Some(&source.key) == state.stiffness.as_ref());
     let selection = state.selection(vibration, stiffness);
     state.sync_plots(snapshot, runtime, p, hold, toast, &selection,
-        [vibration.is_some(), stiffness.is_some()]);
+        [vibration.is_some(), stiffness.is_some()], false);
     let active = selection.vibration_source.is_some() || selection.stiffness_source.is_some();
     let report = snapshot.foundation_report.as_ref().filter(|_| active);
     if let Some(report) = report {
         if selection != report.selection {
             ui.colored_label(p.warning, "显示上一次计算结果");
         }
-        for warning in &report.warnings {
-            ui.colored_label(p.warning, warning);
-        }
     }
-    let plot_height = ((ui.available_height() - 100.) / 3.).clamp(82., 290.);
-    let empty = Snapshot::default();
-    for ((slot, _, _, _), plot) in PLOTS.into_iter().zip(&mut state.plots) {
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let ready = plot.foundation_has_data();
-                if ui
-                    .add_enabled(ready, egui::Button::new("导出数据"))
-                    .clicked()
-                {
-                    plot.choose_for_analysis();
-                    plot.export_csv(&empty, slot, &[], p.dark, toast);
-                }
-                if ui.add_enabled(ready, egui::Button::new("图窗")).clicked() {
-                    plot.choose_for_analysis();
-                    plot.open_workspace_window(p.dark);
-                }
+    ui.scope(|ui| {
+        let spacing = 4.;
+        ui.spacing_mut().item_spacing.y = spacing;
+        let empty = Snapshot::default();
+        let mut plot_height = None;
+        for ((slot, _, _, _), plot) in PLOTS.into_iter().zip(&mut state.plots) {
+            let row_start = ui.next_widget_position().y;
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ready = plot.foundation_has_data();
+                    if ui.button("导出数据").clicked() {
+                        plot.choose_for_analysis();
+                        plot.export_analysis_csv(&empty, slot, &[], p.dark, toast);
+                    }
+                    if ui.button("图窗").clicked() {
+                        if ready {
+                            plot.open_workspace_window(p.dark);
+                        } else {
+                            plot.choose_for_analysis();
+                            *toast = Some("Current plot is empty".into());
+                        }
+                    }
+                });
             });
-        });
-        plot.render_workspace_plot(ui, p, plot_height, toast);
-    }
+            let height = *plot_height.get_or_insert_with(|| {
+                let row_height = ui.next_widget_position().y - row_start;
+                let count = PLOTS.len() as f32;
+                ((ui.available_height() - (count - 1.0) * (row_height + spacing)) / count).max(70.0)
+            });
+            plot.render_workspace_plot(ui, p, height, toast, false);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -858,6 +871,7 @@ mod tests {
         let latest = wait(&|view| {
             view.foundation_report.as_ref().is_some_and(|report| report.selection.response_channels == [1])
         });
+        state.request_background_redraw();
         paint(&mut state, &latest, true, vec![]);
         assert!(state.plots.iter().all(|plot| !plot.foundation_has_data()));
         state.request_redraw();

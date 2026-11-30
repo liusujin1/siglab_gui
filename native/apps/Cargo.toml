@@ -6,23 +6,27 @@ rust-version.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "PythonVNATest"
+name = "VNATest"
 path = "src/test.rs"
 
 [[bin]]
 name = "VIanalysis"
 path = "src/analysis.rs"
 
+[[bin]]
+name = "VNAUpdater"
+path = "src/updater.rs"
+
 [dependencies]
 vna-core.workspace = true
 vna-formats.workspace = true
 vna-daq.workspace = true
-vna-ui.workspace = true
-vna-ui-egui.workspace = true
+vna-ui = { path = "../crates/ui", features = ["legacy-win32-ui"] }
 serde_json.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
+vna-app-runtime = { path = "../crates/app-runtime" }
 tempfile = "=3.10.1"
 num-complex.workspace = true
 csv.workspace = true

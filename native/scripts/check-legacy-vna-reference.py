@@ -29,11 +29,10 @@ def read_egui_plots(executable, source, directory, top_trace):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--checker", required=True, type=Path)
-    parser.add_argument("--test-app", type=Path)
     parser.add_argument("--egui-test-app", type=Path)
+    parser.add_argument("--test-app", type=Path, help="Alias for the PythonVNATest egui executable")
     args = parser.parse_args()
-    if args.egui_test_app and not args.test_app:
-        parser.error("--egui-test-app requires --test-app for comparison with Win32")
+    test_app = args.egui_test_app or args.test_app
     checks = 0
     egui_checks = 0
     with tempfile.TemporaryDirectory(prefix="native-legacy-vna-") as temporary:
@@ -148,7 +147,7 @@ def main():
                         np.testing.assert_allclose(data["x"], (np.arange(raw.size) - center) / rate)
                         np.testing.assert_allclose(data["y"], raw * scale, rtol=1e-6, atol=1e-10)
                         checks += 1
-        if args.test_app:
+        if test_app:
             for value_index, mode, log_axes in [(6, "phase", [True, False]), (8, "nyquist", [False, False])]:
                 variables["xplot_s1"] = np.array([
                     {"ypu1sel": 3, "ypu2sel": value_index, "xpu1sel": 2, "xpu2sel": 3, "xcref": 1,
@@ -162,30 +161,14 @@ def main():
                 variables["xplot_axes"] = axes
                 render_fixture = directory / f"legacy-{mode}.vna"
                 savemat(render_fixture, variables, appendmat=False)
-                subprocess.run([str(args.test_app.resolve()), "--open", str(render_fixture), "--report",
-                                str(output), "--size", "960x600", "--smoke-ms", "2200", "--no-dialog"],
-                               check=True, timeout=20)
-                result = json.loads(output.read_text(encoding="utf-8"))
-                assert result["error"] is None and result["frames_painted"] >= 1 and result["main_layout_fits"]
-                assert result["single_plot"] and result["top_trace"] == "frf" and result["top_value_mode"] == mode
-                assert result["top_log_axes"] == log_axes
-                assert result["top_x_unit"] == ("rpm" if mode == "phase" else "native")
-                np.testing.assert_allclose(result["top_x_range"], [10., 100.] if mode == "phase" else [-2., 4.])
-                np.testing.assert_allclose(result["top_y_range"], [-60., 60.] if mode == "phase" else [-3., 3.])
-                assert result["plot_history_counts"][0] == [1, 1]
-                assert result["top_measured_vna_curves"] == 1
-                assert result["bottom_trace"] == "autospectrum" and result["bottom_value_mode"] == "power"
-                assert result["bottom_legacy_window_correction"] is True
-                checks += 1
-                if args.egui_test_app:
-                    top, bottom = read_egui_plots(args.egui_test_app, render_fixture, directory, "frf")
-                    assert top["value_mode"] == mode and top["log_axes"] == log_axes
-                    assert top["x_unit"] == ("rpm" if mode == "phase" else "native")
-                    for actual, axis in zip(top["ranges"], ("top_x_range", "top_y_range")):
-                        np.testing.assert_allclose(actual, result[axis], rtol=1e-6, atol=1e-10)
-                    assert top["history_counts"] == [1, 1] and len(top["series_points"]) == 1
-                    assert bottom["value_mode"] == "power" and bottom["window_correction"] is True
-                    egui_checks += 1
+                top, bottom = read_egui_plots(test_app, render_fixture, directory, "frf")
+                assert top["value_mode"] == mode and top["log_axes"] == log_axes
+                assert top["x_unit"] == ("rpm" if mode == "phase" else "native")
+                expected_ranges = [[10., 100.], [-60., 60.]] if mode == "phase" else [[-2., 4.], [-3., 3.]]
+                np.testing.assert_allclose(top["ranges"], expected_ranges, rtol=1e-6, atol=1e-10)
+                assert top["history_counts"] == [1, 1] and len(top["series_points"]) == 1
+                assert bottom["value_mode"] == "power" and bottom["window_correction"] is True
+                egui_checks += 1
             for trace, trace_index, reference, response, expected_curves in [
                 ("auto_correlation", 6, 1, 2, 1),
                 ("cross_correlation", 7, 1, 2, 1),
@@ -203,26 +186,14 @@ def main():
                 variables["xplot_axes"] = axes
                 render_fixture = directory / f"archive-{trace}-{reference}.vna"
                 savemat(render_fixture, variables, appendmat=False)
-                subprocess.run([str(args.test_app.resolve()), "--open", str(render_fixture), "--report",
-                                str(output), "--size", "960x600", "--smoke-ms", "1600", "--no-dialog"],
-                               check=True, timeout=20)
-                result = json.loads(output.read_text(encoding="utf-8"))
-                assert result["error"] is None and result["main_layout_fits"] and result["top_trace"] == trace
-                assert result["top_value_mode"] == "mag" and result["vna_archive_display"][0] is True
-                assert result["top_x_unit"] == "milliseconds"
-                np.testing.assert_allclose(result["top_x_range"], [0. if trace == "impulse_response" else -0.015, 0.015])
-                assert result["top_y_range"] is None
-                assert result["vna_display_references"][0] == expected.series[reference - 1].display_name
-                assert result["top_measured_vna_curves"] == result["top_archive_rendered_curves"] == expected_curves
-                checks += 1
-                if args.egui_test_app:
-                    top, _ = read_egui_plots(args.egui_test_app, render_fixture, directory, trace)
-                    assert top["value_mode"] == "mag" and top["uses_vna_spectra"]
-                    assert top["x_unit"] == "milliseconds" and top["ranges"][1] is None
-                    np.testing.assert_allclose(top["ranges"][0], result["top_x_range"], rtol=1e-6, atol=1e-10)
-                    assert top["vna_reference"] == expected.series[reference - 1].display_name
-                    assert len(top["series_points"]) == expected_curves
-                    egui_checks += 1
+                top, _ = read_egui_plots(test_app, render_fixture, directory, trace)
+                assert top["value_mode"] == "mag" and top["uses_vna_spectra"]
+                assert top["x_unit"] == "milliseconds" and top["ranges"][1] is None
+                start = 0. if trace == "impulse_response" else -0.015
+                np.testing.assert_allclose(top["ranges"][0], [start, 0.015], rtol=1e-6, atol=1e-10)
+                assert top["vna_reference"] == expected.series[reference - 1].display_name
+                assert len(top["series_points"]) == expected_curves
+                egui_checks += 1
         frame = directory / "frame.json"
         session = directory / "session.json"
         profile = directory / "display.json"
@@ -264,7 +235,7 @@ def main():
         result = json.loads(output.read_text(encoding="utf-8"))
         assert result["dataset"]["metadata"]["legacy_display"] == display
         checks += 1
-        if args.test_app:
+        if test_app:
             variables["xplot_s1"] = np.array([
                 {"ypu1sel": 1, "ypu2sel": 1, "xpu1sel": 3, "xpu2sel": 1,
                  "plot_mode": 1, "ylcb": [0, 1, 0, 0, 0, 0, 0, 0]},
@@ -273,18 +244,11 @@ def main():
             variables["xplot_axes"] = np.full((10, 5), -1.0)
             xy_file = directory / "legacy-xy.vna"
             savemat(xy_file, variables, appendmat=False)
-            subprocess.run([str(args.test_app.resolve()), "--open", str(xy_file), "--report", str(output),
-                            "--size", "960x600", "--smoke-ms", "2200", "--no-dialog"], check=True, timeout=20)
-            result = json.loads(output.read_text(encoding="utf-8"))
             reference, response = expected.series[:2]
-            assert result["error"] is None and result["main_layout_fits"] and result["top_trace"] == "xy"
-            assert result["top_xy_channel"] == reference.display_name and result["top_xy_x_mode"] == "mag"
-            assert result["top_xy_points"] == len(expected.channels[reference.channel_key])
-            np.testing.assert_allclose(result["top_xy_preview"], [
+            xy_expected = [
                 np.abs(expected.channels[reference.channel_key][:4] * reference.scale),
                 expected.channels[response.channel_key][:4] * response.scale,
-            ], rtol=1e-6, atol=1e-10)
-            checks += 1
+            ]
             variables["xplot_s1"] = np.array([
                 {"ypu1sel": 9, "ypu2sel": 3, "xpu1sel": 4, "xpu2sel": 2, "yapcor": 2,
                  "plot_mode": 1, "ylcb": [0, 1, 0, 0, 0, 0, 0, 0]},
@@ -295,19 +259,22 @@ def main():
             variables["SLm"]["wincor"] = 0.36
             fft_plane = directory / "legacy-fft-plane.vna"
             savemat(fft_plane, variables, appendmat=False)
-            subprocess.run([str(args.test_app.resolve()), "--open", str(fft_plane), "--report", str(output),
-                            "--size", "960x600", "--smoke-ms", "2200", "--no-dialog"], check=True, timeout=20)
-            result = json.loads(output.read_text(encoding="utf-8"))
-            assert result["error"] is None and result["main_layout_fits"] and result["top_trace"] == "fft"
-            assert result["top_xy_channel"] == response.display_name and result["top_xy_x_mode"] == "imag"
-            assert result["top_x_unit"] == "native" and result["top_measured_vna_curves"] == 1
             raw = loadmat(fft_plane, struct_as_record=False)["SLm"][0, 0].scmeas[0, 1].fft.ravel()
-            assert result["top_xy_points"] == raw.size
             si_imag = raw[:4].imag * response.scale * 9.80665
-            np.testing.assert_allclose(result["top_xy_preview"], [
-                si_imag,
-                si_imag * np.sqrt(0.36) * 2.5,
-            ], rtol=1e-6, atol=1e-10)
+            fft_expected = [si_imag, si_imag * np.sqrt(0.36) * 2.5]
+            cases = (
+                (xy_file, "xy", reference.display_name, "mag",
+                 len(expected.channels[reference.channel_key]), xy_expected),
+                (fft_plane, "fft", response.display_name, "imag", raw.size, fft_expected),
+            )
+            for source, trace, channel, mode, points, expected_plane in cases:
+                panel, _ = read_egui_plots(test_app, source, directory, trace)
+                assert panel["x_channel"] == channel and panel["plane_x_mode"] == mode
+                assert panel["series_points"] == [points]
+                if trace == "fft":
+                    assert panel["x_unit"] == "native"
+                np.testing.assert_allclose(panel["plane_preview"], expected_plane, rtol=1e-6, atol=1e-10)
+                egui_checks += 1
             xy_export = directory / "fft-plane-resaved.vna"
             subprocess.run([str(args.checker.resolve()), "--convert", str(fft_plane),
                             "--output", str(xy_export), "--no-dialog"], check=True, timeout=30)
@@ -317,25 +284,8 @@ def main():
             assert int(panel.xpu1sel.item()) == 4 and active[int(panel.xpu2sel.item()) - 1] == 2
             assert int(panel.yapcor.item()) == 2
             checks += 1
-            if args.egui_test_app:
-                xy_expected = [
-                    np.abs(expected.channels[reference.channel_key][:4] * reference.scale),
-                    expected.channels[response.channel_key][:4] * response.scale,
-                ]
-                fft_expected = [si_imag, si_imag * np.sqrt(0.36) * 2.5]
-                cases = (
-                    (xy_file, "xy", reference.display_name, "mag",
-                     len(expected.channels[reference.channel_key]), xy_expected),
-                    (fft_plane, "fft", response.display_name, "imag", raw.size, fft_expected),
-                )
-                for source, trace, channel, mode, points, expected_plane in cases:
-                    panel, _ = read_egui_plots(args.egui_test_app, source, directory, trace)
-                    assert panel["x_channel"] == channel and panel["plane_x_mode"] == mode
-                    assert panel["series_points"] == [points]
-                    np.testing.assert_allclose(panel["plane_preview"], expected_plane, rtol=1e-6, atol=1e-10)
-                    egui_checks += 1
     print(f"{checks} legacy VNA calibration, stored spectra, lag, impulse and XY checks passed.")
-    if args.egui_test_app:
+    if test_app:
         print(f"{egui_checks} egui legacy VNA plot checks passed.")
 
 

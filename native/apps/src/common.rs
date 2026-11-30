@@ -11,7 +11,7 @@ pub fn main(product: vna_ui::Product, launch: fn(vna_ui::Options) -> Result<()>)
         if !std::env::args().any(|a| a == "--daq-host" || a == "--no-dialog") {
             unsafe {
                 let message: Vec<u16> = error.to_string().encode_utf16().chain(Some(0)).collect();
-                let title: Vec<u16> = "PythonVNA Rust Preview".encode_utf16().chain(Some(0)).collect();
+                let title: Vec<u16> = "VNA".encode_utf16().chain(Some(0)).collect();
                 windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(0, message.as_ptr(), title.as_ptr(),
                     windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR);
             }
@@ -31,6 +31,24 @@ fn execute(product: vna_ui::Product, launch: fn(vna_ui::Options) -> Result<()>) 
     if let Some(path) = arg(&args, "--inspect-dasp-channels") {
         let import = vna_formats::dasp::load_channels(&PathBuf::from(path))?;
         return emit(output, &serde_json::to_value(import)?);
+    }
+    if let Some(path) = arg(&args, "--select-update") {
+        let input: serde_json::Value = serde_json::from_reader(std::fs::File::open(path)?)?;
+        let manifest = input.get("manifest").ok_or_else(|| Error::Invalid("Missing manifest".into()))?;
+        let current = input
+            .get("current_version")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(vna_core::NATIVE_VERSION);
+        let manifest_url = input
+            .get("manifest_url")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let allow_full = input
+            .get("allow_full")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let decision = vna_formats::updater::select_update(manifest, current, manifest_url, allow_full)?;
+        return emit(output, &serde_json::to_value(decision)?);
     }
     if let Some(path) = arg(&args, "--write-legacy-vna").or_else(|| arg(&args, "--write-hdf5")) {
         let frame: vna_core::Frame = serde_json::from_reader(std::fs::File::open(path)?)?;
@@ -87,7 +105,8 @@ fn execute(product: vna_ui::Product, launch: fn(vna_ui::Options) -> Result<()>) 
         config.trigger.timeout_seconds=0.5;config.modal.smart_hit_auto_range_enabled=true;
         let mut volts=vec![vec![0.;4608];4];
         for (index,gain) in [8.,2.,2.,8.,2.].into_iter().enumerate(){
-            let at=128+index*768;volts[0][at]=1.;volts[1][at+3]=gain;volts[2][at+5]=3.;volts[3][at+8]=4.;
+            let at=128+index*768;volts[0][at]=1.;volts[1][at+3]=gain + if index == 4 { 3. } else { 0. };
+            volts[2][at+5]=gain * 0.75;volts[3][at+8]=gain;
         }
         let frame=vna_core::Frame{sample_rate:1024.,channel_names:(0..4).map(|i|format!("ai{i}")).collect(),
             volts,frame_index:0,start_unix_ns:0,metadata:[
@@ -360,7 +379,7 @@ fn execute(product: vna_ui::Product, launch: fn(vna_ui::Options) -> Result<()>) 
         return Err(Error::Invalid("--replay-file requires --offline-session".into()));
     }
     let startup_acquisition=arg(&args,"--offline-session").map(|path|->Result<_>{
-        if product!=vna_ui::Product::Test{return Err(Error::Invalid("Offline acquisition startup is available in PythonVNATest".into()));}
+        if product!=vna_ui::Product::Test{return Err(Error::Invalid("Offline acquisition startup is available in VNATest".into()));}
         Ok(vna_ui::StartupAcquisition{session:vna_formats::session::read_session(PathBuf::from(path).as_path())?,
             replay:arg(&args,"--replay-file").map(PathBuf::from)})
     }).transpose()?;

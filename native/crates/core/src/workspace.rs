@@ -7,6 +7,7 @@ use crate::{
 use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 #[path = "workspace_verification.rs"]
 pub mod verification;
@@ -17,7 +18,7 @@ pub mod power_operation;
 const RESULT_PSD_CONTROL: &str = "result_psd_control_points";
 const RESULT_PSD_LABEL: &str = "result_psd_profile_label";
 const MAX_WORKSPACE_CURVES: usize = 1024;
-const MAX_WORKSPACE_POINTS: usize = 16_000_000;
+const MAX_WORKSPACE_POINTS: usize = 32_000_000;
 
 #[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
 #[serde(tag="kind",rename_all="snake_case")]
@@ -219,7 +220,18 @@ impl WorkspaceCurve {
             .and_then(|source| source["data"]["x"].as_array()).map_or(0, Vec::len);
         let coherence = self.provenance.metadata.get(PROFILE_KEY)
             .and_then(|profile| profile["curve"]["x"].as_array()).map_or(0, Vec::len);
-        self.data.axis().len().saturating_add(original).saturating_add(coherence)
+        let recipe_time = self.provenance.metadata.get("recipe_measured_input")
+            .and_then(|input| input["time"]["x"].as_array()).map_or(0, Vec::len);
+        self.data.axis().len().saturating_add(original).saturating_add(coherence).saturating_add(recipe_time)
+    }
+
+    pub fn sample_buffer_bytes(&self) -> usize {
+        use std::mem::size_of_val;
+        let values = match &self.data {
+            CurveData::Real { y, .. } => size_of_val(y.as_slice()),
+            CurveData::Complex { y, .. } => size_of_val(y.as_slice()),
+        };
+        size_of_val(self.data.axis()) + values
     }
 
     pub fn psd_ratio_units(&self) -> Option<(&str, &str)> {
@@ -245,6 +257,10 @@ impl Default for Document{
     fn default()->Self{Self{format:"pythonvna-native-workspace".into(),version:1,title:"工作区".into(),next_id:1,curves:vec![],log_sources:Default::default()}}
 }
 impl Document{
+    pub fn sample_buffer_bytes(&self) -> usize {
+        self.curves.iter().map(WorkspaceCurve::sample_buffer_bytes).sum()
+    }
+
     pub fn validate(&self)->Result<()>{
         if self.format!="pythonvna-native-workspace"||self.version!=1||self.curves.len()>MAX_WORKSPACE_CURVES||self.next_id==0{
             return Err(Error::Invalid("Unsupported or oversized workspace document".into()));
@@ -292,21 +308,22 @@ impl History {
 
 #[derive(Clone)]
 pub struct Workspace{
-    pub document:Document,
+    pub document:Arc<Document>,
     undo:Vec<Document>,
     redo:Vec<Document>,
 }
-impl Default for Workspace{fn default()->Self{Self{document:Document::default(),undo:vec![],redo:vec![]}}}
+impl Default for Workspace{fn default()->Self{Self{document:Arc::default(),undo:vec![],redo:vec![]}}}
 impl Workspace{
     pub fn from_document(document:Document)->Result<Self>{
-        document.validate()?;Ok(Self{document,undo:vec![],redo:vec![]})
+        document.validate()?;Ok(Self{document:Arc::new(document),undo:vec![],redo:vec![]})
     }
-    pub fn from_history(document: Document, history: History) -> Result<Self> {
+    pub fn from_history(mut document: Arc<Document>, history: History) -> Result<Self> {
         document.validate()?;
         history.validate()?;
-        let mut document = document;
-        for snapshot in history.undo.iter().chain(&history.redo) {
-            document.next_id = document.next_id.max(snapshot.next_id);
+        let next_id = history.undo.iter().chain(&history.redo)
+            .map(|snapshot| snapshot.next_id).fold(document.next_id, u64::max);
+        if next_id != document.next_id {
+            Arc::make_mut(&mut document).next_id = next_id;
         }
         Ok(Self { document, undo: history.undo, redo: history.redo })
     }
@@ -319,7 +336,7 @@ impl Workspace{
     fn checkpoint(&mut self){
         if Self::values(&self.document)>2_000_000{self.undo.clear();}
         else{
-            self.undo.push(self.document.clone());
+            self.undo.push(self.document.as_ref().clone());
             while self.undo.len()>32||self.undo.iter().map(Self::values).sum::<usize>()>2_000_000{self.undo.remove(0);}
         }
         self.redo.clear();
@@ -367,11 +384,11 @@ impl Workspace{
         let id=self.document.next_id;
         let next=id.checked_add(1).ok_or_else(||Error::Invalid("Workspace identity space exhausted".into()))?;
         curve.id=id;curve.name=self.unique_name(&curve.name,None);
-        let mut candidate=self.document.clone();
+        let mut candidate=self.document.as_ref().clone();
         Self::register_log_source(&mut candidate,&mut curve)?;
         candidate.next_id=next;candidate.curves.push(curve);
         candidate.validate()?;
-        self.checkpoint();self.document=candidate;Ok(id)
+        self.checkpoint();self.document=Arc::new(candidate);Ok(id)
     }
     pub fn add_analysis(&mut self,result:&AnalysisResult,channel:usize,trace:TraceKind)->Result<u64>{
         self.add(Self::analysis_curve(result, channel, trace)?)
@@ -403,15 +420,63 @@ impl Workspace{
                 metadata:[("sample_rate_hz".into(), result.sample_rate.into())].into()},nonpositive_clipped:false})
     }
     pub fn add_curves(&mut self,curves:Vec<WorkspaceCurve>)->Result<Vec<u64>>{
+        self.add_curves_checked(curves, || false)
+    }
+
+    pub fn add_source_curves(
+        &mut self, curves: Vec<WorkspaceCurve>, cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<u64>> {
+        self.add_curves_checked(curves, || cancel.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn add_curves_checked(&mut self, curves: Vec<WorkspaceCurve>, cancelled: impl FnOnce() -> bool) -> Result<Vec<u64>> {
         let (document, ids) = self.prepare_curves(curves)?;
+        if cancelled() { return Err(Error::Invalid("已取消导入曲线".into())); }
         self.checkpoint();
-        self.document = document;
+        self.document = Arc::new(document);
         Ok(ids)
+    }
+
+    pub fn close_source_curves(&mut self, ids: &HashSet<u64>, log_keys: &HashSet<String>) {
+        let keep = |curve: &WorkspaceCurve| !ids.contains(&curve.id);
+        let prune_logs = |document: &mut Document| {
+            let remaining: HashSet<_> = document.curves.iter().filter_map(|curve|
+                curve.provenance.metadata.get("log_source").and_then(serde_json::Value::as_str)).collect();
+            document.log_sources.retain(|key, _| !log_keys.contains(key) || remaining.contains(key.as_str()));
+        };
+        if let Some(document) = Arc::get_mut(&mut self.document) {
+            document.curves.retain(keep);
+            prune_logs(document);
+        } else {
+            let previous = self.document.as_ref();
+            let curves: Vec<_> = previous.curves.iter().filter(|curve| keep(curve)).cloned().collect();
+            let remaining: HashSet<_> = curves.iter().filter_map(|curve|
+                curve.provenance.metadata.get("log_source").and_then(serde_json::Value::as_str)).collect();
+            let log_sources = previous.log_sources.iter().filter(|(key, _)|
+                !log_keys.contains(*key) || remaining.contains(key.as_str()))
+                .map(|(key, source)| (key.clone(), source.clone())).collect();
+            self.document = Arc::new(Document {
+                format: previous.format.clone(), version: previous.version, title: previous.title.clone(),
+                next_id: previous.next_id, curves, log_sources,
+            });
+        }
+        for document in self.undo.iter_mut().chain(&mut self.redo) {
+            document.curves.retain(keep);
+            prune_logs(document);
+        }
     }
 
     fn prepare_curves(&self, curves: Vec<WorkspaceCurve>) -> Result<(Document, Vec<u64>)> {
         if curves.is_empty(){return Err(Error::Invalid("没有待导入曲线".into()));}
-        let mut document=self.document.clone();let mut ids=vec![];
+        if self.document.curves.len().saturating_add(curves.len()) > MAX_WORKSPACE_CURVES {
+            return Err(Error::Invalid("工作区最多保存 1024 条曲线，请关闭不使用的数据源".into()));
+        }
+        if Self::values(&self.document).saturating_add(curves.iter().map(WorkspaceCurve::retained_points).sum::<usize>())
+            > MAX_WORKSPACE_POINTS
+        {
+            return Err(Error::Invalid("本次导入会使工作区超过 3200 万数据点，请关闭不使用的数据源后再加载".into()));
+        }
+        let mut document=self.document.as_ref().clone();let mut ids=vec![];
         let mut names=document.curves.iter().map(|c|c.name.clone()).collect::<HashSet<_>>();
         for mut curve in curves{
             Self::register_log_source(&mut document,&mut curve)?;
@@ -428,7 +493,7 @@ impl Workspace{
     }
     pub fn adjust_source_frequency_axes(&mut self, replacements: &[(u64, WorkspaceCurve)]) -> Result<()> {
         let by_id: std::collections::HashMap<_, _> = replacements.iter().map(|(id, curve)| (*id, curve)).collect();
-        for document in std::iter::once(&mut self.document).chain(self.undo.iter_mut()).chain(self.redo.iter_mut()) {
+        for document in std::iter::once(Arc::make_mut(&mut self.document)).chain(self.undo.iter_mut()).chain(self.redo.iter_mut()) {
             for curve in &mut document.curves {
                 let Some(replacement) = by_id.get(&curve.id) else { continue; };
                 let axis = replacement.data.axis();
@@ -456,7 +521,7 @@ impl Workspace{
         if ids.iter().collect::<HashSet<_>>().len() != ids.len() {
             return Err(Error::Invalid("原始曲线标识重复，请重新导入该数据源".into()));
         }
-        for document in std::iter::once(&mut self.document).chain(self.undo.iter_mut()).chain(self.redo.iter_mut()) {
+        for document in std::iter::once(Arc::make_mut(&mut self.document)).chain(self.undo.iter_mut()).chain(self.redo.iter_mut()) {
             // The first imported log curve carries the source metadata even if that curve was removed.
             for curve in curves {
                 if curve.provenance.metadata.contains_key("log_source_document") {
@@ -480,10 +545,11 @@ impl Workspace{
                 fresh.name.clone_from(&current.name);
                 if let Some(control) = current.db_control_points() {
                     let mut edited = Workspace::default();
-                    edited.document.curves.push(fresh);
-                    edited.document.next_id = id + 1;
+                    let document = Arc::make_mut(&mut edited.document);
+                    document.curves.push(fresh);
+                    document.next_id = id + 1;
                     edited.execute(Command::ApplyDbProfile { id, control })?;
-                    fresh = edited.document.curves.pop().unwrap();
+                    fresh = Arc::make_mut(&mut edited.document).curves.pop().unwrap();
                 }
                 *current = fresh;
             }
@@ -773,7 +839,7 @@ impl Workspace{
             (None, Vec::new())
         } else {
             let (document, ids) = self.prepare_curves(additions.into_iter().map(|(_, curve)| curve).collect())?;
-            (Some(Self { document, undo: Vec::new(), redo: Vec::new() }), ids)
+            (Some(Self { document: Arc::new(document), undo: Vec::new(), redo: Vec::new() }), ids)
         };
         let batch = batch.with_targets(resolved.into_iter()
             .map(|id| id.unwrap_or_else(|position| added_ids[position])).collect());
@@ -917,7 +983,7 @@ impl Workspace{
             }) else { continue };
             if let Some((curve, basis)) = self.rederive_result(&self.document.curves[index],
                 bases.get(id), Some(measured_input), false)? {
-                self.document.curves[index] = curve;
+                Arc::make_mut(&mut self.document).curves[index] = curve;
                 if let Some(basis) = basis {
                     bases.insert(*id, basis);
                 } else {
@@ -1023,11 +1089,11 @@ impl Workspace{
             Command::Rename{id,name}=>{
                 self.curve(id)?;let name=self.unique_name(&name,Some(id));
                 if name.len()>1024{return Err(Error::Invalid("Curve name is too long".into()));}
-                self.checkpoint();self.document.curves.iter_mut().find(|v|v.id==id).unwrap().name=name;Some(id)
+                self.checkpoint();Arc::make_mut(&mut self.document).curves.iter_mut().find(|v|v.id==id).unwrap().name=name;Some(id)
             }
             Command::Delete{ids}=>{
                 for id in &ids{self.curve(*id)?;}
-                self.checkpoint();self.document.curves.retain(|v|!ids.contains(&v.id));None
+                self.checkpoint();Arc::make_mut(&mut self.document).curves.retain(|v|!ids.contains(&v.id));None
             }
             Command::AddPower{left,right,name,subtract}=>{
                 let (a,b,unit)=self.power_pair(left,right)?;
@@ -1075,7 +1141,7 @@ impl Workspace{
                 let control_metadata = serde_json::to_value(&control)?;
                 if source.provenance.metadata.contains_key(RESULT_PSD_CONTROL) {
                     self.checkpoint();
-                    let curve = self.document.curves.iter_mut().find(|curve| curve.id == id).unwrap();
+                    let curve = Arc::make_mut(&mut self.document).curves.iter_mut().find(|curve| curve.id == id).unwrap();
                     curve.provenance.metadata.insert(RESULT_PSD_CONTROL.into(), control_metadata);
                     return Ok(Some(id));
                 }
@@ -1095,11 +1161,11 @@ impl Workspace{
                 let old_points = source.retained_points();
                 let original_points = if original.is_some() { source.data.axis().len() }
                     else { old_points - source.data.axis().len() };
-                if Self::values(&self.document) - old_points + data.axis().len() + original_points > 16_000_000 {
+                if Self::values(&self.document) - old_points + data.axis().len() + original_points > MAX_WORKSPACE_POINTS {
                     return Err(Error::Invalid("保存编辑前的数据会超过曲线工作区容量".into()));
                 }
                 self.checkpoint();
-                let curve=self.document.curves.iter_mut().find(|v|v.id==id).unwrap();
+                let curve=Arc::make_mut(&mut self.document).curves.iter_mut().find(|v|v.id==id).unwrap();
                 if let Some(original) = original {
                     curve.provenance.metadata.insert(DB_PROFILE_SOURCE.into(), original);
                     curve.provenance.description.push_str("；dB 控制点编辑");
@@ -1113,7 +1179,7 @@ impl Workspace{
             Command::ResetDbProfile { id } => {
                 if self.curve(id)?.result_psd_control_points().is_some() {
                     self.checkpoint();
-                    let curve = self.document.curves.iter_mut().find(|curve| curve.id == id).unwrap();
+                    let curve = Arc::make_mut(&mut self.document).curves.iter_mut().find(|curve| curve.id == id).unwrap();
                     curve.provenance.metadata.insert(RESULT_PSD_CONTROL.into(), serde_json::Value::Null);
                     return Ok(Some(id));
                 }
@@ -1122,7 +1188,7 @@ impl Workspace{
                 original.data.validate()?;
                 let manual_points = original.manual_points.map(serde_json::to_value).transpose()?;
                 self.checkpoint();
-                let curve = self.document.curves.iter_mut().find(|curve| curve.id == id).unwrap();
+                let curve = Arc::make_mut(&mut self.document).curves.iter_mut().find(|curve| curve.id == id).unwrap();
                 curve.data = original.data;
                 curve.provenance.metadata.remove(DB_PROFILE_SOURCE);
                 curve.provenance.metadata.remove("db_control_points");
@@ -1183,14 +1249,14 @@ impl Workspace{
                 Some(self.add(curve)?)
             }
             Command::Undo=>{
-                let old=self.undo.pop().ok_or_else(||Error::Invalid("No workspace undo history".into()))?;
-                let next=self.document.next_id.max(old.next_id);
-                self.redo.push(std::mem::replace(&mut self.document,old));self.document.next_id=next;None
+                let mut old=self.undo.pop().ok_or_else(||Error::Invalid("No workspace undo history".into()))?;
+                old.next_id=self.document.next_id.max(old.next_id);
+                self.redo.push(Arc::unwrap_or_clone(std::mem::replace(&mut self.document,Arc::new(old))));None
             }
             Command::Redo=>{
-                let next=self.redo.pop().ok_or_else(||Error::Invalid("No workspace redo history".into()))?;
-                let identity=self.document.next_id.max(next.next_id);
-                self.undo.push(std::mem::replace(&mut self.document,next));self.document.next_id=identity;None
+                let mut next=self.redo.pop().ok_or_else(||Error::Invalid("No workspace redo history".into()))?;
+                next.next_id=self.document.next_id.max(next.next_id);
+                self.undo.push(Arc::unwrap_or_clone(std::mem::replace(&mut self.document,Arc::new(next))));None
             }
         };
         self.limit_history();
@@ -1223,7 +1289,8 @@ fn batch_warning(
     batch.options.input_unit_warning(&derivation_input_unit(source)).ok().flatten()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DerivationTarget {
     Curve(u64),
     Vc(crate::vc::Level),
@@ -1501,7 +1568,7 @@ pub fn execute_batch(batch:Batch)->Result<BatchResult>{
     let mut workspace=Workspace::from_document(batch.document)?;
     let mut results=vec![];
     for command in batch.commands{results.push(workspace.execute(command)?);}
-    Ok(BatchResult{can_undo:workspace.can_undo(),can_redo:workspace.can_redo(),document:workspace.document,results})
+    Ok(BatchResult{can_undo:workspace.can_undo(),can_redo:workspace.can_redo(),document:Arc::unwrap_or_clone(workspace.document),results})
 }
 
 #[cfg(test)]

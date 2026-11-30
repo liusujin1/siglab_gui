@@ -9,6 +9,13 @@ pub fn smart_active(config: &AcquisitionConfig, average: bool) -> bool {
         && config.averaging.count >= 3 && config.trigger.enabled
         && config.trigger.mode.trim().eq_ignore_ascii_case("every frame")
 }
+
+pub fn judgment_channels(session: &SessionConfig) -> impl Iterator<Item = &ChannelConfig> {
+    let reference = session.acquisition.reference_channel.rsplit('/').next();
+    session.ai_channels.iter().skip(1).take(3).filter(move |channel| {
+        channel.enabled && channel.name.rsplit('/').next() != reference
+    })
+}
 pub fn percentage_trigger_level(channels: &[ChannelConfig], source: &str, percent: f64) -> Result<f64> {
     let source = source.rsplit('/').next().unwrap_or("");
     let range = channels.iter().find(|channel| {
@@ -53,8 +60,9 @@ pub fn validate(session: &SessionConfig, average: bool) -> Result<()> {
         || !upper.is_finite() || modal.smart_hit_min_hz < 0. || upper <= modal.smart_hit_min_hz {
         return Err(Error::Invalid("智能选锤判定频带无效".into()));
     }
-    if modal.smart_hit_response_channels.as_ref().map_or(false, |v| v.is_empty()) {
-        return Err(Error::Invalid("请至少选择一个智能选锤判定通道".into()));
+    let response_count = judgment_channels(session).count();
+    if response_count == 0 {
+        return Err(Error::Invalid("智能选锤需要在第 2–4 路中启用至少一个响应通道".into()));
     }
     let reference = config.reference_channel.rsplit('/').next().unwrap_or("");
     if !session.ai_channels.iter().any(|c| c.enabled && c.name.rsplit('/').next() == Some(reference)) {
@@ -74,10 +82,9 @@ pub fn validate(session: &SessionConfig, average: bool) -> Result<()> {
         || modal.smart_hit_force_max <= modal.smart_hit_force_min) {
         return Err(Error::Invalid("力峰值范围必须满足 0 ≤ 下限 < 上限".into()));
     }
-    let rows = modal.smart_hit_response_channels.as_ref().map_or_else(
-        || session.ai_channels.iter().filter(|c| c.enabled).count(), |v| v.len() + 1);
+    let rows = response_count + 1;
     if config.averaging.count.saturating_mul(config.frame_size / 2 + 1).saturating_mul(rows) > 8_000_000 {
-        return Err(Error::Invalid("选锤参考谱超过内存上限，请减少平均次数、帧长或判定通道".into()));
+        return Err(Error::Invalid("选锤参考谱超过内存上限，请减少平均次数或帧长".into()));
     }
     Ok(())
 }
@@ -279,80 +286,115 @@ impl Selector {
         } else if state=="accepted" { self.report.consecutive_rejections=0; }
     }
     fn reject(&mut self, reason: &str) { self.resolve(self.report.attempted,"rejected",reason); }
-    fn distance(left:&Candidate,right:&Candidate,frequencies:&[f64],names:&[String],config:&AcquisitionConfig)->(Option<f64>,String) {
-        let upper=if config.modal.smart_hit_max_hz>0. {config.bandwidth_hz.min(*frequencies.last().unwrap_or(&0.)).min(config.modal.smart_hit_max_hz)}
-            else{config.bandwidth_hz.min(*frequencies.last().unwrap_or(&0.))};
-        let band:Vec<_>=frequencies.iter().enumerate().filter(|(_,f)|**f>config.modal.smart_hit_min_hz.max(0.)&&**f<=upper).map(|(i,_)|i).collect();
-        if band.len()<8 { return (None,String::new()); }
-        let strong=|values:&[Complex64],fraction:f64| {
-            let peak=band.iter().map(|i|values[*i].norm()).fold(0.,f64::max);
-            values.iter().map(|v|v.norm()>=peak*fraction&&v.norm()>f64::MIN_POSITIVE).collect::<Vec<_>>()
+    fn distances(left: &Candidate, right: &Candidate) -> [Option<f64>; 3] {
+        let mut distances = [None; 3];
+        let left_reference = &left.spectrum[0];
+        let right_reference = &right.spectrum[0];
+        let threshold = |values: &[Complex64], fraction: f64| {
+            values.iter().map(|value| value.norm()).fold(0., f64::max) * fraction
         };
-        let left_ref=strong(&left.spectrum[0],0.01);let right_ref=strong(&right.spectrum[0],0.01);
-        let mask:Vec<_>=band.iter().copied().filter(|i|left_ref[*i]&&right_ref[*i]).collect();
-        let total=frequencies.iter().filter(|f|**f>config.modal.smart_hit_min_hz.max(0.)&&**f<=upper).count();
-        if mask.len()<8.max((total as f64*0.2).ceil()as usize) {return(None,String::new());}
-        let mut worst=0.;let mut channel=String::new();
-        for index in 1..left.spectrum.len() {
-            let a=strong(&left.spectrum[index],0.001);let b=strong(&right.spectrum[index],0.001);
-            let indices:Vec<_>=mask.iter().copied().filter(|i|a[*i]&&b[*i]).collect();
-            if indices.len()<8{return(None,names[index].clone());}
-            let mut difference=0.;let mut normalization=0.;
-            for i in &indices {
-                let a=left.spectrum[index][*i]/left.spectrum[0][*i];
-                let b=right.spectrum[index][*i]/right.spectrum[0][*i];
-                difference+=(a-b).norm_sqr();normalization+=(a.norm_sqr()+b.norm_sqr())/2.;
+        let strong = |value: Complex64, threshold: f64| {
+            let magnitude = value.norm();
+            magnitude >= threshold && magnitude > f64::MIN_POSITIVE
+        };
+        let left_limit = threshold(left_reference, 0.01);
+        let right_limit = threshold(right_reference, 0.01);
+        let mask: Vec<_> = (0..left_reference.len()).filter(|&index| {
+            strong(left_reference[index], left_limit) && strong(right_reference[index], right_limit)
+        }).collect();
+        if mask.len() < 8.max(left_reference.len().div_ceil(5)) {
+            return distances;
+        }
+        for (distance, (left_response, right_response)) in distances.iter_mut()
+            .zip(left.spectrum[1..].iter().zip(&right.spectrum[1..]))
+        {
+            let left_limit = threshold(left_response, 0.001);
+            let right_limit = threshold(right_response, 0.001);
+            let mut count = 0;
+            let mut difference = 0.;
+            let mut normalization = 0.;
+            for &index in &mask {
+                if strong(left_response[index], left_limit) && strong(right_response[index], right_limit) {
+                    let left_frf = left_response[index] / left_reference[index];
+                    let right_frf = right_response[index] / right_reference[index];
+                    difference += (left_frf - right_frf).norm_sqr();
+                    normalization += (left_frf.norm_sqr() + right_frf.norm_sqr()) / 2.;
+                    count += 1;
+                }
             }
-            let deviation=(difference/normalization).sqrt();
-            if normalization<=0.||!normalization.is_finite()||!deviation.is_finite(){return(None,names[index].clone());}
-            if deviation>=worst{worst=deviation;channel=names[index].clone();}
+            let deviation = (difference / normalization).sqrt();
+            if count >= 8 && normalization.is_finite() && deviation.is_finite() {
+                *distance = Some(deviation);
+            }
         }
-        (Some(worst),channel)
+        distances
     }
-    fn offer(&mut self,frame:Arc<Frame>,mut spectrum:Vec<Vec<Complex64>>,frequencies:&[f64],names:&[String],warnings:Vec<String>)->Vec<Arc<Frame>>{
-        self.report.history.back_mut().unwrap().warnings=warnings;
-        let mut candidate=Candidate{number:self.report.attempted,frame:Some(frame),spectrum:vec![]};
-        std::mem::swap(&mut candidate.spectrum,&mut spectrum);
-        let validity=Self::distance(&candidate,&candidate,frequencies,names,&self.config);
-        if validity.0.is_none(){
-            self.report.history.back_mut().unwrap().channel=validity.1;
-            self.reject("有效频点不足，无法判定");return vec![];
+    fn best_distance(distances: &[Option<f64>; 3]) -> Option<(usize, f64)> {
+        distances.iter().enumerate().filter_map(|(index, value)| value.map(|value| (index, value)))
+            .min_by(|left, right| left.1.total_cmp(&right.1))
+    }
+    fn offer(&mut self,frame:Arc<Frame>,spectrum:Vec<Vec<Complex64>>,names:&[String],warnings:Vec<String>)->Vec<Arc<Frame>>{
+        if let Some(last) = self.report.history.back_mut() {
+            last.warnings = warnings;
         }
-        let group=if self.accepted.is_empty(){&self.pending}else{&self.accepted};
-        let comparisons:Vec<_>=group.iter().map(|previous|Self::distance(&candidate,previous,frequencies,names,&self.config)).collect();
-        if let Some((Some(value),channel))=comparisons.iter().filter(|v|v.0.is_some()).max_by(|a,b|a.0.unwrap().total_cmp(&b.0.unwrap())){
-            let last=self.report.history.back_mut().unwrap();last.deviation=Some(*value);last.channel=channel.clone();
+        let mut candidate=Candidate{number:self.report.attempted,frame:Some(frame),spectrum};
+        let mut distances = Self::distances(&candidate, &candidate);
+        if Self::best_distance(&distances).is_none() {
+            self.reject("有效频点不足，无法判定");return vec![];
         }
         let tolerance=self.config.modal.smart_hit_tolerance;
         if !self.accepted.is_empty(){
-            if comparisons.iter().any(|v|v.0.is_none()){self.reject("有效频点不足，无法判定");return vec![];}
-            if comparisons.iter().any(|v|v.0.unwrap()>tolerance){self.reject("FRF 不一致");return vec![];}
-            let output=candidate.frame.take().unwrap();
+            for previous in &self.accepted {
+                for (worst, distance) in distances.iter_mut().zip(Self::distances(&candidate, previous)) {
+                    *worst = worst.zip(distance).map(|(worst, distance)| worst.max(distance));
+                }
+            }
+            let Some((channel, value)) = Self::best_distance(&distances) else {
+                self.reject("有效频点不足，无法判定");
+                return vec![];
+            };
+            if let Some(last) = self.report.history.back_mut() {
+                last.deviation = Some(value);
+                last.channel.clone_from(&names[channel + 1]);
+            }
+            if value > tolerance {self.reject("FRF 不一致");return vec![];}
+            let Some(output)=candidate.frame.take() else { return vec![]; };
             self.resolve(candidate.number,"accepted","合格");self.accepted.push(candidate);
             self.report.accepted=self.accepted.len();self.report.complete=self.accepted.len()>=self.config.averaging.count;
             return vec![output];
         }
         self.pending.push(candidate);
         let mut pairs=vec![];
+        let mut has_comparable_pair = false;
         for a in 0..self.pending.len(){for b in a+1..self.pending.len(){
-            if let(Some(value),_)=Self::distance(&self.pending[a],&self.pending[b],frequencies,names,&self.config){
-                if value<=tolerance{pairs.push((value,self.pending[a].number,a,b));}
+            if let Some((channel, value)) = Self::best_distance(&Self::distances(&self.pending[a], &self.pending[b])) {
+                has_comparable_pair = true;
+                if value<=tolerance{pairs.push((value,self.pending[a].number,a,b,channel));}
             }
         }}
-        if let Some((_,_,a,b))=pairs.into_iter().min_by(|a,b|a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))){
+        if let Some((value,_,a,b,channel))=pairs.into_iter().min_by(|a,b|a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))){
             let mut output=vec![];
             for (index,mut candidate) in std::mem::take(&mut self.pending).into_iter().enumerate(){
                 if index==a||index==b{
-                    output.push(candidate.frame.take().unwrap());self.resolve(candidate.number,"accepted","合格");self.accepted.push(candidate);
+                    if let Some(item) = self.report.history.iter_mut().find(|item| item.number == candidate.number) {
+                        item.deviation = Some(value);
+                        item.channel.clone_from(&names[channel + 1]);
+                    }
+                    if let Some(frame) = candidate.frame.take() {
+                        output.push(frame);
+                    }
+                    self.resolve(candidate.number,"accepted","合格");self.accepted.push(candidate);
                 }else{self.resolve(candidate.number,"rejected","FRF 不一致");}
             }
             self.report.accepted=self.accepted.len();return output;
         }
         if self.pending.len()>=3{
             let oldest=self.pending.remove(0);
-            let reason=if comparisons.iter().any(|v|v.0.is_some()){"FRF 不一致"}else{"有效频点不足，无法判定"};
+            let reason=if has_comparable_pair{"FRF 不一致"}else{"有效频点不足，无法判定"};
             self.resolve(oldest.number,"rejected",reason);
-            self.report.history.back_mut().unwrap().reason=format!("{reason}；继续建立参考组");
+            if let Some(last) = self.report.history.back_mut() {
+                last.reason=format!("{reason}；继续建立参考组");
+            }
         }
         vec![]
     }
@@ -410,28 +452,31 @@ impl AcquisitionProcessor {
                 }
                 if let Some(error)=first_error{selector.reject(&error);}
                 else if flags.rejected{
-                    selector.report.history.back_mut().unwrap().channel=flags.overload_details.iter().map(|v|v.channel.clone()).collect::<Vec<_>>().join(", ");
+                    if let Some(last) = selector.report.history.back_mut() {
+                        last.channel=flags.overload_details.iter().map(|v|v.channel.clone()).collect::<Vec<_>>().join(", ");
+                    }
                     selector.reject(if flags.overload_rejected{"过载"}else{"双击"});
                 }else if !in_range{selector.reject("力峰值超限");}
                 else{
-                    let responses:Vec<_>=frame.channel_names.iter().filter(|name|**name!=frame.channel_names[reference]
-                        &&(config.response_channels.is_empty()||config.response_channels.contains(name))
-                        &&config.modal.smart_hit_response_channels.as_ref().map_or(true,|v|v.contains(name))).cloned().collect();
-                    if responses.is_empty(){selector.reject("未选择有效判定通道");}
-                    else{
-                        let mut names=vec![frame.channel_names[reference].clone()];names.extend(responses);
-                        let fft=spectrum(&frame,config)?;
-                        let frequencies=dsp::frequencies(n,frame.sample_rate);
-                        let upper=if config.modal.smart_hit_max_hz>0.{config.bandwidth_hz.min(config.modal.smart_hit_max_hz)}else{config.bandwidth_hz};
-                        let band:Vec<_>=frequencies.iter().enumerate().filter(|(_,f)|**f>config.modal.smart_hit_min_hz.max(0.)&&**f<=upper).map(|(i,_)|i).collect();
-                        let selected=names.iter().map(|name|{
-                            let row=frame.channel_names.iter().position(|v|v==name).unwrap();
-                            band.iter().map(|i|fft[row][*i]).collect()
-                        }).collect();
-                        let selected_f:Vec<_>=band.iter().map(|i|frequencies[*i]).collect();
-                        let warnings=warnings(&frame,reference,&names[1..],&fft,config);
-                        accepted=selector.offer(frame.clone(),selected,&selected_f,&names,warnings);
-                    }
+                    let mut names = vec![frame.channel_names[reference].clone()];
+                    names.extend(judgment_channels(&self.session).map(|channel| channel.name.clone()));
+                    let fft = spectrum(&frame, config)?;
+                    let frequencies = dsp::frequencies(n, frame.sample_rate);
+                    let upper = if config.modal.smart_hit_max_hz > 0. {
+                        config.bandwidth_hz.min(config.modal.smart_hit_max_hz)
+                    } else {
+                        config.bandwidth_hz
+                    };
+                    let band: Vec<_> = frequencies.iter().enumerate()
+                        .filter(|(_, frequency)| **frequency > config.modal.smart_hit_min_hz && **frequency <= upper)
+                        .map(|(index, _)| index).collect();
+                    let selected = names.iter().map(|name| {
+                        let row = frame.channel_names.iter().position(|channel| channel == name)
+                            .ok_or_else(|| Error::Invalid(format!("未找到通道 {name}")))?;
+                        Ok(band.iter().map(|index| fft[row][*index]).collect())
+                    }).collect::<Result<Vec<_>>>()?;
+                    let warnings = warnings(&frame, reference, &names[1..], &fft, config);
+                    accepted = selector.offer(frame.clone(), selected, &names, warnings);
                 }
             }
         }else if !flags.rejected{accepted.push(frame.clone());}
@@ -458,19 +503,20 @@ impl AcquisitionProcessor {
         measurement.metadata.insert("impact_flags".into(),serde_json::to_value(&flags)?);
         let report=self.selector.as_ref().map(|v|v.report.clone());
         if let Some(report)=&report{
-            let last=report.latest().unwrap();
-            for (key,value) in [
-                ("smart_hit_active",serde_json::json!(true)),("smart_hit_state",serde_json::json!(last.state)),
-                ("smart_hit_reason",serde_json::json!(last.reason)),("smart_hit_force_peak",serde_json::json!(last.force_peak)),
-                ("smart_hit_deviation",serde_json::json!(last.deviation)),("smart_hit_channel",serde_json::json!(last.channel)),
-                ("smart_hit_warnings",serde_json::json!(last.warnings)),("smart_hit_attempted",serde_json::json!(report.attempted)),
-                ("smart_hit_accepted",serde_json::json!(report.accepted)),("smart_hit_complete",serde_json::json!(report.complete)),
-                ("smart_hit_incomplete",serde_json::json!(!report.complete)),
-                ("smart_hit_force_unit",serde_json::json!(report.force_unit)),
-                ("smart_hit_consecutive_rejections",serde_json::json!(report.consecutive_rejections)),
-                ("smart_hit_reasons",serde_json::json!(report.reasons)),("smart_hit_history",serde_json::json!(report.history)),
-                ("rejected",serde_json::json!(last.state!="accepted")),
-            ]{measurement.metadata.insert(key.into(),value);}
+            if let Some(last)=report.latest(){
+                for (key,value) in [
+                    ("smart_hit_active",serde_json::json!(true)),("smart_hit_state",serde_json::json!(last.state)),
+                    ("smart_hit_reason",serde_json::json!(last.reason)),("smart_hit_force_peak",serde_json::json!(last.force_peak)),
+                    ("smart_hit_deviation",serde_json::json!(last.deviation)),("smart_hit_channel",serde_json::json!(last.channel)),
+                    ("smart_hit_warnings",serde_json::json!(last.warnings)),("smart_hit_attempted",serde_json::json!(report.attempted)),
+                    ("smart_hit_accepted",serde_json::json!(report.accepted)),("smart_hit_complete",serde_json::json!(report.complete)),
+                    ("smart_hit_incomplete",serde_json::json!(!report.complete)),
+                    ("smart_hit_force_unit",serde_json::json!(report.force_unit)),
+                    ("smart_hit_consecutive_rejections",serde_json::json!(report.consecutive_rejections)),
+                    ("smart_hit_reasons",serde_json::json!(report.reasons)),("smart_hit_history",serde_json::json!(report.history)),
+                    ("rejected",serde_json::json!(last.state!="accepted")),
+                ]{measurement.metadata.insert(key.into(),value);}
+            }
         }
         if let Some(first)=&self.first{measurement.metadata.insert("smart_hit_auto_range".into(),serde_json::to_value(first)?);}
         Ok(Output{measurement,flags,report,first_hit:self.first.clone()})
@@ -537,20 +583,27 @@ mod tests{
     #[test]
     fn bad_first_hit_is_replaced_and_amplitude_or_phase_outliers_keep_last_valid_spectra(){
         let mut selected=AcquisitionProcessor::new(session(),true).unwrap();
+        let hit = |index, gain, delay| {
+            let mut input = frame(index, 1., gain, delay);
+            let response = &mut Arc::make_mut(&mut input).volts[2];
+            response[37] = 0.;
+            response[34 + delay] = gain * 1.5;
+            input
+        };
         for (index,gain) in [10.,2.,2.].into_iter().enumerate(){
-            let actual=selected.process(frame(index as u64,1.,gain,3)).unwrap();
+            let actual=selected.process(hit(index as u64,gain,3)).unwrap();
             assert_eq!(actual.measurement.average_count,[0,0,2][index]);
         }
         let old=selected.last_valid.clone().unwrap();
-        let changed=selected.process(frame(3,1.,8.,3)).unwrap();
+        let changed=selected.process(hit(3,8.,3)).unwrap();
         assert_eq!(changed.measurement.average_count,2);
         assert_eq!(changed.measurement.autospectrum,old.autospectrum);
         assert_eq!(changed.measurement.time_data[1][35],8.);
         assert_eq!(changed.report.unwrap().latest().unwrap().reason,"FRF 不一致");
-        let changed=selected.process(frame(4,1.,2.,20)).unwrap();
+        let changed=selected.process(hit(4,2.,20)).unwrap();
         assert_eq!(changed.measurement.average_count,2);
         assert_eq!(changed.report.unwrap().latest().unwrap().reason,"FRF 不一致");
-        let good=selected.process(frame(5,1.,2.,3)).unwrap();
+        let good=selected.process(hit(5,2.,3)).unwrap();
         assert!(good.report.unwrap().complete);assert_eq!(good.measurement.average_count,3);
     }
     #[test]
@@ -568,20 +621,13 @@ mod tests{
         assert!(selected.process(Arc::new(bad)).unwrap().first_hit.is_none());
     }
     #[test]
-    fn engineering_force_limits_response_selection_and_bounded_rejection_history_are_enforced(){
+    fn engineering_force_limits_and_bounded_rejection_history_are_enforced(){
         let mut config=session();config.ai_channels[0].sensitivity=0.8;config.ai_channels[0].per_eu_mode="/mV".into();
         config.ai_channels[0].engineering_unit="N".into();config.acquisition.modal.smart_hit_force_limits=true;
         config.acquisition.modal.smart_hit_force_min=500.;config.acquisition.modal.smart_hit_force_max=1000.;
         let mut selected=AcquisitionProcessor::new(config,true).unwrap();
         assert_eq!(selected.process(frame(0,1.,2.,3)).unwrap().report.unwrap().latest().unwrap().force_peak,800.);
         assert_eq!(selected.process(frame(1,0.1,2.,3)).unwrap().report.unwrap().latest().unwrap().reason,"力峰值超限");
-        let mut config=session();config.acquisition.modal.smart_hit_response_channels=Some(vec!["ai1".into()]);
-        let mut selected=AcquisitionProcessor::new(config,true).unwrap();
-        for index in 0..3{
-            let mut input=frame(index,1.,2.,3).as_ref().clone();input.volts[2][37]=(index+3)as f64*5.;
-            let result=selected.process(Arc::new(input)).unwrap();
-            if index==2{assert_eq!(result.measurement.average_count,3);}
-        }
         let mut selected=AcquisitionProcessor::new(session(),true).unwrap();
         for index in 0..220{
             let mut input=frame(index,1.,2.,3).as_ref().clone();input.metadata.insert("overload".into(),serde_json::json!(true));
@@ -589,6 +635,44 @@ mod tests{
             if index==219{
                 let report=result.report.unwrap();assert_eq!(report.history.len(),200);
                 assert_eq!(report.history.front().unwrap().number,21);assert_eq!(report.reasons["过载"],220);
+            }
+        }
+    }
+    #[test]
+    fn fourth_channel_can_pass_when_other_responses_are_weak_or_inconsistent() {
+        let mut config = session();
+        config.ai_channels.push(SessionConfig::default().ai_channels[3].clone());
+        config.acquisition.response_channels = vec!["ai1".into()];
+        let mut old_document = serde_json::to_value(config).unwrap();
+        old_document["acquisition"]["modal"]["smart_hit_response_channels"] = serde_json::json!(["ai1"]);
+        let config = serde_json::from_value(old_document).unwrap();
+        let mut processor = AcquisitionProcessor::new(config, true).unwrap();
+        for (index, gain) in [1., 3., 6.].into_iter().enumerate() {
+            let mut input = frame(index as u64, 1., gain, 3);
+            let frame = Arc::make_mut(&mut input);
+            frame.channel_names.push("ai3".into());
+            frame.volts[2].fill(0.);
+            let mut fourth = vec![0.; 512];
+            fourth[40] = 4.;
+            frame.volts.push(fourth);
+            let result = processor.process(input).unwrap();
+            assert_eq!(result.measurement.average_count, [0, 2, 3][index]);
+            if index > 0 {
+                assert_eq!(result.report.unwrap().latest().unwrap().channel, "ai3");
+            }
+        }
+    }
+
+    #[test]
+    fn third_hit_needs_one_response_matching_the_entire_reference_group() {
+        let mut processor = AcquisitionProcessor::new(session(), true).unwrap();
+        for (index, [first, second]) in [[1., 1.], [3., 1.], [1., 3.], [6., 1.]].into_iter().enumerate() {
+            let mut input = frame(index as u64, 1., first, 3);
+            Arc::make_mut(&mut input).volts[2][37] = second;
+            let result = processor.process(input).unwrap();
+            assert_eq!(result.measurement.average_count, [0, 2, 2, 3][index]);
+            if index == 2 {
+                assert_eq!(result.report.unwrap().latest().unwrap().reason, "FRF 不一致");
             }
         }
     }

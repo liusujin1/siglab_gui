@@ -2,7 +2,11 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifdef VNA_FORMATS_STATIC
+#define API
+#else
 #define API __declspec(dllexport)
+#endif
 
 API unsigned vna_format_abi(void) { return 4; }
 API mat_t *vna_mat_open(const char *path) { return Mat_Open(path, MAT_ACC_RDONLY); }
@@ -25,7 +29,10 @@ API int vna_var_copy_bytes(const matvar_t *value, void *output, size_t count) {
 }
 API size_t vna_var_fields(matvar_t *value) { return Mat_VarGetNumberOfFields(value); }
 API const char *vna_var_field_name(matvar_t *value, size_t field) {
-    return Mat_VarGetStructFieldnames(value)[field];
+    char *const *names;
+    if (!value || field >= Mat_VarGetNumberOfFields(value)) return NULL;
+    names = Mat_VarGetStructFieldnames(value);
+    return names ? names[field] : NULL;
 }
 API matvar_t *vna_var_field(matvar_t *value, const char *field, size_t index) {
     return Mat_VarGetStructFieldByName(value, field, index);

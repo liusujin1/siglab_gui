@@ -13,3 +13,9 @@ target_include_directories(vna_formats PRIVATE "${MATIO_SOURCE}/src" "${CMAKE_CU
     "${CMAKE_PREFIX_PATH}/include")
 target_compile_definitions(vna_formats PRIVATE _WIN32_WINNT=0x0601 WINVER=0x0601)
 target_link_options(vna_formats PRIVATE "/SUBSYSTEM:WINDOWS,6.01" "/OSVERSION:6.1")
+
+add_library(vna_formats_static STATIC bridge.c hdf5.c)
+add_dependencies(vna_formats_static matio)
+target_include_directories(vna_formats_static PRIVATE "${MATIO_SOURCE}/src" "${CMAKE_CURRENT_BINARY_DIR}/matio/src"
+    "${CMAKE_PREFIX_PATH}/include")
+target_compile_definitions(vna_formats_static PRIVATE VNA_FORMATS_STATIC _WIN32_WINNT=0x0601 WINVER=0x0601)

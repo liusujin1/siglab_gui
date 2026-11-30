@@ -13,7 +13,7 @@ const FORCE_WINDOW:usize=124;const FORCE_FRACTION:usize=125;const EXP_WINDOW:usi
 const DOUBLE:usize=128;const DOUBLE_THRESHOLD:usize=129;const DOUBLE_DELAY:usize=130;const OVERLOAD:usize=131;
 const SMART:usize=140;const AUTO_RANGE:usize=141;const INITIAL_LEVEL:usize=142;const TOLERANCE:usize=143;
 const MIN_FREQ:usize=144;const MAX_FREQ:usize=145;const FORCE_LIMIT:usize=146;const FORCE_MIN:usize=147;
-const FORCE_MAX:usize=148;const CRITERIA:usize=149;
+const FORCE_MAX:usize=148;
 const UNIT:usize=200;const FACTOR:usize=210;const PER_EU:usize=220;const RANGE:usize=230;const DB_REF:usize=240;
 const CHANNEL_LABEL: usize = 250;
 const EXCITATION_ENABLE: usize = 300;
@@ -91,13 +91,7 @@ impl State{
             (SMART,config.modal.smart_hit_enabled),(AUTO_RANGE,config.modal.smart_hit_auto_range_enabled),(FORCE_LIMIT,config.modal.smart_hit_force_limits)]{
             SendMessageW(self.control(id),BM_SETCHECK,if on{BST_CHECKED}else{BST_UNCHECKED}as usize,0);
         }
-        SendMessageW(self.control(CRITERIA),LB_RESETCONTENT,0,0);
         for (index,channel) in self.session.ai_channels.iter().enumerate(){
-            SendMessageW(self.control(CRITERIA),LB_ADDSTRING,0,wide(&channel.name).as_ptr()as isize);
-            let selected=channel.enabled&&channel.name!=config.reference_channel
-                &&(config.response_channels.is_empty()||config.response_channels.contains(&channel.name))
-                &&config.modal.smart_hit_response_channels.as_ref().map_or(true,|v|v.contains(&channel.name));
-            SendMessageW(self.control(CRITERIA),LB_SETSEL,usize::from(selected),index as isize);
             self.set_text(UNIT+index,&channel.engineering_unit);self.set_text(FACTOR+index,&channel.sensitivity.to_string());
             self.select(PER_EU+index,PER_MODES.iter().position(|v|v.eq_ignore_ascii_case(&channel.per_eu_mode)).unwrap_or(0));
             self.set_text(RANGE+index,&channel.full_scale.to_string());self.set_text(DB_REF+index,&channel.db_reference.to_string());
@@ -126,7 +120,7 @@ impl State{
         EnableWindow(self.control(ALPHA),i32::from(self.selected(AVG_MODE)==1));
         for (toggle,fields) in [(MODAL,&[FORCE_WINDOW,EXP_WINDOW][..]),(FORCE_WINDOW,&[FORCE_FRACTION][..]),
             (EXP_WINDOW,&[EXP_DECAY][..]),(DOUBLE,&[DOUBLE_THRESHOLD,DOUBLE_DELAY][..]),
-            (SMART,&[AUTO_RANGE,INITIAL_LEVEL,TOLERANCE,MIN_FREQ,MAX_FREQ,FORCE_LIMIT,FORCE_MIN,FORCE_MAX,CRITERIA][..]) ]{
+            (SMART,&[AUTO_RANGE,INITIAL_LEVEL,TOLERANCE,MIN_FREQ,MAX_FREQ,FORCE_LIMIT,FORCE_MIN,FORCE_MAX][..]) ]{
             for id in fields{EnableWindow(self.control(*id),i32::from(self.checked(toggle)));}
         }
         for id in [FORCE_MIN,FORCE_MAX]{EnableWindow(self.control(id),i32::from(self.checked(SMART)&&self.checked(FORCE_LIMIT)));}
@@ -221,8 +215,6 @@ impl State{
         config.modal.smart_hit_min_hz=self.number(MIN_FREQ,"判定下限")?;config.modal.smart_hit_max_hz=self.number(MAX_FREQ,"判定上限")?;
         config.modal.smart_hit_force_limits=self.checked(FORCE_LIMIT);config.modal.smart_hit_force_min=self.number(FORCE_MIN,"力峰值下限")?;
         config.modal.smart_hit_force_max=self.number(FORCE_MAX,"力峰值上限")?;
-        config.modal.smart_hit_response_channels=Some((0..names.len()).filter(|i|SendMessageW(self.control(CRITERIA),LB_GETSEL,*i,0)>0)
-            .map(|i|names[i].clone()).collect());
         for (index,channel) in session.ai_channels.iter_mut().enumerate(){
             channel.engineering_unit=self.text(UNIT+index).trim().into();channel.sensitivity=self.number(FACTOR+index,"通道灵敏度")?;
             channel.per_eu_mode=PER_MODES[self.selected(PER_EU+index)].into();channel.full_scale=self.number(RANGE+index,"通道量程")?;
@@ -290,8 +282,7 @@ impl State{
         self.entry(2,"判定下限 / Hz",MIN_FREQ,24,174);self.entry(2,"判定上限 / Hz",MAX_FREQ,390,174);
         self.check(2,"限制力峰值",FORCE_LIMIT,24,228);
         self.entry(2,"力峰值下限",FORCE_MIN,24,282);self.entry(2,"力峰值上限",FORCE_MAX,390,282);
-        self.add(2,"STATIC","判定响应通道",0,0,24,336,156,24);
-        self.add(2,"LISTBOX","",CRITERIA,WS_TABSTOP|WS_BORDER|WS_VSCROLL|LBS_MULTIPLESEL as u32|LBS_NOINTEGRALHEIGHT as u32,182,336,542,92);
+        self.add(2,"STATIC","第 2–4 路中任一启用的响应通道通过即可。",0,0,24,336,700,24);
         for (label,x,w) in [("通道",24,48),("显示名称",76,128),("工程单位",214,88),
             ("灵敏度",312,90),("每电压",412,88),("量程 / V",510,98),("dB 参考",618,106)]{
             self.add(3,"STATIC",label,0,0,x,68,w,24);

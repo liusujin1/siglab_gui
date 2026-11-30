@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::Path,
     sync::Arc,
 };
@@ -9,10 +9,11 @@ use vna_formats::external_import::{Imported, Kind};
 use vna_ui::runtime::Snapshot;
 
 use crate::{
-    batch_targets::Selection,
     host_frequency_columns::{pair_label, paired_columns},
     plot::{DisplaySeries, PlotPanelState, StrokeKind},
     theme::{self, Palette},
+    tools_view::render_host_channel_list,
+    workspace_target_selection::TargetSelection,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -216,12 +217,10 @@ pub(crate) struct View {
     pub active: Option<FileId>,
     closed: BTreeMap<FileId, std::sync::Weak<Imported>>,
     pub pending: bool,
-    pub replace: bool,
     pub panel: PlotPanelState,
     preferred: Vec<String>,
     available: Vec<String>,
-    channels: Selection<String>,
-    sources: Vec<FileId>,
+    channels: TargetSelection<String>,
 }
 
 impl Default for View {
@@ -230,12 +229,10 @@ impl Default for View {
             active: None,
             closed: BTreeMap::new(),
             pending: false,
-            replace: false,
             panel: PlotPanelState::host_frequency(),
             preferred: Vec::new(),
             available: Vec::new(),
-            channels: Selection::default(),
-            sources: Vec::new(),
+            channels: TargetSelection::default(),
         }
     }
 }
@@ -263,9 +260,6 @@ impl View {
         if self.active.is_some_and(|id| self.closed.contains_key(&id)) {
             self.activate(None);
         }
-        if self.sources.iter().any(|id| self.closed.contains_key(id)) {
-            self.clear_plot();
-        }
     }
 
     pub fn activate(&mut self, file: Option<&File<'_>>) {
@@ -281,6 +275,7 @@ impl View {
         }
         self.active = active;
         self.available = available;
+        self.channels = TargetSelection::default();
         self.channels.replace(if self.preferred.is_empty() {
             self.available.clone()
         } else {
@@ -293,31 +288,23 @@ impl View {
     }
 
     pub fn render_channels(&mut self, ui: &mut egui::Ui) {
-        for (index, label) in self.available.iter().enumerate() {
-            if ui
-                .selectable_label(self.channels.selected().contains(label), label)
-                .clicked()
-            {
-                let modifiers = ui.input(|input| input.modifiers);
-                self.channels
-                    .click(&self.available, index, modifiers.command, modifiers.shift);
-                self.preferred = self.channels.selected().to_vec();
-                self.pending = true;
-            }
+        if render_host_channel_list(ui, "host-frequency-channels", &self.available,
+            &self.available, &mut self.channels)
+        {
+            self.preferred = self.channels.selected().to_vec();
+            self.pending = true;
         }
     }
 
     pub fn clear_plot(&mut self) {
         self.panel = PlotPanelState::host_frequency();
         self.panel.labels.title = Some(String::new());
-        self.sources.clear();
     }
 
     pub fn clear(&mut self) {
         self.activate(None);
         self.preferred.clear();
         self.pending = false;
-        self.replace = false;
         self.clear_plot();
     }
 
@@ -344,7 +331,6 @@ impl View {
         let mut incoming = Vec::new();
         let mut axes = None;
         let mut points: usize = 0;
-        let held = hold && !subplots && !self.replace;
         for file in &selected {
             let series = file.series();
             let labels: Vec<_> = series.iter().map(|series| series.label.clone()).collect();
@@ -379,6 +365,7 @@ impl View {
                     x,
                     y,
                     color: theme::trace_color(incoming.len(), p.dark),
+                    palette_slot: None,
                     stroke: StrokeKind::Solid,
                     width: 1.2,
                     is_reference: false,
@@ -395,19 +382,9 @@ impl View {
             axes,
             format!("频率响应 - {source}"),
             subplots,
-            held,
+            hold && !subplots,
             p.dark,
         )?;
-        if !held {
-            self.sources.clear();
-        }
-        let mut seen: BTreeSet<_> = self.sources.iter().copied().collect();
-        self.sources.extend(
-            selected
-                .into_iter()
-                .filter_map(|file| seen.insert(file.id).then_some(file.id)),
-        );
-        self.replace = false;
         self.pending = false;
         Ok(())
     }

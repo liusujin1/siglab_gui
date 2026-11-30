@@ -31,7 +31,9 @@ impl LineTable {
     pub fn retain_points(&mut self, points: &BTreeSet<String>) {
         let previous_len = self.rows.len();
         self.rows.retain(|row| {
-            row.endpoints.iter().all(|point| points.contains(&point.trim().to_uppercase()))
+            row.endpoints
+                .iter()
+                .all(|point| points.contains(&point.trim().to_uppercase()))
         });
         if self.rows.len() != previous_len {
             self.selection.replace(Vec::new());
@@ -156,43 +158,50 @@ impl LineTable {
         });
 
         ui.scope(|ui| {
+            use crate::modal_table_input::{table_header, COLUMN_GAP};
+            let source_width = (ui.available_width() - 36. - 36. - 70. - 70. - 4. * COLUMN_GAP).max(64.);
+            let headers = [
+                ("", 36.),
+                ("启用", 36.),
+                ("起点", 70.),
+                ("终点", 70.),
+                ("来源", source_width),
+            ];
             let height = ui.spacing().interact_size.y.max(22.0);
             ui.spacing_mut().interact_size.y = height;
             ui.spacing_mut().item_spacing.y = 3.0;
-            egui::ScrollArea::both()
-                .id_source("modal_lines_scroll")
-                .max_height(180.0)
+            let table_height = ui.available_height().clamp(64., 180.);
+            table_header(ui, &headers, height, p);
+            egui::ScrollArea::vertical()
+                .id_source("modal-lines-body")
+                .max_height(table_height - height - ui.spacing().item_spacing.y)
                 .auto_shrink([false, false])
-                .show_rows(ui, height, self.rows.len() + 1, |ui, rows| {
-                    egui::Grid::new("modal_line_rows")
+                .show_rows(ui, height, self.rows.len(), |ui, rows| {
+                    let visible_count = rows.len();
+                    let grid_resp = egui::Grid::new("modal_line_rows")
                         .striped(true)
-                        .spacing([7.0, 3.0])
+                        .spacing([COLUMN_GAP, 3.0])
                         .start_row(rows.start)
                         .show(ui, |ui| {
-                            for row_index in rows {
-                                if row_index == 0 {
-                                    for label in ["", "启用", "起点", "终点", "来源"] {
-                                        ui.add_sized(
-                                            [0.0, height],
-                                            egui::Label::new(egui::RichText::new(label).strong()),
-                                        );
-                                    }
-                                    ui.end_row();
-                                    continue;
-                                }
-                                let index = row_index - 1;
+                            for index in rows {
                                 let selected = self.selection.selected().contains(&index);
-                                let mut response =
-                                    ui.selectable_label(selected, (index + 1).to_string());
+                                let mut response = ui.add_sized(
+                                    [headers[0].1, height],
+                                    egui::SelectableLabel::new(selected, (index + 1).to_string()),
+                                );
                                 let row = &mut self.rows[index];
                                 let mut checked = row.enabled;
-                                let checkbox = ui.checkbox(&mut checked, "");
+                                let checkbox = ui.add_sized(
+                                    [headers[1].1, height],
+                                    egui::Checkbox::without_text(&mut checked),
+                                );
                                 let checkbox_changed = checkbox.changed();
                                 response |= checkbox;
                                 for (column, endpoint) in row.endpoints.iter_mut().enumerate() {
-                                    let edit = ui.add(
+                                    let edit = ui.add_sized(
+                                        [headers[2 + column].1, height],
                                         egui::TextEdit::singleline(endpoint)
-                                            .desired_width(68.0)
+                                            .desired_width(0.)
                                             .id_source(("modal_line_endpoint", index, column)),
                                     );
                                     if edit.lost_focus() || edit.changed() {
@@ -203,9 +212,10 @@ impl LineTable {
                                     }
                                     response |= edit;
                                 }
-                                response |= ui.add(
+                                response |= ui.add_sized(
+                                    [headers[4].1, height],
                                     egui::TextEdit::singleline(&mut row.source)
-                                        .desired_width(56.0)
+                                        .desired_width(0.)
                                         .id_source(("modal_line_source", index)),
                                 );
                                 if checkbox_changed {
@@ -253,6 +263,15 @@ impl LineTable {
                                 ui.end_row();
                             }
                         });
+                    crate::modal_table_input::paint_grid_dividers(
+                        ui,
+                        grid_resp.response.rect,
+                        &headers,
+                        height,
+                        3.0,
+                        visible_count,
+                        p,
+                    );
                 });
         });
         action
@@ -354,6 +373,9 @@ mod tests {
         let none = egui::Modifiers::NONE;
         paint(vec![], none);
         let output = paint(vec![], none);
+        for column in ["启用", "起点", "终点", "来源"] {
+            find(&output, column);
+        }
         let first = find(&output, "1");
         let second = find(&output, "2");
         for (pos, button, modifiers) in [

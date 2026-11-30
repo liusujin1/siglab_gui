@@ -13,6 +13,7 @@ pub struct LoadReport {
     pub finished: bool,
     pub refreshing: bool,
     pub skipped: Vec<PathBuf>,
+    pub stopped_on_error: bool,
 }
 
 impl LoadReport {
@@ -25,7 +26,8 @@ impl LoadReport {
         if self.finished {
             let successes = self.successes();
             let failures = self.outcomes.len() - successes;
-            format!("{action}完成 · 成功 {successes} · 失败 {failures} · 跳过 {}", self.skipped.len())
+            let outcome = if self.stopped_on_error { "已停止" } else { "完成" };
+            format!("{action}{outcome} · 成功 {successes} · 失败 {failures} · 跳过 {}", self.skipped.len())
         } else {
             format!("正在{action} {}/{}", self.outcomes.len() + 1, self.total)
         }
@@ -48,7 +50,8 @@ impl LoadReport {
         }).collect();
         lines.extend(self.skipped.iter().map(|path| {
             let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-            format!("[跳过] {name}: 用户取消加载")
+            let reason = if self.stopped_on_error { "上一文件加载失败，未读取" } else { "用户取消加载" };
+            format!("[跳过] {name}: {reason}")
         }));
         lines.join("\n")
     }

@@ -61,6 +61,7 @@ pub fn interpolate_display(
         .filter(|(x, y)| x.is_finite() && y.is_finite() && (!frequency || *x > 0.))
         .map(|(x, y)| (x + 0., y))
         .collect();
+    // Keep the first valid input sample at a repeated X, consistently across CPU paths.
     source.sort_by(|a, b| a.0.total_cmp(&b.0));
     source.dedup_by(|a, b| a.0 == b.0);
     if source.len() < 2 {
@@ -118,6 +119,29 @@ pub fn interpolate_display(
     Ok((x, y))
 }
 
+#[cfg(test)]
+#[test]
+fn repeated_display_coordinates_keep_the_first_valid_sample() {
+    let pattern = [2., 1., 3., 1., 1., 2., 4.];
+    for length in [7, 64, 257, 1024, 65_536] {
+        let x: Vec<_> = pattern.into_iter().cycle().take(length).collect();
+        let y: Vec<_> = [20., f64::NAN, 30., 10., 11., 21., 40.]
+            .into_iter()
+            .chain((7..length).map(|index| index as f64 + 100.))
+            .collect();
+        for grid in [
+            PlotGrid::TimeStep { step_s: 1., duration_s: 3. },
+            PlotGrid::Frequency { step_hz: 1. },
+        ] {
+            let (axis, values) = interpolate_display(&x, &y, grid, false).unwrap();
+            assert_eq!(axis, [1., 2., 3., 4.]);
+            for (actual, expected) in values.iter().zip([10., 20., 30., 40.]) {
+                assert!((actual - expected).abs() < 1e-12);
+            }
+        }
+    }
+}
+
 fn step_axis(start: f64, end: f64, step: f64, frequency: bool) -> Result<Vec<f64>> {
     let tolerance = step.max(1.) * 1e-10;
     let first = ((start - tolerance) / step).ceil();
@@ -142,17 +166,19 @@ fn round_axis(value: f64) -> f64 {
 }
 
 fn value_at(source: &[(f64, f64)], input: f64) -> f64 {
-    let right = source.partition_point(|&(x, _)| x < input);
+    // Distinct frequencies can coincide after log10. An exact hit takes the
+    // last value at that coordinate, as np.interp does on the transformed axis.
+    let right = source.partition_point(|&(x, _)| x <= input);
     if right == 0 {
         return source[0].1;
     }
     let (x0, y0) = source[right - 1];
+    if x0 == input {
+        return y0;
+    }
     let Some(&(x1, y1)) = source.get(right) else {
         return y0;
     };
-    if x1 == input {
-        return y1;
-    }
     let slope = (y1 - y0) / (x1 - x0);
     let value = y0 + slope * (input - x0);
     if value.is_nan() {

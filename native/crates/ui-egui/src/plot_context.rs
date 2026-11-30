@@ -16,10 +16,8 @@ pub(super) enum Command {
     AcquisitionCursor,
     AnalysisCursor,
     ClearTips,
-    Rename,
-    LegendSize,
+    Legend,
     Delete,
-    Manage,
     Copy,
 }
 
@@ -34,10 +32,8 @@ impl Command {
             Self::AcquisitionCursor => "游标读数",
             Self::AnalysisCursor => "读数游标",
             Self::ClearTips => "清除数据标注",
-            Self::Rename => "重命名图例",
-            Self::LegendSize => "图例大小…",
+            Self::Legend => "管理当前图例",
             Self::Delete => "删除当前曲线",
-            Self::Manage => "管理当前图窗曲线",
             Self::Copy => "复制图像",
         }
     }
@@ -46,15 +42,17 @@ impl Command {
 pub(super) fn commands(kind: ContextKind) -> &'static [Command] {
     use Command::*;
     match kind {
-        ContextKind::Acquisition => &[PreviousZoom, AutoRange, Separator, AcquisitionCursor],
-        ContextKind::DetachedAcquisition => &[AutoRange, DataTip, ClearTips],
+        ContextKind::Acquisition => &[
+            PreviousZoom, AutoRange, Separator, DataTip, AcquisitionCursor, ClearTips, Separator, Legend,
+        ],
+        ContextKind::DetachedAcquisition => &[AutoRange, DataTip, ClearTips, Separator, Legend],
         ContextKind::Analysis => &[
             PreviousZoom, AutoScale, Separator, DataTip, AnalysisCursor, ClearTips, Separator,
-            Rename, LegendSize, Delete, Manage, Separator, Copy,
+            Legend, Delete, Separator, Copy,
         ],
         ContextKind::Diagnostic => &[
             PreviousZoom, AutoScale, Separator, DataTip, AnalysisCursor, ClearTips, Separator,
-            Rename, LegendSize, Separator, Copy,
+            Legend, Separator, Copy,
         ],
     }
 }

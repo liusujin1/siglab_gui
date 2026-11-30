@@ -434,7 +434,7 @@ fn read_source(path:&Path,options:&Options,cancel:&AtomicBool)->Result<Imported>
                 let table=curve_table(&curve,path.file_name().unwrap_or_default().to_string_lossy().as_ref())?;
                 return Ok(Imported{kind,source:path.to_string_lossy().into(),
                     table,
-                    dataset:None,curves:vec![curve],warnings:vec![],options:None});
+                    dataset:None,curves:vec![curve],warnings:vec![],options:Some(options.clone())});
             }
             if let Some(table)=crate::sensor_logs::table(path,&text,cancel)?{
                 return from_table(path,table,options,cancel);
@@ -447,7 +447,9 @@ fn read_source(path:&Path,options:&Options,cancel:&AtomicBool)->Result<Imported>
                 let options = Options { kind: Kind::Time, ..options.clone() };
                 return from_table(path, ide_trace_table(path, &text, cancel)?, &options, cancel);
             }
-            let table = tables::parse_text(path.file_name().unwrap_or_default().to_string_lossy().as_ref(),&text)?;
+            let table = tables::parse_text_cancellable(
+                path.file_name().unwrap_or_default().to_string_lossy().as_ref(), &text, cancel,
+            )?;
             if options.host_analysis && table.metadata.get("plot_kind").is_none()
                 && table.metadata.get("python_vna_plot_export").is_none()
             {
@@ -476,13 +478,23 @@ fn host_text_table(path: &Path, table: Table, text: &str, options: &Options, can
     }
     interpreted.headers.extend(original.headers[explicit_axis..].iter().cloned());
     let mut time_text = Vec::new();
-    for (index, row) in original.rows.iter().enumerate() {
+    let mut append = |index: usize, row: &[Cell]| -> Result<()> {
         if index % 1024 == 0 { cancelled(cancel)?; }
         let columns = &row[explicit_axis..];
-        if log_only && !columns.iter().all(|cell| cell.number().is_some()) { continue; }
+        if log_only && !columns.iter().all(|cell| cell.number().is_some()) { return Ok(()); }
         time_text.push(row[..explicit_axis].iter().map(Cell::text).collect::<Vec<_>>().join(" "));
         interpreted.rows.push(std::iter::once(Cell::Number((interpreted.rows.len() + 1) as f64))
             .chain(columns.iter().cloned()).collect());
+        Ok(())
+    };
+    if log_only {
+        for (index, row) in std::mem::take(&mut original.rows).into_iter().enumerate() {
+            append(index, &row)?;
+        }
+    } else {
+        for (index, row) in original.rows.iter().enumerate() {
+            append(index, row)?;
+        }
     }
     interpreted.metadata.insert("log_axis".into(), "sample_index".into());
     interpreted.metadata.insert("raw_time_text".into(), serde_json::to_string(&time_text)?);
@@ -514,7 +526,7 @@ pub fn inspect(path:&Path,sheet:Option<&str>,cancel:&AtomicBool)->Result<(Table,
         else if let Some(table)=crate::legacy_text::table(path,&text,cancel)?{table}
         else if text.lines().next().map_or(false,|line|line.trim().to_lowercase().starts_with("sample frequency")){
             ide_trace_table(path,&text,cancel)?
-        }else{tables::parse_text(path.file_name().unwrap_or_default().to_string_lossy().as_ref(),&text)?};
+        }else{tables::parse_text_cancellable(path.file_name().unwrap_or_default().to_string_lossy().as_ref(),&text,cancel)?};
         cancelled(cancel)?;Ok((table,vec![]))
     }
 }

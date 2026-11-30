@@ -1,14 +1,14 @@
 use crate::{external_import::Imported, format_error, session};
 use serde::{Deserialize, Serialize, ser::SerializeStruct};
-use std::{collections::HashSet, fs::File, io::{BufReader, Read, Write}, path::{Path, PathBuf},
+use std::{collections::{BTreeMap, HashSet}, fs::File, io::{BufReader, Read, Write}, path::{Path, PathBuf},
     sync::{Arc, atomic::{AtomicBool, Ordering}}};
 use vna_core::{analysis::AnalysisOptions, coupling::{Evaluation, Model}, logs, traces::{TraceKind, ValueMode},
     workspace, Dataset, Error, Result, SessionConfig};
 
-const MAX_EXPANDED: u64 = 1024 * 1024 * 1024;
+const MAX_EXPANDED: u64 = 2 * 1024 * 1024 * 1024;
 const ENTRY: &str = "project.json";
 pub const MAX_STANDALONE_TABLES: usize = 64;
-pub const MAX_STANDALONE_TABLE_CELLS: usize = 16_000_000;
+pub const MAX_STANDALONE_TABLE_CELLS: usize = 32_000_000;
 
 /// Embed an imported table and its provenance without serializing its shared raw
 /// dataset a second time. Loading reconnects that Arc to the dataset entry.
@@ -282,6 +282,33 @@ pub struct AnalysisChannelKey {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct WorkspaceControls {
+    pub analysis: AnalysisOptions,
+    pub draft: Option<workspace::BatchDerivation<workspace::DerivationTarget>>,
+    pub export_template: String,
+    pub show_page: bool,
+}
+
+impl WorkspaceControls {
+    fn validate(&self) -> Result<()> {
+        if self.export_template.len() > 1024 {
+            return Err(Error::Invalid("工程中的处理输出名称过长".into()));
+        }
+        if let Some(draft) = &self.draft {
+            draft.options.validate()?;
+            if draft.targets.is_empty() || draft.targets.len() > 128
+                || !matches!(draft.trace, TraceKind::Psd | TraceKind::Time)
+                || draft.trace == TraceKind::Time && draft.result != workspace::PsdResult::Psd
+                || draft.name_template.len() > 1024 || draft.output_unit.len() > 1024
+            {
+                return Err(Error::Invalid("工程中的处理任务无效".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Display {
     pub top: TraceKind,
@@ -294,6 +321,8 @@ pub struct Display {
     pub views: [PlotView; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub analysis_third: Option<(TraceKind, PlotView)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub analysis_third_overlays: Vec<vna_core::overlays::Capture>,
     pub overlays: vna_core::overlays::Store,
     pub vc_levels: Vec<vna_core::vc::Level>,
     pub integration_index: usize,
@@ -310,6 +339,10 @@ pub struct Display {
     pub analysis_selection: Option<Vec<AnalysisChannelKey>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub analysis_plotted_channels: Option<Vec<AnalysisChannelKey>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_log_controls: Option<HostLogControls>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_controls: Option<Box<WorkspaceControls>>,
 }
 
 fn unit_analysis_scale(value: &f64) -> bool { *value == 1. }
@@ -320,9 +353,11 @@ impl Default for Display {
     fn default() -> Self {
         Self { top: TraceKind::Time, bottom: TraceKind::Psd, value_mode: None,
             visible_channels: vec![], all_channels_hidden: false, dark: false, views: Default::default(),
-            analysis_third: None, overlays: Default::default(), vc_levels: vec![], integration_index: 1, single_plot: false,
+            analysis_third: None, analysis_third_overlays: vec![], overlays: Default::default(),
+            vc_levels: vec![], integration_index: 1, single_plot: false,
             link_x_axes: false, hold_plots: false, analysis_scale: 1., analysis_psd_from_time: false,
-            analysis_selection: None, analysis_plotted_channels: None }
+            analysis_selection: None, analysis_plotted_channels: None, host_log_controls: None,
+            workspace_controls: None }
     }
 }
 impl Display {
@@ -341,7 +376,11 @@ impl Display {
         if !ANALYSIS_SCALE_RANGE.contains(&self.analysis_scale) {
             return Err(Error::Invalid("工程的主图倍率无效".into()));
         }
+        if let Some(controls) = &self.workspace_controls {
+            controls.validate()?;
+        }
         self.overlays.validate()?;
+        vna_core::overlays::Store::validate_slot(&self.analysis_third_overlays)?;
         let views = self.views.iter().chain(self.analysis_third.iter().map(|(_, view)| view));
         for levels in std::iter::once(&self.vc_levels).chain(views.clone().filter_map(|view| view.vc_levels.as_ref())) {
             if levels.len() > 6 || levels.iter().enumerate().any(|(i, v)| levels[..i].contains(v)) {
@@ -433,6 +472,56 @@ impl Display {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LogSelection { pub source: String, pub options: logs::Options }
 
+pub const HOST_LOG_POINTS_LIMIT: usize = 8_000_000;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HostLogCurve {
+    pub selection: LogSelection,
+    pub label: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HostLogPlot {
+    pub files: Vec<String>,
+    pub curves: Vec<HostLogCurve>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HostLogControls {
+    pub current: Option<LogSelection>,
+    pub selected: Vec<String>,
+    pub ranges: BTreeMap<String, (usize, Option<usize>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed_sources: Vec<String>,
+    pub subplots: bool,
+    pub hold: bool,
+    pub show_page: bool,
+}
+
+impl LogSelection {
+    fn validate(&self, workspace: &workspace::Document) -> Result<usize> {
+        let source = workspace.log_sources.get(&self.source)
+            .ok_or_else(|| Error::Invalid("Project log source is missing".into()))?;
+        let options = &self.options;
+        let end = options.end.unwrap_or(source.rows);
+        if options.start == 0 || end < options.start || end > source.rows
+            || options.group >= source.groups.len() || options.channels.is_empty()
+            || options.channels.len() > source.headers.len()
+            || options.channels.iter().any(|i| !source.groups[options.group].indices.contains(i)) {
+            return Err(Error::Invalid("Invalid project log selection".into()));
+        }
+        let distinct: HashSet<_> = options.channels.iter().collect();
+        if distinct.len() != options.channels.len() || options.channels.iter().any(|channel|
+            !workspace.curves.iter().any(|curve|
+                curve.provenance.metadata.get("log_source").and_then(serde_json::Value::as_str) == Some(self.source.as_str())
+                && curve.provenance.metadata.get("log_channel").and_then(serde_json::Value::as_u64) == Some(*channel as u64)
+                && curve.data.axis().len() == source.rows)) {
+            return Err(Error::Invalid("Project log selection references deleted raw channels".into()));
+        }
+        Ok((end - options.start + 1).saturating_mul(options.channels.len()))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FoundationSource {
@@ -523,6 +612,8 @@ pub struct Document {
     pub log_lower: Option<LogSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_third: Option<LogSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_log_plot: Option<HostLogPlot>,
     pub mimo_model: Option<Arc<Model>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mimo_result: Option<Arc<Evaluation>>,
@@ -777,20 +868,18 @@ impl Document {
         }
         if let Some(report) = &self.foundation_report { report.validate()?; }
         for log in [&self.log_upper, &self.log_lower, &self.log_third].into_iter().flatten() {
-            let source = self.workspace.log_sources.get(&log.source).ok_or_else(|| Error::Invalid("Project log source is missing".into()))?;
-            if log.options.start == 0 || log.options.end.map_or(false, |end| end < log.options.start || end > source.rows)
-                || log.options.start > source.rows || log.options.group >= source.groups.len()
-                || log.options.channels.is_empty() || log.options.channels.len() > source.headers.len()
-                || log.options.channels.iter().any(|i| !source.groups[log.options.group].indices.contains(i)) {
-                return Err(Error::Invalid("Invalid project log selection".into()));
-            }
-            let distinct:HashSet<_> = log.options.channels.iter().collect();
-            if distinct.len()!=log.options.channels.len() || log.options.channels.iter().any(|channel|
-                !self.workspace.curves.iter().any(|curve|
-                    curve.provenance.metadata.get("log_source").and_then(serde_json::Value::as_str)==Some(log.source.as_str())
-                    && curve.provenance.metadata.get("log_channel").and_then(serde_json::Value::as_u64)==Some(*channel as u64)
-                    && curve.data.axis().len()==source.rows)) {
-                return Err(Error::Invalid("Project log selection references deleted raw channels".into()));
+            log.validate(&self.workspace)?;
+        }
+        if let Some(plot) = &self.host_log_plot {
+            let mut points = 0usize;
+            for curve in &plot.curves {
+                if curve.selection.options.channels.len() != 1 || curve.label.is_empty() {
+                    return Err(Error::Invalid("工程专题日志的曲线引用无效".into()));
+                }
+                points = points.saturating_add(curve.selection.validate(&self.workspace)?);
+                if points > HOST_LOG_POINTS_LIMIT {
+                    return Err(Error::Invalid("工程专题日志超过绘图点数上限".into()));
+                }
             }
         }
         Ok(())
@@ -808,7 +897,7 @@ impl<T: Write> Write for Cancellable<T> {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         self.check()?;
         if self.bytes.saturating_add(data.len() as u64) > MAX_EXPANDED {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Expanded project exceeds 1 GiB"));
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Expanded project exceeds 2 GiB"));
         }
         let count = self.inner.write(data)?;
         self.bytes += count as u64;
@@ -822,7 +911,7 @@ impl<T: Read> Read for Cancellable<T> {
         let count = self.inner.read(data)?;
         self.bytes = self.bytes.saturating_add(count as u64);
         if self.bytes > MAX_EXPANDED {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Expanded project exceeds 1 GiB"));
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Expanded project exceeds 2 GiB"));
         }
         Ok(count)
     }
@@ -881,7 +970,7 @@ mod tests {
             imported: None, workspace: Arc::new(workspace::Document::default()), workspace_upper: vec![],
             workspace_lower: vec![], workspace_third: vec![], last_derivation_ids: vec![],
             derivation_psd: Default::default(),
-            log_upper: None, log_lower: None, log_third: None, mimo_model: None, mimo_result: None,
+            log_upper: None, log_lower: None, log_third: None, host_log_plot: None, mimo_model: None, mimo_result: None,
             foundation_report: None, display: Display::default(),
             workspace_history: Default::default(), modal_draft: None, modal_results: Default::default() }
     }
@@ -929,6 +1018,11 @@ mod tests {
         original.display.overlays.capture(1, TraceKind::Psd, ValueMode::Db,
             "参考传感器 [V]".into(), 1, &vna_core::ground::RealCurve {
                 x: vec![1., 2., 3.], y: vec![-20., f64::NAN, 40.] }).unwrap();
+        original.display.analysis_third = Some((TraceKind::Frf, PlotView::default()));
+        original.display.analysis_third_overlays.push(vna_core::overlays::Capture::from_display(
+            TraceKind::Frf, &vna_core::traces::PowerDisplay { mode: ValueMode::Db, ..Default::default() },
+            "第三图参考".into(), 0, vec![10., 20., 30.], &[2., f64::NAN, 6.], None,
+        ).unwrap());
         original.display.vc_levels = vec![vna_core::vc::Level::B, vna_core::vc::Level::C];
         original.display.views[0].vc_levels = Some(vec![]);
         original.display.views[0].cleared = true;
@@ -944,6 +1038,9 @@ mod tests {
         assert_eq!(restored.display.vc_levels_for_plot(&restored.display.views[1]), original.display.vc_levels);
         let capture = &restored.display.overlays.slots[1][0];
         assert_eq!(capture.y, vec![Some(-20.), None, Some(40.)]);
+        let third_capture = &restored.display.analysis_third_overlays[0];
+        assert_eq!(third_capture.x, [10., 20., 30.]);
+        assert_eq!(third_capture.y, [Some(2.), None, Some(6.)]);
         assert!(restored.display.overlays.enabled);
         assert!(restored.display.link_x_axes);
         assert!(restored.display.all_channels_hidden);
@@ -952,6 +1049,7 @@ mod tests {
             "top": "time", "bottom": "psd", "dark": false
         })).unwrap();
         assert!(old.overlays.slots.iter().all(Vec::is_empty));
+        assert!(old.analysis_third_overlays.is_empty());
         assert!(old.vc_levels.is_empty());
         assert!(!old.link_x_axes);
         assert!(!old.views[0].cleared && old.views[1].interpolation.is_none());
@@ -959,6 +1057,9 @@ mod tests {
         original.display.visible_channels.push("ai0".into());
         assert!(original.validate().is_err());
         original.display.visible_channels.clear();
+        original.display.analysis_third_overlays[0].x.push(40.);
+        assert!(original.validate().is_err());
+        original.display.analysis_third_overlays[0].x.pop();
         original.display.views[1].vc_levels = Some(vec![vna_core::vc::Level::A; 2]);
         assert!(original.validate().is_err());
         original.display.views[1].vc_levels = None;

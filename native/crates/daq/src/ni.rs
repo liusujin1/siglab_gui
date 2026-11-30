@@ -62,6 +62,34 @@ pub fn enumerate() -> Result<Vec<Device>> {
     Ok(devices)
 }
 
+pub fn normalize_iepe_current_amps(current_ma: f64) -> Result<f64> {
+    if !current_ma.is_finite() || current_ma < 0.0 {
+        return Err(Error::Invalid("IEPE excitation current must be a finite non-negative value".into()));
+    }
+    let effective_ma = if current_ma == 0.0 { 2.1 } else { current_ma };
+    let target_ma = if (effective_ma - 2.1).abs() <= effective_ma.abs() { 2.1 } else { 0.0 };
+    Ok(target_ma / 1000.0)
+}
+
+pub fn validate_session_for_device(session: &SessionConfig, selected: &Device) -> Result<()> {
+    session.validate()?;
+    if session.acquisition.excitation.enabled {
+        return Err(Error::Invalid("NI AO is not qualified in native preview; excitation remains disabled".into()));
+    }
+    for channel in session.ai_channels.iter().filter(|c| c.enabled) {
+        if channel.iepe_enabled || channel.coupling.eq_ignore_ascii_case("bias") {
+            if !selected.supports_iepe {
+                return Err(Error::Backend(format!(
+                    "Selected NI device '{}' ({}) has no qualified IEPE support",
+                    selected.name, selected.product_type
+                )));
+            }
+            normalize_iepe_current_amps(channel.iepe_current_ma)?;
+        }
+    }
+    Ok(())
+}
+
 pub struct Ni {
     library: Library,
     task: Task,
@@ -71,19 +99,59 @@ pub struct Ni {
     samples: u64,
     start_ns: u64,
     running: bool,
+    state_uncertain: bool,
 }
 impl Ni {
     pub fn new() -> Result<Self> {
         Ok(Self { library: Library::system("nicaiu.dll")?, task: std::ptr::null_mut(),
-            session: SessionConfig::default(), sample_rate: 0.0, index: 0, samples: 0, start_ns: 0, running: false })
+            session: SessionConfig::default(), sample_rate: 0.0, index: 0, samples: 0, start_ns: 0,
+            running: false, state_uncertain: false })
     }
     fn clear(&mut self) -> Result<()> {
-        if self.task.is_null() { return Ok(()); }
-        unsafe {
-            let clear: TaskAction = self.library.symbol(b"DAQmxClearTask\0")?;
-            check(&self.library, clear(self.task))?;
+        if self.task.is_null() {
+            self.running = false;
+            return Ok(());
         }
-        self.task = std::ptr::null_mut(); self.running = false; Ok(())
+        let task = std::mem::replace(&mut self.task, std::ptr::null_mut());
+        self.running = false;
+        let result = unsafe {
+            let clear: TaskAction = self.library.symbol(b"DAQmxClearTask\0")?;
+            check(&self.library, clear(task))
+        };
+        self.state_uncertain = result.is_err();
+        result
+    }
+    fn configure_task(&mut self, session: &SessionConfig, selected: &Device) -> Result<f64> {
+        unsafe {
+            let create: CreateTask = self.library.symbol(b"DAQmxCreateTask\0")?;
+            check(&self.library, create(b"\0".as_ptr() as _, &mut self.task))?;
+            let add: AddVoltage = self.library.symbol(b"DAQmxCreateAIVoltageChan\0")?;
+            for channel in session.ai_channels.iter().filter(|c| c.enabled) {
+                let physical = channel.physical_name.rsplit('/').next().unwrap_or(&channel.name);
+                let physical = CString::new(format!("{}/{physical}", selected.name)).map_err(vna_formats::format_error)?;
+                let name = CString::new(channel.name.as_str()).map_err(vna_formats::format_error)?;
+                let range = if selected.product_type.contains("4431") { 10.0 } else { channel.full_scale.abs().max(0.01) };
+                check(&self.library, add(self.task, physical.as_ptr(), name.as_ptr(), -1, -range, range, 10348, std::ptr::null()))?;
+                let coupling = match channel.coupling.to_ascii_lowercase().as_str() { "dc" => 10050, _ => 10045 };
+                let set_coupling: ChannelInt = self.library.symbol(b"DAQmxSetAICoupling\0")?;
+                check(&self.library, set_coupling(self.task, name.as_ptr(), coupling))?;
+                if channel.iepe_enabled || channel.coupling.eq_ignore_ascii_case("bias") {
+                    let set_source: ChannelInt = self.library.symbol(b"DAQmxSetAIExcitSrc\0")?;
+                    let set_type: ChannelInt = self.library.symbol(b"DAQmxSetAIExcitVoltageOrCurrent\0")?;
+                    let set_value: ChannelFloat = self.library.symbol(b"DAQmxSetAIExcitVal\0")?;
+                    let current_amps = normalize_iepe_current_amps(channel.iepe_current_ma)?;
+                    check(&self.library, set_type(self.task, name.as_ptr(), 10134))?;
+                    check(&self.library, set_source(self.task, name.as_ptr(), 10200))?;
+                    check(&self.library, set_value(self.task, name.as_ptr(), current_amps))?;
+                }
+            }
+            let timing: Timing = self.library.symbol(b"DAQmxCfgSampClkTiming\0")?;
+            check(&self.library, timing(self.task, b"\0".as_ptr() as _, session.acquisition.sample_rate,
+                10280, 10123, (session.acquisition.sample_rate as u64 * 4).max(session.acquisition.frame_size as u64 * 8)))?;
+            let rate: GetRate = self.library.symbol(b"DAQmxGetSampClkRate\0")?;
+            check(&self.library, rate(self.task, &mut self.sample_rate))?;
+        }
+        Ok(self.sample_rate)
     }
 }
 impl Backend for Ni {
@@ -98,37 +166,15 @@ impl Backend for Ni {
             Some(name) => devices.iter().find(|d| d.name == name),
             None => devices.iter().find(|d| d.product_type.contains("4431")).or(devices.first()),
         }.ok_or_else(|| Error::Backend("No matching NI device".into()))?;
+        validate_session_for_device(session, selected)?;
         self.session = session.clone();
-        unsafe {
-            let create: CreateTask = self.library.symbol(b"DAQmxCreateTask\0")?;
-            check(&self.library, create(b"\0".as_ptr() as _, &mut self.task))?;
-            let add: AddVoltage = self.library.symbol(b"DAQmxCreateAIVoltageChan\0")?;
-            for channel in session.ai_channels.iter().filter(|c| c.enabled) {
-                let physical = channel.physical_name.rsplit('/').next().unwrap_or(&channel.name);
-                let physical = CString::new(format!("{}/{physical}", selected.name)).map_err(vna_formats::format_error)?;
-                let name = CString::new(channel.name.as_str()).map_err(vna_formats::format_error)?;
-                let range = if selected.product_type.contains("4431") { 10.0 } else { channel.full_scale.abs().max(0.01) };
-                check(&self.library, add(self.task, physical.as_ptr(), name.as_ptr(), -1, -range, range, 10348, std::ptr::null()))?;
-                let coupling = match channel.coupling.to_ascii_lowercase().as_str() { "dc" => 10050, _ => 10045 };
-                let set_coupling: ChannelInt = self.library.symbol(b"DAQmxSetAICoupling\0")?;
-                check(&self.library, set_coupling(self.task, name.as_ptr(), coupling))?;
-                if channel.iepe_enabled || channel.coupling == "bias" {
-                    if !selected.supports_iepe { return Err(Error::Backend("Selected NI device has no qualified IEPE support".into())); }
-                    let set_source: ChannelInt = self.library.symbol(b"DAQmxSetAIExcitSrc\0")?;
-                    let set_type: ChannelInt = self.library.symbol(b"DAQmxSetAIExcitVoltageOrCurrent\0")?;
-                    let set_value: ChannelFloat = self.library.symbol(b"DAQmxSetAIExcitVal\0")?;
-                    check(&self.library, set_type(self.task, name.as_ptr(), 10134))?;
-                    check(&self.library, set_source(self.task, name.as_ptr(), 10200))?;
-                    check(&self.library, set_value(self.task, name.as_ptr(), channel.iepe_current_ma / 1000.0))?;
-                }
+        match self.configure_task(session, selected) {
+            Ok(rate) => Ok(rate),
+            Err(error) => {
+                let _ = self.clear();
+                Err(error)
             }
-            let timing: Timing = self.library.symbol(b"DAQmxCfgSampClkTiming\0")?;
-            check(&self.library, timing(self.task, b"\0".as_ptr() as _, session.acquisition.sample_rate,
-                10280, 10123, (session.acquisition.sample_rate as u64 * 4).max(session.acquisition.frame_size as u64 * 8)))?;
-            let rate: GetRate = self.library.symbol(b"DAQmxGetSampClkRate\0")?;
-            check(&self.library, rate(self.task, &mut self.sample_rate))?;
         }
-        Ok(self.sample_rate)
     }
     fn start(&mut self) -> Result<()> {
         if self.task.is_null() { return Err(Error::Backend("NI task is not configured".into())); }
@@ -136,7 +182,8 @@ impl Backend for Ni {
             let start: TaskAction = self.library.symbol(b"DAQmxStartTask\0")?;
             check(&self.library, start(self.task))?;
         }
-        self.start_ns = vna_formats::recording::unix_ns(); self.samples = 0; self.index = 0; self.running = true; Ok(())
+        self.start_ns = vna_formats::recording::unix_ns(); self.samples = 0; self.index = 0;
+        self.running = true; self.state_uncertain = false; Ok(())
     }
     fn read(&mut self, stop: &AtomicBool) -> Result<Option<Frame>> {
         if !self.running || stop.load(Ordering::Acquire) { return Ok(None); }
@@ -162,11 +209,85 @@ impl Backend for Ni {
     }
     fn stop(&mut self) -> Result<()> {
         if !self.running { return Ok(()); }
-        unsafe {
+        self.running = false;
+        let result = unsafe {
             let stop: TaskAction = self.library.symbol(b"DAQmxStopTask\0")?;
-            check(&self.library, stop(self.task))?;
-        }
-        self.running = false; Ok(())
+            check(&self.library, stop(self.task))
+        };
+        self.state_uncertain = result.is_err();
+        result
     }
+    fn state_uncertain(&self) -> bool { self.state_uncertain }
 }
 impl Drop for Ni { fn drop(&mut self) { let _ = self.stop(); let _ = self.clear(); } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(product_type: &str, supports_iepe: bool, supports_output: bool) -> Device {
+        Device {
+            name: "DevTest".into(),
+            backend: "ni".into(),
+            product_type: product_type.into(),
+            ai_channels: (0..4).map(|i| format!("DevTest/ai{i}")).collect(),
+            supports_iepe,
+            supports_output,
+            calibration_verified: false,
+            is_simulated: Some(true),
+        }
+    }
+
+    #[test]
+    fn ni_preflight_rejects_unqualified_ao_and_unsupported_iepe_by_model() {
+        let usb4431 = device("USB-4431", true, true);
+        let usb6000 = device("USB-6000", false, false);
+
+        let mut ao_session = SessionConfig::default();
+        ao_session.acquisition.excitation.enabled = true;
+        let ao_err = validate_session_for_device(&ao_session, &usb4431).unwrap_err().to_string();
+        assert!(ao_err.contains("NI AO"));
+
+        let mut iepe_session = SessionConfig::default();
+        iepe_session.ai_channels[0].iepe_enabled = true;
+        iepe_session.ai_channels[0].iepe_current_ma = 2.1;
+        assert!(validate_session_for_device(&iepe_session, &usb4431).is_ok());
+        let iepe_err = validate_session_for_device(&iepe_session, &usb6000).unwrap_err().to_string();
+        assert!(iepe_err.contains("IEPE"));
+
+        let mut bias_session = SessionConfig::default();
+        bias_session.ai_channels[1].coupling = "BIAS".into();
+        assert!(validate_session_for_device(&bias_session, &usb6000).is_err());
+        assert!(validate_session_for_device(&bias_session, &usb4431).is_ok());
+    }
+
+    #[test]
+    fn ni_iepe_current_normalizes_to_supported_values_and_rejects_invalid() {
+        assert!((normalize_iepe_current_amps(0.0).unwrap() - 0.0021).abs() < 1e-12);
+        assert!((normalize_iepe_current_amps(2.1).unwrap() - 0.0021).abs() < 1e-12);
+        assert!((normalize_iepe_current_amps(4.0).unwrap() - 0.0021).abs() < 1e-12);
+        assert!(normalize_iepe_current_amps(-0.5).is_err());
+        assert!(normalize_iepe_current_amps(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn ni_backend_handles_missing_device_and_unconfigured_start_safely() {
+        let Ok(mut ni) = Ni::new() else {
+            return;
+        };
+        assert!(!ni.state_uncertain());
+        assert!(ni.start().is_err());
+
+        let mut ao_session = SessionConfig::default();
+        ao_session.acquisition.excitation.enabled = true;
+        assert!(ni.configure(&ao_session, Some("DevDoesNotExist")).is_err());
+        assert!(ni.task.is_null());
+        assert!(!ni.state_uncertain());
+
+        let missing = ni.configure(&SessionConfig::default(), Some("DevDoesNotExist"));
+        assert!(missing.is_err());
+        assert!(ni.task.is_null());
+        assert!(ni.start().is_err());
+        assert!(!ni.state_uncertain());
+    }
+}

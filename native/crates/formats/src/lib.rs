@@ -21,6 +21,8 @@ pub mod recorded_vna;
 pub mod sdm;
 pub mod sensor_logs;
 pub mod project;
+pub mod updater;
+mod updater_http;
 
 use ndarray::{Array0, Array1};
 use ndarray_npy::{NpzReader, NpzWriter};

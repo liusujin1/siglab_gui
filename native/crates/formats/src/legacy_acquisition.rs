@@ -1,4 +1,4 @@
-use super::{display_settings, matrix_at, object_rows, scalar, text_at, LegacyDisplay};
+use super::{display_settings, legacy_display_settings, matrix_at, object_rows, scalar, text_at, LegacyDisplay};
 use crate::mat::{MatReader, MatValue};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
@@ -16,7 +16,75 @@ pub fn read_acquisition_settings(path: &Path) -> Result<LegacyAcquisition> {
     parse(&fields, super::matlab_view_limits(path))
 }
 
-fn parse(fields: &BTreeMap<String, MatValue>, matlab_limits: bool) -> Result<LegacyAcquisition> {
+pub fn read_configuration_only(path: &Path) -> Result<Option<LegacyAcquisition>> {
+    let fields = MatReader::open(path)?.read_all()?;
+    let Some(slm) = fields.get("SLm").filter(|value| value.fields().is_some()) else { return Ok(None); };
+    let has_measurement = [("scmeas", &["tdmeas", "fft", "aspec", "acor"][..]),
+        ("xcmeas", &["xfer", "coh", "cspec", "ccor", "imp"][..])].into_iter().any(|(key, names)| {
+        object_rows(slm.field(key)).into_iter().flatten().any(|row| {
+            names.iter().any(|name| row.get(*name).is_some_and(|value| !value.numbers().is_empty()))
+        })
+    });
+    if has_measurement || (!fields.contains_key("PythonVNAConfiguration_json")
+        && !(fields.get("key").is_some_and(|key| key.text() == "DSPt vna_2 file") && fields.contains_key("hdlg1_s1")))
+    {
+        return Ok(None);
+    }
+    let settings = if let Some(value) = fields.get("PythonVNAConfiguration_json") {
+        let document: Value = serde_json::from_str(value.text())?;
+        let version = document["version"].as_u64();
+        if !matches!(version, Some(1 | 2)) {
+            return Err(Error::Invalid("VNA 纯配置版本不受支持".into()));
+        }
+        let session: SessionConfig = serde_json::from_value(document["session"].clone())?;
+        session.validate()?;
+        let names: Vec<_> = session.ai_channels.iter().map(|channel| channel.name.clone()).collect();
+        let slots: Vec<_> = (0..names.len()).collect();
+        let mut display = display_settings(&fields, &slots, &names, false);
+        if version == Some(1) {
+            restore_configuration_channel_ids(&mut display, legacy_display_settings(&fields, &slots, &names, false), &session);
+        }
+        LegacyAcquisition { session, display, notices: Vec::new() }
+    } else {
+        let mut settings = parse(&fields, super::matlab_view_limits(path))?;
+        settings.session.title = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        settings.session.notes = fields.get("Cmprssd_Notes").map_or("", MatValue::text).to_owned();
+        settings
+    };
+    Ok(Some(settings))
+}
+
+fn restore_configuration_channel_ids(display: &mut LegacyDisplay, legacy: LegacyDisplay, session: &SessionConfig) {
+    let resolve_label = |label: &str| {
+        let mut candidates = session.ai_channels.iter().filter(|channel| channel.enabled && channel.display_name() == label);
+        let channel = candidates.next()?;
+        candidates.next().is_none().then(|| channel.name.clone())
+    };
+    for (panel, legacy) in display.panels.iter_mut().zip(legacy.panels) {
+        let Some(panel) = panel else { continue; };
+        if let Some(selection) = &mut panel.channels {
+            // The VNA channel mask keeps physical slots even when labels are duplicated.
+            *selection = legacy.as_ref().and_then(|panel| panel.channels.clone())
+                .unwrap_or_else(|| selection.iter().filter_map(|label| resolve_label(label)).collect());
+        }
+        if let Some(label) = &panel.reference {
+            panel.reference = resolve_label(label).or_else(|| legacy.as_ref()?.reference.clone());
+        }
+        if let Some(label) = &panel.xy_channel {
+            panel.xy_channel = resolve_label(label).or_else(|| legacy.as_ref()?.xy_channel.clone());
+        }
+    }
+}
+
+pub(crate) fn parse(fields: &BTreeMap<String, MatValue>, matlab_limits: bool) -> Result<LegacyAcquisition> {
+    parse_settings(fields, matlab_limits, false)
+}
+
+pub(crate) fn parse_measurement(fields: &BTreeMap<String, MatValue>, matlab_limits: bool) -> Result<LegacyAcquisition> {
+    parse_settings(fields, matlab_limits, true)
+}
+
+fn parse_settings(fields: &BTreeMap<String, MatValue>, matlab_limits: bool, archived_measurement: bool) -> Result<LegacyAcquisition> {
     let slm = fields.get("SLm").filter(|value| value.fields().is_some())
         .ok_or_else(|| Error::Invalid("旧版 VNA 缺少 SLm 配置".into()))?;
     let numbers = |key| fields.get(key).map_or(&[][..], MatValue::numbers);
@@ -68,7 +136,9 @@ fn parse(fields: &BTreeMap<String, MatValue>, matlab_limits: bool) -> Result<Leg
         let enabled = matrix_at(dialog, index, 1).or_else(|| matrix_at(chan_stat, index, 1))
             .map_or_else(|| stored.get(index).is_some_and(Option::is_some), |value| value != 0.0);
         if index >= 4 {
-            if enabled { return Err(Error::Invalid(format!("旧版 VNA 启用了第 {} 个输入，采集界面支持四通道", index + 1))); }
+            if enabled && !archived_measurement {
+                return Err(Error::Invalid(format!("旧版 VNA 启用了第 {} 个输入，采集界面支持四通道", index + 1)));
+            }
             continue;
         }
         let entry = |field| stored.get(index).copied().flatten().and_then(|row| row.get(field));
@@ -192,6 +262,8 @@ fn parse(fields: &BTreeMap<String, MatValue>, matlab_limits: bool) -> Result<Leg
         notices.push("已恢复旧版相关补零，频谱计算使用前半帧，原始采样完整保留".into());
     }
     let mode = at(trigger, 6).unwrap_or(1.0).round() as usize;
+    config.trigger.pretrigger_samples = at(trigger, 2).unwrap_or(0.0).round() as i64;
+    config.trigger.slope = if at(trigger, 4) == Some(1.0) { "falling" } else { "rising" }.into();
     if (2..=5).contains(&mode) {
         let source = (at(trigger, 0).unwrap_or(1.0).round() as usize).checked_sub(1)
             .and_then(|index| live_channels.get(index)).filter(|channel| channel.enabled);
@@ -207,8 +279,6 @@ fn parse(fields: &BTreeMap<String, MatValue>, matlab_limits: bool) -> Result<Leg
                 config.trigger.source.clone_from(&source.name);
                 config.trigger.level = threshold;
                 config.trigger.level_percent = (threshold <= scale && source.full_scale > 0.0).then_some(threshold / scale * 100.0);
-                config.trigger.pretrigger_samples = at(trigger, 2).unwrap_or(0.0).round() as i64;
-                config.trigger.slope = if at(trigger, 4) == Some(1.0) { "falling" } else { "rising" }.into();
                 notices.push("旧版触发阈值已映射为双极性软件触发".into());
             } else { notices.push("旧触发阈值为零，已保留自由运行".into()); }
         } else { notices.push("旧版外部/AO 或未启用通道触发，已保留自由运行".into()); }
@@ -236,6 +306,33 @@ mod tests {
     use super::*;
     use crate::legacy_vna::{numeric, structure};
 
+    #[test]
+    fn version_one_display_recovers_duplicate_labels_from_physical_slots() {
+        let mut session = SessionConfig::default();
+        session.ai_channels[1].label = "response".into();
+        session.ai_channels[2].label = "response".into();
+        let mut display: LegacyDisplay = serde_json::from_value(serde_json::json!({
+            "single": true,
+            "panels": [{
+                "trace": "xy", "log_axes": [false, false], "xy_channel": "ai2",
+                "xy_x_mode": "real", "channels": ["ai1"], "reference": "ai0",
+                "integration_index": 1
+            }, null]
+        })).unwrap();
+        let fields = super::super::measurement_variables(&session, None, None, Some(&display), None).unwrap();
+        let names: Vec<_> = session.ai_channels.iter().map(|channel| channel.name.clone()).collect();
+        let legacy = legacy_display_settings(&fields, &[0, 1, 2, 3], &names, false);
+        let saved = display.panels[0].as_mut().unwrap();
+        saved.channels = Some(vec!["response".into()]);
+        saved.xy_channel = Some("response".into());
+        saved.reference = Some(session.ai_channels[0].display_name().into());
+        restore_configuration_channel_ids(&mut display, legacy, &session);
+        let restored = display.panels[0].as_ref().unwrap();
+        assert_eq!(restored.channels.as_deref(), Some(&["ai1".into()][..]));
+        assert_eq!(restored.xy_channel.as_deref(), Some("ai2"));
+        assert_eq!(restored.reference.as_deref(), Some("ai0"));
+    }
+
     fn settings_only() -> BTreeMap<String, MatValue> {
         [
             ("SLm".into(), structure(1, 1, vec![BTreeMap::new()])),
@@ -253,7 +350,9 @@ mod tests {
 
     #[test]
     fn settings_without_time_data_keep_disabled_slots_and_channel_calibration() {
-        let data = parse(&settings_only(), false).unwrap();
+        let mut fields = settings_only();
+        fields.insert("hdlg2_s1".into(), numeric(vec![1., 0., -10., 9., 0., 0., 1.]));
+        let data = parse(&fields, false).unwrap();
         let config = data.session.acquisition;
         assert_eq!(config.sample_rate, 2560.0);
         assert_eq!(config.bandwidth_hz, 1000.0);
@@ -261,6 +360,8 @@ mod tests {
         assert_eq!(config.averaging.count, 12);
         assert_eq!(config.averaging.mode, "peak");
         assert_eq!(config.overlap_percent, 50);
+        assert!(!config.trigger.enabled);
+        assert_eq!(config.trigger.pretrigger_samples, -10);
         let channels = data.session.ai_channels;
         assert!(channels[0].enabled && channels.iter().skip(1).all(|channel| !channel.enabled));
         assert_eq!(channels[0].label, "传感器");
@@ -280,6 +381,10 @@ mod tests {
             dims: vec![5, 2], imaginary: vec![], real: vec![1.; 10],
         });
         assert!(matches!(parse(&fields, false), Err(Error::Invalid(message)) if message.contains("第 5 个输入")));
+        let archived = parse_measurement(&fields, false).unwrap();
+        assert_eq!(archived.session.ai_channels.len(), 4);
+        assert!(archived.session.ai_channels.iter().all(|channel| channel.enabled));
+        assert_eq!(archived.session.acquisition.bandwidth_hz, 1000.);
     }
 
     #[test]

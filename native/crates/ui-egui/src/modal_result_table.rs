@@ -95,6 +95,7 @@ pub(super) fn render(
             let header = row_rect(table, 0);
             ui.painter().rect_filled(header, 0., p.cell_bg);
             cells(ui, header, HEADERS.map(|(label, _)| label), p);
+            ui.painter().hline(header.x_range(), header.bottom(), egui::Stroke::new(1.0, p.border));
             let hovered = response.hover_pos();
             for (index, mode) in modes.iter().enumerate() {
                 let rect = row_rect(table, index + 1);
@@ -110,6 +111,7 @@ pub(super) fn render(
                     p.card_bg
                 };
                 ui.painter().rect_filled(rect, 0., fill);
+                ui.painter().hline(rect.x_range(), rect.bottom(), egui::Stroke::new(0.75, p.subtle_border));
                 let values = row_values(index, mode);
                 cells(ui, rect, values.each_ref().map(String::as_str), p);
                 if let Some(pos) = pos {
@@ -117,6 +119,13 @@ pub(super) fn render(
                         .clone()
                         .on_hover_text(&values[column_at(table, pos.x)]);
                 }
+            }
+            let mut col_x = table.left();
+            for (col_idx, &(_, col_w)) in HEADERS.iter().enumerate() {
+                if col_idx > 0 {
+                    ui.painter().vline(col_x, table.y_range(), egui::Stroke::new(0.75, p.subtle_border));
+                }
+                col_x += col_w;
             }
             if let Some((row, column)) = selection.current {
                 let rect = row_rect(table, row + 1);

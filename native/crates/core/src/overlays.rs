@@ -77,13 +77,13 @@ pub struct Store {
 }
 impl Store {
     pub fn validate(&self) -> Result<()> {
-        if self.slots.iter().any(|v| v.len() > MAX_CAPTURES)
-            || self.slots.iter().flatten().map(|v| v.x.len()).sum::<usize>() > MAX_POINTS {
-            return Err(Error::Invalid("Overlay storage limit exceeded".into()));
-        }
-        for capture in self.slots.iter().flatten() { capture.validate()?; }
-        Ok(())
+        validate_slots(self.slots.iter().map(Vec::as_slice))
     }
+
+    pub fn validate_slot(captures: &[Capture]) -> Result<()> {
+        validate_slots([captures])
+    }
+
     pub fn capture(&mut self, slot: usize, trace: TraceKind, mode: ValueMode,
         name: String, color: usize, curve: &RealCurve) -> Result<()> {
         self.capture_display(slot, trace, &crate::traces::PowerDisplay { mode, ..Default::default() }, name, color, curve)
@@ -120,6 +120,18 @@ impl Store {
             .filter(|v| v.trace == trace && v.mode == display.mode && v.integration_index == display.integration_index).collect()
     }
     pub fn clear(&mut self) { self.slots = Default::default(); }
+}
+
+fn validate_slots<'a>(slots: impl IntoIterator<Item = &'a [Capture]>) -> Result<()> {
+    let mut points = 0;
+    for slot in slots {
+        points += slot.iter().map(|capture| capture.x.len()).sum::<usize>();
+        if slot.len() > MAX_CAPTURES || points > MAX_POINTS {
+            return Err(Error::Invalid("Overlay storage limit exceeded".into()));
+        }
+        for capture in slot { capture.validate()?; }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

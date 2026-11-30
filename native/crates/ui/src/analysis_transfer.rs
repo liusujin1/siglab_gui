@@ -10,7 +10,7 @@ pub(super) fn open(
     let from = executable.map(Path::to_owned).map_or_else(std::env::current_exe, Ok)?;
     let target = from.with_file_name("VIanalysis.exe");
     if !target.is_file() {
-        return Err(Error::Invalid("请将 VIanalysis.exe 与 PythonVNATest.exe 放在同一发行目录".into()));
+        return Err(Error::Invalid("请将 VIanalysis.exe 与 VNATest.exe 放在同一发行目录".into()));
     }
     let document = document(snapshot, display, notes, workspace, &cancel)?;
     if cancel.load(Ordering::Relaxed) { return Ok(()); }
@@ -109,7 +109,7 @@ fn capture_document(
         session: session.clone(),
         notes: notes.clone(),
         active_dataset: Some(1),
-        workspace: Arc::new(workspace.document.clone()),
+        workspace: Arc::clone(&workspace.document),
         datasets: vec![DatasetEntry {
             id: 1, source, options, session, notes, recorded_vna: recorded,
             dataset: Arc::new(dataset), analysis: None, frame: None, measurement: None, imported: None,

@@ -4,11 +4,12 @@
 
 预览包中的 `PythonVNATest.exe` 和 `VIanalysis.exe` 直接打开 egui 主界面，
 继续共用 Rust 采集宿主、分析核心和按需加载的格式 DLL。egui 使用 OpenGL，
-用户现场确认 Win7 和内网共享盘启动正常、加载快。旧 Win32/GDI 界面只在
+用户已确认早期预览可在 Win7 和内网共享盘快速启动。旧 Win32/GDI 界面只在
 `vna-native-check.exe` 中保留作对照，运行时加 `--analysis-ui` 可打开分析侧对照窗口。
 
-两个 egui 主程序的完成度、剩余功能、后续开发批次和测试节奏见
-[Rust 重构现状与后续计划](docs/migration-roadmap.md)。下方的历史功能说明包含 Win32 对照界面和共享核心的实现记录。
+两个 egui 主程序的剩余差异、验收证据和下一批开发顺序见
+[双软件对齐清单与执行计划](docs/parity-plan.md)。
+[迁移路线图](docs/migration-roadmap.md)和下方的功能说明保留历史实现记录。
 
 本目录属于当前 `codex/rust-native-migration` worktree 的后续实现。
 D 盘 `codex/rust-native-foundation` 的模拟预览是另一套实现，
@@ -188,7 +189,7 @@ DASP 样本根据文件声明的 24 位 ADC 量化参数换算为原始电压。
   软件触发检测原始电压绝对值越过阈值，支持正负脉冲、跨包预触发和首帧后自由运行。
   超时只更新等待状态，不增加平均次数；设备读取错误仍按错误处理。
 - 参数窗口可配置线性/指数/峰值平均、力窗、响应指数窗、双击和过载剔除，
-  以及智能选锤的参考组、一致性、判定通道/频带和工程单位力峰值限制。
+  以及智能选锤的参考组、判定频带和工程单位力峰值限制。第 2 至 4 路中任一启用的响应通道符合参考组的一致性要求即可通过。
   首锤更新软件量程和软件触发阈值，保留原始电压，并明确记录未重配硬件。
   未合格数据仍更新原始时域预览，不能污染频谱平均；选锤历史最多保留 200 条。
   采集会话参数可以单独保存为 JSON 并重新读取。
@@ -224,7 +225,8 @@ DASP 样本根据文件声明的 24 位 ADC 量化参数换算为原始电压。
   新写入的 VNA 可分别恢复手动横轴和纵轴范围；没有明确显示范围的历史文件继续自动调整纵轴。
   旧文件的幅值谱和谱密度显示遵循每幅图保存的窗函数修正开关。
   实测幅值谱和 PSD 在 dB 模式下使用文件中的通道参考值，并随显示单位同步换算。
-  应用 VNA 图形设置时优先绘制所选通道及参考通道对应的存档谱。重新计算成功后切换到计算结果。
+  在 VIanalysis 的「帮助 → 工程和文件 → 应用 VNA 图形设置」可恢复存档显示设置。
+  恢复后优先绘制所选通道及参考通道对应的存档谱。重新计算成功后切换到计算结果。
 - MAT/HDF5 底层依赖静态链接进按需加载的 `vna_formats.dll`。
 - NI、世敖 USB 和回放后端已有实现。用户已确认世敖设备验证完成。
   NI USB-4431 在 Windows 11 上通过四路 AC/DC 采集、软件触发、短录、重复启停和线缆重接后恢复采集。
@@ -271,6 +273,8 @@ DASP 样本根据文件声明的 24 位 ADC 量化参数换算为原始电压。
   可指定记录任意位置的分析区间，或分块导出完整原始 CSV。
   独立分段可直接打开或回放，保留原记录中的时间偏移和纳秒时间戳。
   采集参数的“连续记录”页可选择二进制或文本 DAT，并设置分段时长。
+  活动清单在首帧、切换分段和约 250 毫秒的采集检查点更新。正常停止时同步
+  最后一段并提交完整清单。
   文本 DAT 落盘保留回放已有的逐样本纳秒时间戳，Python 版可读取分段。
   普通 DAT 对已扫描的区间复用字节索引，以加快重复定位。
 - 模态窗口可从曲线工作区载入复数 FRF，编辑测点/坐标/方向、驱动点、
@@ -406,10 +410,8 @@ Welch/周期图/Matlab 风格谱估计、速度/位移换算、相关函数及�
 文本保留逐样本 Unix 时间戳；没有设备计数证据时不宣称设备侧连续性通过。
 MAT 导出是原始电压快照，
 不代表完整复刻所有历史 VNA 结构。JSON 可保存会话和当前计算结果。
-尚未迁移的业务包括完整历史会话界面状态、全部曲线交互、真实设备激励、
-完整历史工程互读、
-部分历史格式和正式更新系统。MIMO 仍要求通道顺序和物理单位明确匹配，
-界面和 Trace 的全部操作仍待逐项验收。
+历史会话、格式互读和曲线交互的覆盖范围见[对齐清单](docs/parity-plan.md)。
+设备激励按型号与驱动能力限制开放。MIMO 要求通道顺序和物理单位明确匹配。
 
 ## 运行
 
@@ -426,9 +428,9 @@ Win7 的现场反馈覆盖启动，设备驱动和采集功能需在该环境单
 ## 构建与检查
 
 在当前 worktree 根目录运行 `build_native_preview.bat`。
-脚本依次编译格式 DLL、运行 Rust 测试、生成 release 程序，
+脚本依次编译格式 DLL、运行 Rust 测试、生成 Release 程序，
 验证随包 DLL 的 VNA/MAT/NPZ/CSV 数据往返，
-以及两个尺寸下的模拟采集、分析载入和退出，再压缩 ZIP/7z。
+以及两个尺寸下的模拟采集、分析载入和退出。ZIP/7z 在解包并逐文件核对哈希后交付。
 日常开发集中完成同一业务的一组修改，运行受影响模块的检查和定向回归。
 整套 Rust 工作区测试安排在候选版本冻结后。同一候选快照已有全量通过记录时，
 构建预览可使用 `-SkipTests`，仍保留随包文件验证和两个 egui 主程序的窗口冒烟。
@@ -439,25 +441,35 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native\scripts\build-preview
 
 优先复用当前仓库或主仓库 `build/rust-demo-tools` 中的 Rust 1.77.2；
 也可以传入 `-ToolDirectory`。格式 DLL 构建需要 CMake、Windows SDK
-和 Visual Studio 2026 C++ Build Tools，依赖源码按固定 SHA256 校验。
+和 Visual Studio 2022 或 2026 C++ Build Tools，依赖源码按固定 SHA256 校验。
 后续构建只更新发生变化的依赖，不依赖 Python 环境。
 
-输出到当前 worktree 的：
-
-```text
-dist/PythonVNA_Native_Extended_Preview_v0.95.0/
-dist/PythonVNA_Native_Extended_Preview_v0.95.0.zip
-dist/PythonVNA_Native_Extended_Preview_v0.95.0.7z
-```
+构建默认在 `$env:T3_BUILD_CACHE\dist\vna` 下生成带时间戳的候选目录和压缩包。
+未设置该变量时使用当前工作树的 `dist`。可用 `-OutputDirectory` 指定新候选路径。
+第三方声明嵌入 `vna_app.dll`，可从 VNATest 的「文件」或 VIanalysis 的「帮助」菜单查看。
 
 清单保留预览通道、源码分支、工具链和文件 SHA256。
 打包不触及正式 Python 更新服务。每个压缩包检查不超过 49,000,000 字节。
-`native/target/preview-verification` 保存本地测试输出。设置 `CARGO_TARGET_DIR`
-可以把 Cargo 构建和窗口测试输出放到其他磁盘。
+候选清单和测试输出保存在 `candidate-verification` 下。设置 `VNA_NATIVE_BUILD_ROOT`
+时使用该根目录，未设置时使用 `native/target`。
+
+### 日常界面联调
+
+从 `native/` 运行 `cargo +1.77.2 ui-preview`，构建两个 GUI 入口和 `vna_app.dll`。开发配置启用
+增量编译，程序在 Cargo 构建目录下的 `x86_64-pc-windows-msvc/debug/`。
+测试旧 VNA、MAT 或 HDF5 前，将 `VNA_FORMATS_DLL` 指向已构建的
+`native/target/format-bridge/Release/vna_formats.dll`。
+
+日常联调、定向测试和打包使用同一个本地 `CARGO_TARGET_DIR`。开发与 Release 产物
+分别保存在同一目录的不同配置下。Cargo 默认最多同时编译两个任务，可用
+`CARGO_BUILD_JOBS` 调整。Release 使用跨 crate 链接优化来控制体积，界面改动后
+仍可能需要重新优化和链接两个主程序。集中验收时再运行 `build-preview.ps1`。
 
 ## 验收状态
 
-D 阶段剩余离线工作按[开发计划](docs/migration-roadmap.md#d-阶段离线开发计划)推进。
-世敖设备和 NI 常用输入流程已有实测记录。Win7 和内网共享盘的启动反馈已登记，
-冷、热启动耗时和其余现场项目见阶段验收表。
-13 小时连续记录从本轮排除。在线更新与回滚安排在 E 阶段。
+当前试用包为 `dist/PythonVNA_Native_Extended_Preview_v0.95.0-batch6`，包含
+`PythonVNAUpdater.exe`。两款程序的检查更新、ZIP 全量及增量、采集停机与记录封存、
+本机 UNC 更新已通过候选验收。`update_config.example.json` 用于配置独立试用清单。
+世敖设备和 NI 常用输入流程已有实测记录，13 小时连续记录排除在本轮之外。
+按[第 7 批现场清单](docs/stage-d-preview-checklist.md)核对当前候选的目标系统、远程共享盘、
+更新回滚、设备及实测数据，再按[执行顺序](docs/parity-plan.md#执行顺序)准备正式候选。

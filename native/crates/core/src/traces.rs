@@ -117,6 +117,16 @@ pub fn spectral_values(
             }
         }).collect();
     }
+    if order != 0 && matches!(kind, TraceKind::Fft | TraceKind::Frf | TraceKind::CrossSpectrum)
+        && display.mode == ValueMode::PhaseU
+    {
+        // NumPy's unwrap accumulates NaN from the first undefined bin after spectral scaling.
+        if let Some(gap) = samples.iter().position(|value| !value.re.is_finite() || !value.im.is_finite()) {
+            let mut result = transform(&samples[..gap], display.mode);
+            result.resize(samples.len(), f64::NAN);
+            return result;
+        }
+    }
     transform(samples, display.mode)
 }
 
@@ -376,16 +386,20 @@ mod tests {
         assert!((integrated.y[1] + 0.5 / PI).abs() < 1e-12);
     }
     #[test]
-    fn spectral_display_integration_keeps_dc_undefined_and_phase_unwrap_local() {
+    fn spectral_display_integration_propagates_undefined_dc_in_unwrapped_phase() {
         let display = PowerDisplay { mode: ValueMode::PhaseU, integration_index: 2, ..Default::default() };
         let frequencies = [0., 10., 20.];
         let samples = [Complex64::new(1., 0.); 3];
-        let frf = spectral_values(TraceKind::Frf, &frequencies, &samples, &display);
-        assert!(frf[0].is_nan());
-        assert_eq!(&frf[1..], &[-90., -90.]);
-        let cross = spectral_values(TraceKind::CrossSpectrum, &frequencies, &samples, &display);
-        assert!(cross[0].is_nan());
-        assert_eq!(&cross[1..], &[0., 0.]);
+        for (kind, phase) in [(TraceKind::Frf, -90.), (TraceKind::CrossSpectrum, 0.)] {
+            let integrated = spectral_values(kind, &frequencies, &samples, &display);
+            assert!(integrated.iter().all(|value| value.is_nan()));
+            let positive = spectral_values(kind, &frequencies[1..], &samples[1..], &display);
+            assert_eq!(positive, vec![phase; 2]);
+            let wrapped = PowerDisplay { mode: ValueMode::Phase, ..display.clone() };
+            let wrapped = spectral_values(kind, &frequencies, &samples, &wrapped);
+            assert!(wrapped[0].is_nan());
+            assert_eq!(&wrapped[1..], &[phase; 2]);
+        }
     }
     #[test]
     fn correlation_full_lags_match_direct_definition() {

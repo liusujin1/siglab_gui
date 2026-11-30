@@ -52,6 +52,7 @@ pub(super) fn document(snapshot: &Snapshot, display: Display,
         log_upper:snapshot.log_upper.as_ref().map(|p|LogSelection{source:p.source.clone(),options:p.options.clone()}),
         log_lower:snapshot.log_lower.as_ref().map(|p|LogSelection{source:p.source.clone(),options:p.options.clone()}),
         log_third:snapshot.log_third.as_ref().map(|p|LogSelection{source:p.source.clone(),options:p.options.clone()}),
+        host_log_plot: snapshot.log_page.as_deref().map(crate::host_logs::Plot::project),
         mimo_model:snapshot.mimo_model.clone(), mimo_result:snapshot.mimo_result.clone(),
         foundation_report:snapshot.foundation_report.clone(), display,
     }
@@ -89,8 +90,8 @@ fn restore_log(selection:Option<LogSelection>,workspace:&vna_core::workspace::Do
     let Some(selection)=selection else{return Ok(None)};
     let source=workspace.log_sources.get(&selection.source).ok_or_else(||Error::Invalid("工程日志源不存在".into()))?;
     let curves=workspace.curves.iter().filter(|curve|curve.provenance.metadata.get("log_source")
-        .and_then(serde_json::Value::as_str)==Some(selection.source.as_str())).cloned().collect::<Vec<_>>();
-    let curves=vna_core::logs::select(source,&curves,&selection.options,cancel)?;
+        .and_then(serde_json::Value::as_str)==Some(selection.source.as_str()));
+    let curves=vna_core::logs::select_from(source,curves,&selection.options,cancel)?;
     Ok(Some(Arc::new(LogPlot{source:selection.source,options:selection.options,curves})))
 }
 
@@ -102,14 +103,14 @@ pub(super) fn load(path:&Path,state:&Arc<Mutex<Snapshot>>,
 
 pub(super) fn restore(document: Document, state:&Arc<Mutex<Snapshot>>,
     workspace:&Arc<Mutex<vna_core::workspace::Workspace>>,cancel:Arc<AtomicBool>)->Result<()>{
-    let candidate_workspace=vna_core::workspace::Workspace::from_history(document.workspace.as_ref().clone(), document.workspace_history)?;
+    let candidate_workspace=vna_core::workspace::Workspace::from_history(document.workspace, document.workspace_history)?;
     let mut candidate=Snapshot::default();
     candidate.session=document.session;
     candidate.session.title=document.title;
     candidate.notes=document.notes;
     candidate.readme=document.readme;
     candidate.imported=document.imported.map(|v|v.reconnect(None));
-    candidate.workspace=Arc::new(candidate_workspace.document.clone());
+    candidate.workspace=Arc::clone(&candidate_workspace.document);
     candidate.workspace_can_undo=candidate_workspace.can_undo();
     candidate.workspace_can_redo=candidate_workspace.can_redo();
     candidate.project_modal_draft=document.modal_draft;
@@ -125,15 +126,33 @@ pub(super) fn restore(document: Document, state:&Arc<Mutex<Snapshot>>,
     candidate.mimo_model=document.mimo_model;
     candidate.mimo_result=document.mimo_result;
     candidate.foundation_report=document.foundation_report;
-    candidate.tables = document.tables;
+    candidate.tables = document.tables.into_iter().map(|mut entry| {
+        if entry.readme.is_none() && entry.source.parent().is_some() {
+            let readme = vna_formats::text::read_condition_notes(&entry.source, false);
+            if readme.path.is_some() {
+                if entry.notes.trim().is_empty() {
+                    entry.notes = readme.notes("").to_owned();
+                }
+                entry.readme = Some(Arc::new(readme));
+            }
+        }
+        entry
+    }).collect();
     candidate.next_table_id = candidate.tables.iter().map(|entry| entry.id + 1).max().unwrap_or(1);
-    for (index,entry) in document.datasets.into_iter().enumerate(){
+    for (index,mut entry) in document.datasets.into_iter().enumerate(){
         if cancel.load(Ordering::Relaxed){return Ok(());}
         update(state,|view|view.status=format!("恢复数据集 {}…",index+1));
         let (analysis,frame,measurement,session)=prepare_entry(&entry.dataset,&entry.options,Some(entry.session),state,&cancel)?;
         let imported=entry.imported.map(|v|v.reconnect(Some(entry.dataset.clone())));
         candidate.next_dataset_id=candidate.next_dataset_id.max(entry.id+1);
         let archived_spectra = if entry.archived_spectra.is_empty() { entry.vna_curves.clone() } else { entry.archived_spectra };
+        if entry.readme.is_none() && entry.source.parent().is_some() {
+            let recording = entry.dataset.metadata.contains_key("recording_source");
+            let readme = vna_formats::text::read_condition_notes(&entry.source, recording);
+            if readme.path.is_some() {
+                entry.readme = Some(Arc::new(readme));
+            }
+        }
         candidate.datasets.push(DatasetEntry{id:entry.id,source:entry.source,dataset:entry.dataset,
             options:entry.options,analysis,frame,measurement,
             session,notes:entry.notes,readme:entry.readme,imported,
@@ -169,6 +188,9 @@ pub(super) fn restore(document: Document, state:&Arc<Mutex<Snapshot>>,
     candidate.log_upper=restore_log(document.log_upper,&candidate.workspace,&cancel)?;
     candidate.log_lower=restore_log(document.log_lower,&candidate.workspace,&cancel)?;
     candidate.log_third=restore_log(document.log_third,&candidate.workspace,&cancel)?;
+    if let Some(plot) = document.host_log_plot {
+        candidate.log_page = Some(Arc::new(crate::host_logs::Plot::restore(&candidate.workspace, plot, &cancel)?));
+    }
     candidate.project_display=Some(Arc::new(document.display));
     candidate.status="分析工程已恢复".into();
     if cancel.load(Ordering::Relaxed){return Ok(());}

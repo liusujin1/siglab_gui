@@ -384,37 +384,48 @@ impl QualityDialog {
         serde_json::to_string_pretty(report).map(Self).map_err(|error| error.to_string())
     }
 
-    pub(crate) fn render(&self, ctx: &egui::Context, status: &mut Option<String>) -> bool {
-        let screen = ctx.screen_rect();
+    pub(crate) fn render(
+        &self, ctx: &egui::Context, directory: &mut Option<PathBuf>, status: &mut Option<String>,
+    ) -> bool {
         let id = egui::Id::new("acquisition_quality_report");
-        crate::acquisition_setup::modal_backdrop(ctx, id);
         let mut open = true;
-        egui::Window::new("采集质量报告（电压统计）")
-            .id(id)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .default_width(640f32.min((screen.width() - 48.).max(260.)))
-            .collapsible(false)
-            .open(&mut open)
+        let p = Palette::of(ctx.style().visuals.dark_mode);
+        let (window, body) = crate::acquisition_setup::file_menu_window(
+            ctx, id, "采集质量报告（电压统计）", egui::vec2(640., 460.), p, &mut open);
+        window
+            .min_size(body.min(egui::vec2(360., 180.)))
+            .resizable(true)
             .show(ctx, |ui| {
+                ui.set_min_size(ui.available_size());
                 ui.label("DC 均值 / RMS / AC RMS / 峰峰值 / 接近量程比例 / 吞吐率");
-                egui::ScrollArea::vertical().max_height((screen.height() - 160.).clamp(100., 380.)).show(ui, |ui| {
-                    let mut text = self.0.as_str();
-                    ui.add(egui::TextEdit::multiline(&mut text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
-                });
-                if ui.button("导出 JSON 报告").clicked() {
-                    if let Some(path) = dialogs::save_file("导出采集质量报告", "acquisition_quality.json", "json", &[("JSON (*.json)", "*.json")]) {
-                        use std::io::Write;
-                        let result = vna_formats::session::atomic_write(&path, |file| {
-                            file.write_all(b"\xef\xbb\xbf")?;
-                            file.write_all(self.0.as_bytes())?;
-                            Ok(())
-                        });
-                        *status = Some(match result {
-                            Ok(()) => format!("已导出质量报告：{}", path.display()),
-                            Err(error) => format!("导出失败：{error}"),
-                        });
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    if ui.add_sized([ui.available_width(), 26.], egui::Button::new("导出 JSON 报告")).clicked() {
+                        if let Some(path) = dialogs::save_file_in("导出采集质量报告", "acquisition_quality.json",
+                            "json", &[("JSON (*.json)", "*.json")], directory.as_deref()) {
+                            use std::io::Write;
+                            let result = vna_formats::session::atomic_write(&path, |file| {
+                                file.write_all(b"\xef\xbb\xbf")?;
+                                file.write_all(self.0.as_bytes())?;
+                                Ok(())
+                            });
+                            *status = Some(match result {
+                                Ok(()) => {
+                                    *directory = path.parent().map(Path::to_owned);
+                                    format!("已导出质量报告：{}", path.display())
+                                }
+                                Err(error) => format!("导出失败：{error}"),
+                            });
+                        }
                     }
-                }
+                    let height = ui.available_height();
+                    egui::ScrollArea::vertical().max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            let mut text = self.0.as_str();
+                            ui.add(egui::TextEdit::multiline(&mut text).font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY));
+                        });
+                    });
+                });
             });
         open && !ctx.input(|input| input.key_pressed(egui::Key::Escape))
     }
@@ -423,7 +434,7 @@ impl QualityDialog {
 #[cfg(test)]
 #[test]
 fn quality_report_opens_only_after_acquisition_and_can_be_dismissed() {
-    use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, Shape, Vec2};
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, Vec2};
     use vna_core::quality::Report;
 
     assert!(QualityDialog::open(None).is_err());
@@ -431,21 +442,51 @@ fn quality_report_opens_only_after_acquisition_and_can_be_dismissed() {
         format: "test", backend: "replay".into(), frames: 1, elapsed_seconds: 1.,
         bytes_read: 8, bytes_per_second: 8., channels: Default::default(), note: "",
     };
-    let dialog = QualityDialog::open(Some(&report)).unwrap();
+    let mut dialog = QualityDialog::open(Some(&report)).unwrap();
     assert_eq!(serde_json::from_str::<serde_json::Value>(&dialog.0).unwrap()["frames"], 1);
+    dialog.0 = dialog.0.repeat(20);
     let ctx = egui::Context::default();
+    crate::theme::install_cjk_fonts(&ctx);
+    crate::theme::apply_theme(&ctx, false);
     let mut open = false;
+    let mut directory = None;
     let mut paint = |events| {
         ctx.run(RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960., 600.))),
             events, ..Default::default()
         }, |ctx| {
-            open = dialog.render(ctx, &mut None);
+            open = dialog.render(ctx, &mut directory, &mut None);
         })
     };
     paint(vec![]);
     assert!(paint(vec![]).shapes.iter().any(|shape| matches!(&shape.shape,
         Shape::Text(text) if text.galley.job.text == "导出 JSON 报告")));
+    let bounds = || ctx.read_response(egui::Id::new("acquisition_quality_report").with("move")).unwrap().rect;
+    let original = bounds();
+    for _ in 0..30 { paint(vec![]); }
+    assert!((bounds().height() - 460.).abs() < 12., "{:?}", bounds());
+    assert!((bounds().height() - original.height()).abs() < 2., "{:?}", bounds());
+    assert!((original.width() - 640.).abs() < 12. && (original.height() - 460.).abs() < 12., "{original:?}");
+    let drag = |from, to| {
+        let button = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        [vec![Event::PointerMoved(from), button(from, true)],
+            vec![Event::PointerMoved(to)], vec![button(to, false)]]
+    };
+    let title = original.left_top() + egui::vec2(100., 14.);
+    for events in drag(title, title + egui::vec2(28., 18.)) { paint(events); }
+    paint(vec![]);
+    let moved = bounds();
+    assert!(moved.left() > original.left() + 20. && moved.top() > original.top() + 10.);
+    let corner = moved.right_bottom() - egui::vec2(1., 1.);
+    for events in drag(corner, corner + egui::vec2(30., 20.)) { paint(events); }
+    let output = paint(vec![]);
+    let resized = bounds();
+    assert!(resized.width() > moved.width() + 20. && resized.height() > moved.height() + 10.);
+    assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+        Shape::Text(text) if text.galley.job.text == "导出 JSON 报告"
+            && resized.contains(text.pos + text.galley.size()))));
     paint(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true,
         repeat: false, modifiers: Modifiers::NONE }]);
     assert!(!open);
@@ -462,9 +503,8 @@ impl DaspPreview {
     fn new(path: PathBuf, import: vna_formats::dasp::Import, session: &SessionConfig) -> Self {
         let targets = dasp_targets(session);
         let rows = import.channels.iter().map(|channel| {
-            let target = channel.index.checked_sub(1).and_then(|index| {
-                targets.iter().find(|&&(number, _)| number == index)
-            }).or_else(|| targets.first());
+            let target = targets.iter().find(|&&(number, _)| number == channel.index)
+                .or_else(|| targets.first());
             (true, target.map(|(_, name)| (*name).to_owned()))
         }).collect();
         Self { path, import, rows, error: None }
@@ -507,8 +547,12 @@ impl AcquisitionViewState {
         self.dasp_preview.is_some()
     }
 
-    pub(crate) fn choose_dasp(&mut self, session: &SessionConfig, status: &mut Option<String>) {
-        let Some(path) = dialogs::open_file("导入 DASP 通道参数", &[("DASP 参数 (*.ini;*.par)", "*.ini;*.par")]) else {
+    pub(crate) fn choose_dasp(
+        &mut self, session: &SessionConfig, directory: Option<&Path>, status: &mut Option<String>,
+    ) {
+        let Some(path) = dialogs::open_files_in(
+            "导入 DASP 参数", &[("DASP 参数 (*.ini *.par)", "*.ini;*.par")], false, directory,
+        ).into_iter().next() else {
             return;
         };
         match vna_formats::dasp::load_channels(&path) {
@@ -520,72 +564,122 @@ impl AcquisitionViewState {
     pub(crate) fn render_dasp_dialog(
         &mut self, ctx: &egui::Context, session: &SessionConfig, idle: bool,
         p: Palette, status: &mut Option<String>,
-    ) -> Option<SessionConfig> {
+    ) -> Option<(SessionConfig, PathBuf)> {
         let preview = self.dasp_preview.as_mut()?;
-        let screen = ctx.screen_rect();
         let id = egui::Id::new("dasp_import_preview");
-        crate::acquisition_setup::modal_backdrop(ctx, id);
         let targets = dasp_targets(session);
         let mut open = true;
         let mut cancel = false;
         let mut result = None;
-        egui::Window::new("导入 DASP 通道参数（预览）")
-            .id(id)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .default_width(720f32.min((screen.width() - 48.).max(260.)))
-            .collapsible(false)
-            .open(&mut open)
+        let (window, body) = crate::acquisition_setup::file_menu_window(
+            ctx, id, "导入 DASP 通道参数（预览）", egui::vec2(720., 390.), p, &mut open);
+        window
+            .min_size(body.min(egui::vec2(470., 265.)))
+            .resizable(true)
             .show(ctx, |ui| {
-                ui.label(preview.path.display().to_string());
-                ui.add_enabled_ui(idle, |ui| {
-                    egui::ScrollArea::both().max_height((screen.height() - 175.).clamp(100., 265.)).show(ui, |ui| {
-                        egui::Grid::new("dasp_preview_grid").striped(true).show(ui, |ui| {
-                            for title in ["导入", "源通道", "标签 / 传感器", "原灵敏度", "EU/Volt", "单位", "目标通道"] {
-                                ui.strong(title);
-                            }
-                            ui.end_row();
-                            for (ch, (selected, target)) in preview.import.channels.iter().zip(&mut preview.rows) {
-                                ui.checkbox(selected, "");
-                                ui.label(format!("CH {}", ch.index));
-                                ui.label(&ch.label).on_hover_text(&ch.transducer);
-                                ui.label(format!("{} {}", ch.source_sensitivity, ch.voltage_unit));
-                                ui.label(format!("{:.10}", ch.eu_per_volt))
-                                    .on_hover_text(format!("Gain={}；External gain={}", ch.gain, ch.external_gain));
-                                ui.label(&ch.unit);
-                                let current = targets.iter().find(|(_, name)| target.as_deref() == Some(name))
-                                    .map_or_else(|| "请选择".into(), |(index, _)| format!("CH {}", index + 1));
-                                egui::ComboBox::from_id_source(("dasp_target", ch.index)).selected_text(current).show_ui(ui, |ui| {
-                                    for (index, name) in &targets {
-                                        ui.selectable_value(target, Some((*name).to_owned()), format!("CH {}", index + 1));
+                ui.set_min_size(ui.available_size());
+                let path = preview.path.display().to_string();
+                ui.add(egui::Label::new(&path).truncate(true)).on_hover_text(path);
+                let note = "按原灵敏度换算为 EU/Volt，Gain 和 External gain 在工程量换算中各除一次。\n\
+                    可按传感器选择导入目标通道；多个源参数不能同时导入同一目标。\n\
+                    仅导入标签、启用状态、单位与灵敏度；保留当前零漂、量程、耦合和 IEPE。";
+                let note_size = ui.painter().layout(note.into(), egui::TextStyle::Body.resolve(ui.style()),
+                    p.text, ui.available_width()).size();
+                let warning_height = if preview.import.rejected.is_empty() { 0. } else { 74. };
+                let error_height = preview.error.as_ref().map_or(0., |_| {
+                    ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y
+                });
+                let footer_height = note_size.y + warning_height + error_height + 24. + 3. * ui.spacing().item_spacing.y;
+                let review_height = (ui.available_height() - footer_height).max(40.);
+                const TITLES: [&str; 7] = ["导入", "源通道", "标签 / 传感器", "原灵敏度", "EU/Volt", "单位", "目标通道"];
+                const WIDTHS: [f32; 7] = [32., 54., 156., 66., 78., 46., 88.];
+                let row_height = ui.spacing().interact_size.y;
+                egui::Frame::none().fill(p.control_bg).stroke(egui::Stroke::new(1., p.border))
+                    .inner_margin(egui::Margin::same(4.)).show(ui, |ui| {
+                    ui.add_enabled_ui(idle, |ui| {
+                        egui::ScrollArea::horizontal()
+                            .max_height((review_height - 10.).max(30.))
+                            .auto_shrink([false, true]).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for (title, width) in TITLES.into_iter().zip(WIDTHS) {
+                                    ui.add_sized([width, row_height],
+                                        egui::Label::new(egui::RichText::new(title).color(p.text).strong()));
+                                }
+                            });
+                            ui.separator();
+                            egui::ScrollArea::vertical().max_height(ui.available_height().max(24.))
+                                .auto_shrink([false, false]).show(ui, |ui| {
+                                egui::Grid::new("dasp_preview_grid").striped(true).show(ui, |ui| {
+                                for (ch, (selected, target)) in preview.import.channels.iter().zip(&mut preview.rows) {
+                                    ui.add_sized([WIDTHS[0], row_height], egui::Checkbox::new(selected, ""));
+                                    let label = if ch.transducer.is_empty() {
+                                        ch.label.clone()
+                                    } else {
+                                        format!("{}\n{}", ch.label, ch.transducer)
+                                    };
+                                    let cells = [
+                                        format!("CH {}", ch.index + 1),
+                                        label,
+                                        vna_core::units::format_significant(ch.source_sensitivity, 6),
+                                        vna_core::units::format_significant(ch.eu_per_volt, 10),
+                                        ch.unit.clone(),
+                                    ];
+                                    for (index, text) in cells.into_iter().enumerate() {
+                                        let cell = ui.add_sized([WIDTHS[index + 1], row_height],
+                                            egui::Label::new(&text).wrap(index == 1).truncate(index != 1));
+                                        if index == 3 {
+                                            cell.on_hover_text(format!(
+                                                "灵敏度：{} {}/({})\nGain={}；External gain={}\n\
+                                                 EU/Volt = 1 / (灵敏度 × 电压单位换算 × Gain × External gain)\n\
+                                                 仅用于工程量折算，不写入硬件增益。",
+                                                ch.source_sensitivity, ch.voltage_unit, ch.unit, ch.gain, ch.external_gain));
+                                        } else {
+                                            cell.on_hover_text(text);
+                                        }
                                     }
+                                    let current = targets.iter().find(|(_, name)| target.as_deref() == Some(name))
+                                        .map_or_else(|| "请选择".into(), |(index, _)| format!("CH {}", index + 1));
+                                    egui::ComboBox::from_id_source(("dasp_target", ch.index))
+                                        .width(WIDTHS[6]).selected_text(current).show_ui(ui, |ui| {
+                                        for (index, name) in &targets {
+                                            ui.selectable_value(target, Some((*name).to_owned()), format!("CH {}", index + 1));
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
                                 });
-                                ui.end_row();
-                            }
+                            });
                         });
                     });
                 });
-                ui.label("仅导入标签、启用状态、单位与灵敏度。量程、耦合、IEPE 和零漂设置保留。");
-                if !preview.import.rejected.is_empty() {
-                    ui.collapsing("以下通道未导入", |ui| {
-                        for notice in &preview.import.rejected { ui.label(notice); }
-                    });
-                }
                 if let Some(error) = &preview.error {
-                    ui.colored_label(p.danger, error);
+                    ui.add(egui::Label::new(egui::RichText::new(error).color(p.danger)).truncate(true))
+                        .on_hover_text(error);
                 }
-                ui.horizontal(|ui| {
+                ui.label(note);
+                if !preview.import.rejected.is_empty() {
+                    egui::ScrollArea::vertical().id_source("dasp_rejected")
+                        .max_height(warning_height - ui.spacing().item_spacing.y)
+                        .auto_shrink([false, false]).show(ui, |ui| {
+                            ui.colored_label(p.danger, "以下通道未导入：");
+                            for notice in &preview.import.rejected { ui.label(notice); }
+                        });
+                }
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 24.),
+                    egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    cancel = ui.add_sized([72., 24.], egui::Button::new("取消")).clicked();
                     if ui.add_enabled(idle && preview.rows.iter().any(|(checked, _)| *checked),
-                        egui::Button::new("应用选中")).clicked()
+                        egui::Button::new("应用选中").min_size(egui::vec2(85., 24.))).clicked()
                     {
                         match preview.apply(session) {
                             Ok((mapped, count)) => {
                                 *status = Some(format!("已导入 {count} 个通道的传感器参数，硬件配置保持原值"));
-                                result = Some(mapped);
+                                result = Some((mapped, preview.path.clone()));
                             }
                             Err(error) => preview.error = Some(error.to_string()),
                         }
                     }
-                    cancel = ui.button("取消").clicked();
                 });
             });
         if !open || cancel || result.is_some()
@@ -626,7 +720,7 @@ fn dasp_preview_keeps_explicit_targets_and_rejects_duplicates_atomically() {
         voltage_unit: "mV",
         transducer: String::new(),
     };
-    let import = Import { channels: vec![make_source(1), make_source(2)], rejected: vec![] };
+    let import = Import { channels: vec![make_source(0), make_source(1)], rejected: vec![] };
     let mut preview = DaspPreview::new("Channel.ini".into(), import, &session);
     assert_eq!(preview.rows, [(true, Some("ai0".into())), (true, Some("ai1".into()))]);
     preview.rows[0].1 = Some("ai1".into());
@@ -638,7 +732,7 @@ fn dasp_preview_keeps_explicit_targets_and_rejects_duplicates_atomically() {
     assert_eq!(count, 1);
     let mut expected = session.clone();
     let destination = &mut expected.ai_channels[0];
-    destination.label = "Sensor 2".into();
+    destination.label = "Sensor 1".into();
     destination.enabled = true;
     destination.engineering_unit = "N".into();
     destination.sensitivity = 20.;
@@ -648,17 +742,35 @@ fn dasp_preview_keeps_explicit_targets_and_rejects_duplicates_atomically() {
     assert!(preview.apply(&session).unwrap_err().to_string().contains("ai1"));
 
     let solo = SessionConfig { ai_channels: vec![SessionConfig::default().ai_channels[0].clone()], ..Default::default() };
-    let import = Import { channels: vec![make_source(1), make_source(2)], rejected: vec![] };
+    let directory = std::env::temp_dir().join(format!("vna-dasp-dialog-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("Channel.ini");
+    std::fs::write(&path, "[DEFAULT]\nGain=2\nExternal gain=5\n\
+        [Channel 2]\nLabel=Sensor 3\nSensitivity=10\nVoltage Unit=mV\nUnit=N\nTransducer=Force sensor\n\
+        [Channel 0]\nLabel=Sensor 1\nSensitivity=20\nVoltage Unit=mV\nUnit=N\n\
+        [Channel 3]\nInner gain=2\n").unwrap();
+    let import = vna_formats::dasp::load_channels(&path).unwrap();
+    assert_eq!(import.rejected.len(), 1);
+    let original = SessionConfig::default();
+    let default_preview = DaspPreview::new(path.clone(), vna_formats::dasp::load_channels(&path).unwrap(), &original);
+    assert_eq!(default_preview.rows, [(true, Some("ai2".into())), (true, Some("ai0".into()))]);
+    let (mapped, count) = default_preview.apply(&original).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(mapped.ai_channels[2].label, "Sensor 3");
+    assert_eq!(mapped.ai_channels[2].sensitivity, 10.);
+    assert_eq!(mapped.ai_channels[1], original.ai_channels[1]);
     let mut state = AcquisitionViewState {
-        dasp_preview: Some(DaspPreview::new("Channel.ini".into(), import, &solo)),
+        dasp_preview: Some(DaspPreview::new(path.clone(), import, &solo)),
         ..Default::default()
     };
     assert_eq!(state.dasp_preview.as_ref().unwrap().rows, [(true, Some("ai0".into())), (true, Some("ai0".into()))]);
     assert!(state.dasp_preview.as_ref().unwrap().apply(&solo).is_err());
-    state.dasp_preview.as_mut().unwrap().rows[1].0 = false;
+    state.dasp_preview.as_mut().unwrap().rows[0].0 = false;
 
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, Vec2};
     let ctx = egui::Context::default();
+    crate::theme::install_cjk_fonts(&ctx);
+    crate::theme::apply_theme(&ctx, false);
     let mut action = None;
     let mut status = None;
     let mut frame = |events| {
@@ -669,17 +781,24 @@ fn dasp_preview_keeps_explicit_targets_and_rejects_duplicates_atomically() {
             action = state.render_dasp_dialog(ctx, &solo, true, Palette::of(false), &mut status);
         })
     };
-    frame(vec![]);
+    for _ in 0..30 { frame(vec![]); }
     let output = frame(vec![]);
+    let bounds = ctx.read_response(egui::Id::new("dasp_import_preview").with("move")).unwrap().rect;
+    assert!((bounds.width() - 720.).abs() < 12. && (bounds.height() - 390.).abs() < 12., "{bounds:?}");
     let button = output.shapes.iter().find_map(|shape| match &shape.shape {
-        Shape::Text(text) if text.galley.job.text == "应用选中" => Some(text.pos + text.galley.size() * 0.5),
+        Shape::Text(text) if text.galley.job.text == "应用选中"
+            && bounds.contains(text.pos + text.galley.size()) => Some(text.pos + text.galley.size() * 0.5),
         _ => None,
     }).expect("DASP apply button fits in the preview dialog");
     let pointer = |pressed| Event::PointerButton { pos: button, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
     frame(vec![Event::PointerMoved(button), pointer(true)]);
     frame(vec![pointer(false)]);
-    assert_eq!(action.unwrap().ai_channels[0].label, "Sensor 1");
+    let (session, source) = action.unwrap();
+    assert_eq!(session.ai_channels[0].label, "Sensor 1");
+    assert_eq!(source, path);
     assert!(state.dasp_preview.is_none());
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(directory).unwrap();
 }
 
 pub fn render_acquisition_settings_page(
@@ -1168,7 +1287,7 @@ fn render_defaults_dasp_tab(
                 theme::section_title(ui, "导入 DASP 通道传感器参数", Some("支持 Channel.ini / CH n.par，仅映射工程单位灵敏度"), p);
                 ui.add_space(6.0);
                 if ui.button("选择 DASP 通道文件…").clicked() {
-                    state.choose_dasp(session, status_toast);
+                    state.choose_dasp(session, None, status_toast);
                 }
             });
         });

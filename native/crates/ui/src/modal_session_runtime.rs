@@ -133,7 +133,7 @@ pub(super) fn load(
         return Ok(());
     }
     let published = changed.then(|| {
-        let document = Arc::new(candidate.document.clone());
+        let document = Arc::clone(&candidate.document);
         let undo = candidate.can_undo();
         let redo = candidate.can_redo();
         *workspace.lock().unwrap_or_else(|error| error.into_inner()) = candidate;

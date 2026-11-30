@@ -101,7 +101,7 @@ fn same_curve(a: &WorkspaceCurve, b: &WorkspaceCurve) -> bool {
     }
 }
 
-fn original_ids(curves: &[WorkspaceCurve], workspace: &Document) -> Result<Vec<u64>> {
+pub(crate) fn original_ids(curves: &[WorkspaceCurve], workspace: &Document) -> Result<Vec<u64>> {
     curves.iter().map(|source| {
         if source.id != 0 { return Ok(source.id); }
         let mut matches = workspace.curves.iter().filter(|curve| same_curve(source, curve)
@@ -192,6 +192,7 @@ fn refresh_dataset(mut entry: DatasetEntry, state: &Arc<Mutex<Snapshot>>, worksp
     entry.readme = Some(Arc::new(readme));
     entry.source_curve_ids = ids;
     let logs = refresh_log_views(state, &candidate.document, &entry.source_curve_ids, cancel)?;
+    let host_log = refresh_host_log(state, &candidate.document, &entry.source_curve_ids, cancel)?;
     if cancel.load(Ordering::Relaxed) { return Ok(()); }
     install_workspace(state, workspace, candidate, |view| {
         if view.active_dataset == Some(entry.id) {
@@ -201,6 +202,7 @@ fn refresh_dataset(mut entry: DatasetEntry, state: &Arc<Mutex<Snapshot>>, worksp
         }
         if let Some(previous) = view.datasets.iter_mut().find(|item| item.id == entry.id) { *previous = entry; }
         [view.log_upper, view.log_lower, view.log_third] = logs;
+        view.log_page = host_log;
     });
     Ok(())
 }
@@ -228,6 +230,7 @@ fn refresh_table(mut entry: TableEntry, state: &Arc<Mutex<Snapshot>>, workspace:
         if cells > MAX_STANDALONE_TABLE_CELLS { return Err(Error::Invalid("刷新后的表格超过当前工程容量".into())); }
     }
     let logs = refresh_log_views(state, &candidate.document, &ids, cancel)?;
+    let host_log = refresh_host_log(state, &candidate.document, &ids, cancel)?;
     if cancel.load(Ordering::Relaxed) { return Ok(()); }
     install_workspace(state, workspace, candidate, |view| {
         if view.active_table == Some(entry.id) {
@@ -237,8 +240,15 @@ fn refresh_table(mut entry: TableEntry, state: &Arc<Mutex<Snapshot>>, workspace:
         }
         if let Some(previous) = view.tables.iter_mut().find(|item| item.id == entry.id) { *previous = entry; }
         [view.log_upper, view.log_lower, view.log_third] = logs;
+        view.log_page = host_log;
     });
     Ok(())
+}
+
+fn refresh_host_log(state: &Arc<Mutex<Snapshot>>, workspace: &Document, ids: &[u64],
+    cancel: &AtomicBool) -> Result<Option<Arc<crate::host_logs::Plot>>> {
+    let plot = state.lock().unwrap_or_else(|error| error.into_inner()).log_page.clone();
+    crate::host_logs::Plot::refresh(plot, workspace, ids, cancel)
 }
 
 fn refresh_log_views(state: &Arc<Mutex<Snapshot>>, workspace: &Document, ids: &[u64],
@@ -268,7 +278,7 @@ fn refresh_log_views(state: &Arc<Mutex<Snapshot>>, workspace: &Document, ids: &[
 
 fn install_workspace(state: &Arc<Mutex<Snapshot>>, workspace: &Arc<Mutex<Workspace>>, candidate: Workspace,
     publish: impl FnOnce(&mut Snapshot)) {
-    let document = Arc::new(candidate.document.clone());
+    let document = Arc::clone(&candidate.document);
     let (undo, redo) = (candidate.can_undo(), candidate.can_redo());
     *workspace.lock().unwrap_or_else(|error| error.into_inner()) = candidate;
     update(state, |view| {

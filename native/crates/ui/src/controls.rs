@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "legacy-win32-ui"), allow(dead_code))]
 use std::path::PathBuf;
 use vna_core::{Error,Result};
 use windows_sys::Win32::{Foundation::*,Graphics::Gdi::HFONT,System::LibraryLoader::GetModuleHandleW,

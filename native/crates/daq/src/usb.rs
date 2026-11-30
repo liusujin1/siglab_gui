@@ -200,11 +200,25 @@ pub struct Usb {
     profile_digest: String, device_identity: String,
     startup_zeros: Option<StartupZeros>, settled_seconds: f64,
 }
+const BUILTIN_USB2404_PROFILE: &[u8] = include_bytes!("../../../../profiles/USB2404_DASP_modes.json");
+
 pub fn read_profile(path: &std::path::Path) -> Result<(Vec<u8>, serde_json::Value)> {
     use std::io::Read;
     const LIMIT: u64 = 1024 * 1024;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    let bytes = match std::fs::File::open(path) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+            bytes
+        }
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && path.file_name().and_then(|name| name.to_str()) == Some("USB2404_DASP_modes.json") =>
+        {
+            BUILTIN_USB2404_PROFILE.to_vec()
+        }
+        Err(err) => return Err(err.into()),
+    };
     let profile = validate_profile(&bytes)?;
     Ok((bytes, profile))
 }
@@ -685,5 +699,14 @@ mod tests {
         assert!(start.elapsed() >= minimum);
         stop.store(true, Ordering::Release);
         assert!(!settle(Instant::now(), Duration::from_secs(1), &stop));
+    }
+    #[test]
+    fn missing_default_usb_profile_falls_back_to_embedded_dasp_profile() {
+        let missing_default = std::env::temp_dir().join("nonexistent_vna_dir").join("USB2404_DASP_modes.json");
+        let (bytes, profile) = read_profile(&missing_default).expect("embedded USB2404 profile fallback should succeed");
+        assert!(!bytes.is_empty());
+        assert_eq!(profile["transport"], "usb");
+        let other_missing = std::env::temp_dir().join("nonexistent_vna_dir").join("other.json");
+        assert!(read_profile(&other_missing).is_err(), "unrelated missing profile must still fail");
     }
 }

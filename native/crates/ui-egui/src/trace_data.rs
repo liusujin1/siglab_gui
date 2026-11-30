@@ -135,13 +135,7 @@ impl File<'_> {
             let df = rate / self.sample_count() as f64;
             return [df, last as f64 * df];
         }
-        let range = self
-            .imported
-            .curves
-            .iter()
-            .find(|curve| curve.trace == TraceKind::Frf)
-            .map(|curve| curve.data.axis())
-            .unwrap_or_default();
+        let range = self.transfer_frequencies();
         [
             range
                 .iter()
@@ -150,6 +144,11 @@ impl File<'_> {
                 .unwrap_or(0.),
             range.last().copied().unwrap_or(0.),
         ]
+    }
+
+    pub fn transfer_frequencies(&self) -> &[f64] {
+        self.imported.curves.iter().find(|curve| curve.trace == TraceKind::Frf)
+            .map(|curve| curve.data.axis()).unwrap_or_default()
     }
 }
 

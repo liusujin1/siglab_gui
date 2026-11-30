@@ -12,7 +12,8 @@ use vna_core::{
 
 #[path = "legacy_acquisition.rs"]
 mod acquisition;
-pub use acquisition::{read_acquisition_settings, LegacyAcquisition};
+pub use acquisition::{read_acquisition_settings, read_configuration_only, LegacyAcquisition};
+pub(crate) use acquisition::parse_measurement as parse_measurement_settings;
 
 pub(crate) fn numeric(real: Vec<f64>) -> MatValue {
     MatValue::Numeric { dims: vec![real.len(), 1], real, imaginary: vec![] }
@@ -38,6 +39,10 @@ pub fn write_with_display(
     path: &Path, session: &SessionConfig, frame: &Frame, measurement: Option<&Measurement>, display: Option<&LegacyDisplay>,
 ) -> Result<()> {
     write_document(path, session, Some(frame), measurement, display, None)
+}
+
+pub fn write_configuration(path: &Path, session: &SessionConfig, display: Option<&LegacyDisplay>) -> Result<()> {
+    write_document(path, session, None, None, display, None)
 }
 
 pub fn write_recorded(
@@ -72,13 +77,15 @@ pub(crate) fn measurement_variables(
     session.validate()?;
     let samples = frame.map(Frame::validate).transpose()?.unwrap_or(0);
     if frame.is_some() && samples < 2 { return Err(Error::Invalid("VNA 存档至少需要两个采样点".into())); }
+    let configuration_only = frame.is_none() && recorded.is_none();
     let sample_rate = frame.map(|frame| frame.sample_rate).or_else(|| recorded.map(RecordedSpectra::sample_rate))
-        .ok_or_else(|| Error::Invalid("缺少 VNA 频谱存档".into()))?;
+        .unwrap_or(session.acquisition.sample_rate);
     let channel_names = frame.map_or(&[][..], |frame| frame.channel_names.as_slice());
     let positions: Vec<_> = session.ai_channels.iter().map(|channel| channel_names.iter().position(|name| name == &channel.name))
         .collect();
     if positions.iter().flatten().count() != channel_names.len()
-        || (recorded.is_none() && session.ai_channels.iter().zip(&positions).any(|(channel, index)| channel.enabled != index.is_some())) {
+        || (frame.is_some() && recorded.is_none()
+            && session.ai_channels.iter().zip(&positions).any(|(channel, index)| channel.enabled != index.is_some())) {
         return Err(Error::Invalid("VNA 采样通道与会话配置不一致".into()));
     }
     let reference = session.ai_channels.iter()
@@ -124,9 +131,15 @@ pub(crate) fn measurement_variables(
                     .total_cmp(&(channel.full_scale - 10. * 0.5_f64.powi(b)).abs())
             }).map_or(1., |value| f64::from(value + 1))
         };
+        let (eu_mode, sensitivity) = if configuration_only {
+            let mode = match channel.per_eu_mode.to_ascii_lowercase().as_str() {
+                "/volt" => 1., "/mv" => 2., "/uv" => 3., "/kv" => 4., _ => 0.,
+            };
+            (mode, channel.sensitivity)
+        } else { (1., factor) };
         for (column, value) in [full_scale, f64::from(channel.enabled as u8),
             match channel.coupling.as_str() { "dc" => 1., "bias" => 2., _ => 0. },
-            channel.db_reference, 1., channel.offset, factor].into_iter().enumerate() {
+            channel.db_reference, eu_mode, channel.offset, sensitivity].into_iter().enumerate() {
             settings[column * count + index] = value;
         }
         native_calibration.insert(format!("ai{index}"), json!({
@@ -147,7 +160,10 @@ pub(crate) fn measurement_variables(
             ("euscale_fac".into(), number(factor)), ("eu_on_off".into(), number(1.)),
             ("eu_val".into(), number(factor)), ("a_r_flag".into(), number(0.)), ("acor".into(), padded(true)?),
         ].into());
-        if index != reference && position.is_some() { responses.push((index + 1) as f64); }
+        if index != reference && (position.is_some() || configuration_only && channel.enabled
+            && session.acquisition.response_channels.contains(&channel.name)) {
+            responses.push((index + 1) as f64);
+        }
         let frf = data.and_then(|(result, index)| result.frf.get(index)).map_or(MatValue::Empty, |v| complex(v));
         let cross = data.and_then(|(result, index)| result.cross_spectrum.get(index)).map_or(MatValue::Empty, |v| complex(v));
         let coherence = data.and_then(|(result, index)| result.coherence.get(index))
@@ -165,10 +181,11 @@ pub(crate) fn measurement_variables(
     }, |data| data.frequencies.clone());
     let rbw = if frequencies.len() >= 2 { number(frequencies[1] - frequencies[0]) } else { MatValue::Empty };
     let channel_list: Vec<_> = positions.iter().enumerate()
-        .filter_map(|(index, position)| position.map(|_| (index + 1) as f64)).collect();
+        .filter(|(index, position)| position.is_some() || configuration_only && session.ai_channels[*index].enabled)
+        .map(|(index, _)| (index + 1) as f64).collect();
     let state = structure(1, 1, vec![[("resp".into(), structure(1, 1, vec![[("r".into(), numeric(responses))].into()])),
         ("refc".into(), number((reference + 1) as f64)), ("clist".into(), numeric(channel_list.clone()))].into()]);
-    let mut slm_fields = [
+    let mut slm_fields: BTreeMap<_, _> = [
         ("tdxvec".into(), if times.is_empty() { MatValue::Empty } else { numeric(times) }),
         ("fdxvec".into(), if frequencies.is_empty() { MatValue::Empty } else { numeric(frequencies) }),
         ("rbw".into(), rbw), ("winsel".into(), number((window + 1) as f64)),
@@ -178,6 +195,21 @@ pub(crate) fn measurement_variables(
         ("xcmeas".into(), structure(1, count, pair_rows)),
         ("navg".into(), number(measurement.map_or(1., |v| v.average_count.max(1) as f64))),
     ].into();
+    if configuration_only {
+        let trigger = &session.acquisition.trigger;
+        let modal = &session.acquisition.modal;
+        let settings = serde_json::to_value(modal)?;
+        let impact = json!({"version": 1, "settings": settings, "trigger": {
+            "level_v": trigger.level, "level_percent": trigger.level_percent,
+        }});
+        slm_fields.insert("modal".into(), structure(1, 1, vec![[
+            ("forcewin".into(), number(modal.force_window_fraction * 100.)),
+            ("expdecay".into(), number(modal.exponential_decay_fraction * 100.)),
+            ("dblpcnt".into(), number(modal.double_hit_threshold * 100.)),
+            ("dbldelay".into(), number(modal.double_hit_delay_fraction * 100.)),
+            ("py_hit_selection_json".into(), MatValue::Text(impact.to_string())),
+        ].into()]));
+    }
     let processing_options = recorded.and_then(|archive| archive.restore_fields(&mut slm_fields));
     let slm = structure(1, 1, vec![slm_fields]);
     let acquisition = &session.acquisition;
@@ -218,6 +250,9 @@ pub(crate) fn measurement_variables(
             1., (window + 1) as f64, overlap_index, reject_index, zero_padding,
         ]));
     }
+    if configuration_only {
+        write_configuration_fields(&mut variables, session)?;
+    }
     if !dc_channels.is_empty() {
         variables.insert("PythonVNADcRemoval_json".into(),
             MatValue::Text(json!({"version": 1, "channels": dc_channels}).to_string()));
@@ -232,7 +267,9 @@ pub(crate) fn measurement_variables(
         variables.insert("xplot_s1".into(), settings);
         variables.insert("xplot_axes".into(), axes);
         let mut native = display.clone();
-        let saved_name = |channel: &vna_core::ChannelConfig| channel.display_name().to_owned();
+        let saved_name = |channel: &ChannelConfig| {
+            if configuration_only { channel.name.clone() } else { channel.display_name().to_owned() }
+        };
         for panel in native.panels.iter_mut().flatten() {
             if let Some(selection) = &mut panel.channels {
                 *selection = session.ai_channels.iter().filter(|channel| channel.enabled && selection.contains(&channel.name))
@@ -249,6 +286,42 @@ pub(crate) fn measurement_variables(
         variables.insert("PythonVNADisplay_json".into(), MatValue::Text(serde_json::to_string(&native)?));
     }
     Ok(variables)
+}
+
+fn write_configuration_fields(variables: &mut BTreeMap<String, MatValue>, session: &SessionConfig) -> Result<()> {
+    use vna_core::trigger::Mode;
+    let acquisition = &session.acquisition;
+    let trigger = &acquisition.trigger;
+    let mode = match Mode::parse(trigger)? {
+        Mode::Free => 1., Mode::Every => 2., Mode::First => 3., Mode::Manual => 4., Mode::FirstManual => 5.,
+    };
+    let clock = 51_200.;
+    let sample_index = [1., 2., 4., 10., 20., 40., 100., 200., 400., 1000., 2000.].iter()
+        .enumerate().min_by(|(_, a), (_, b)| {
+            (clock / *a - acquisition.sample_rate).abs().total_cmp(&(clock / *b - acquisition.sample_rate).abs())
+        }).map_or(1., |(index, _)| (index + 1) as f64);
+    let trigger_name = if mode == 1. { &acquisition.reference_channel } else { &trigger.source };
+    let source = trigger_name.rsplit('/').next().unwrap_or_default();
+    let trigger_channel = session.ai_channels.iter().position(|channel| channel.name.rsplit('/').next() == Some(source))
+        .map_or(1., |index| (index + 1) as f64);
+    let tier = trigger.level_percent.map_or(9., |percent| {
+        (1..=17_i32).min_by(|&a, &b| {
+            let delta = |index| (f64::from(9 - index) * 100. * 2_f64.sqrt() / 16. - percent).abs();
+            delta(a).total_cmp(&delta(b))
+        }).map_or(9., f64::from)
+    });
+    let excitation = &acquisition.excitation;
+    variables.extend([
+        ("SystemClk".into(), number(clock)),
+        ("hdlg1_s1".into(), numeric(vec![sample_index, 0., acquisition.frame_size as f64,
+            10_000., f64::from(u8::from(acquisition.anti_alias_filters_enabled)), clock, sample_index, sample_index])),
+        ("hdlg2_s1".into(), numeric(vec![trigger_channel, 0., trigger.pretrigger_samples as f64, tier,
+            f64::from(u8::from(trigger.slope == "falling")), 0., mode, session.ai_channels.len() as f64, 1.])),
+        ("exdlg2_s1".into(), numeric(vec![excitation.amplitude, excitation.offset,
+            if excitation.mode == "chirp" { 1. } else { 2. }, f64::from(u8::from(excitation.enabled))])),
+        ("PythonVNAConfiguration_json".into(), MatValue::Text(json!({"version": 2, "session": session}).to_string())),
+    ]);
+    Ok(())
 }
 
 pub(crate) fn scalar(value: Option<&MatValue>) -> Option<f64> {
@@ -481,6 +554,11 @@ fn display_settings(values: &BTreeMap<String, MatValue>, source_indices: &[usize
         }
         return display;
     }
+    legacy_display_settings(values, source_indices, names, matlab_limits)
+}
+
+fn legacy_display_settings(values: &BTreeMap<String, MatValue>, source_indices: &[usize], names: &[String],
+    matlab_limits: bool) -> LegacyDisplay {
     let rows = object_rows(values.get("xplot_s1"));
     let references = values.get("SLm").and_then(|slm| slm.field("xcstate")).and_then(|state| state.field("refc"))
         .map_or(&[][..], MatValue::numbers);
@@ -810,6 +888,11 @@ pub(crate) fn read_channels(dataset: &mut Dataset, values: &BTreeMap<String, Mat
     let display = display_settings(values, &indices, &dataset.channel_names, matlab_limits);
     if display.panels.iter().any(Option::is_some) {
         dataset.metadata.insert("legacy_display".into(), serde_json::to_value(display)?);
+        if !values.get("PythonVNADisplay_json").is_some_and(|value| {
+            serde_json::from_str::<LegacyDisplay>(value.text()).is_ok()
+        }) {
+            dataset.metadata.insert("legacy_xplot_axes".into(), json!(true));
+        }
     }
     dataset.metadata.extend([
         ("channel_calibrations".into(), json!(calibrations)),

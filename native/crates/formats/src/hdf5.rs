@@ -24,8 +24,20 @@ impl Drop for Handle {
     }
 }
 
+extern "C" {
+    fn vna_h5_open(path: *const c_char, writing: i32) -> Id;
+    fn vna_h5_close(file: Id) -> i32;
+    fn vna_h5_rate(file: Id, rate: *mut f64, writing: i32) -> i32;
+    fn vna_h5_group(parent: Id, name: *const c_char, writing: i32) -> Id;
+    fn vna_h5_group_close(group: Id) -> i32;
+    fn vna_h5_group_size(group: Id) -> i64;
+    fn vna_h5_name(group: Id, index: u64, name: *mut c_char, capacity: usize) -> i64;
+    fn vna_h5_vector(group: Id, name: *const c_char, values: *mut f64, capacity: usize, components: *mut i32) -> i64;
+    fn vna_h5_real_matrix(group: Id, name: *const c_char, values: *mut f64, capacity: usize, dimensions: *mut u64) -> i64;
+    fn vna_h5_write_vector(group: Id, name: *const c_char, values: *const f64, count: usize, components: i32) -> i32;
+}
+
 struct Api {
-    _library: vna_core::library::Library,
     open: unsafe extern "C" fn(*const c_char, i32) -> Id,
     close: Close,
     rate: unsafe extern "C" fn(Id, *mut f64, i32) -> i32,
@@ -40,22 +52,19 @@ struct Api {
 
 impl Api {
     fn load() -> Result<Self> {
-        let library = mat::library()?;
-        unsafe {
-            Ok(Self {
-                open: library.symbol(b"vna_h5_open\0")?,
-                close: library.symbol(b"vna_h5_close\0")?,
-                rate: library.symbol(b"vna_h5_rate\0")?,
-                group: library.symbol(b"vna_h5_group\0")?,
-                close_group: library.symbol(b"vna_h5_group_close\0")?,
-                group_size: library.symbol(b"vna_h5_group_size\0")?,
-                name: library.symbol(b"vna_h5_name\0")?,
-                vector: library.symbol(b"vna_h5_vector\0")?,
-                real_matrix: library.symbol(b"vna_h5_real_matrix\0")?,
-                write_vector: library.symbol(b"vna_h5_write_vector\0")?,
-                _library: library,
-            })
-        }
+        mat::check_abi()?;
+        Ok(Self {
+            open: vna_h5_open,
+            close: vna_h5_close,
+            rate: vna_h5_rate,
+            group: vna_h5_group,
+            close_group: vna_h5_group_close,
+            group_size: vna_h5_group_size,
+            name: vna_h5_name,
+            vector: vna_h5_vector,
+            real_matrix: vna_h5_real_matrix,
+            write_vector: vna_h5_write_vector,
+        })
     }
 
     fn file(&self, path: &Path, writing: bool) -> Result<Handle> {

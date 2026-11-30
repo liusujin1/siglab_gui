@@ -6,13 +6,15 @@ use vna_core::{curves::{DerivationOptions, DerivationScalar, Direction, OutputQu
     workspace::{Command,CurveData,Document,Provenance,PsdResult,Workspace,WorkspaceCurve},
     traces::TraceKind,Error,Result};
 
+const MAX_WORKSPACE_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 pub fn save(path:&Path,document:&Document)->Result<()>{
     document.validate()?;
     session::atomic_write(path,|file|{serde_json::to_writer(file,document)?;Ok(())})
 }
 pub fn load(path:&Path)->Result<Document>{
     let file=File::open(path)?;
-    if file.metadata()?.len()>2*1024*1024*1024{return Err(Error::Invalid("Workspace file exceeds 2 GiB".into()));}
+    if file.metadata()?.len()>MAX_WORKSPACE_FILE_BYTES{return Err(Error::Invalid("Workspace file exceeds 2 GiB".into()));}
     let document:Document=serde_json::from_reader(BufReader::new(file))?;
     document.validate()?;Ok(document)
 }
@@ -23,24 +25,63 @@ pub struct CurveReference {
     pub unit: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vc_level: Option<vna_core::vc::Level>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    embedded_curve: Option<Box<WorkspaceCurve>>,
 }
 
 impl CurveReference {
     pub fn from_curve(curve: &WorkspaceCurve) -> Self {
         let vc_level = curve.vc_reference_level().filter(|_| curve.db_control_points().is_none());
-        Self { name: curve.name.clone(), unit: curve.unit.clone(), vc_level }
+        Self { name: curve.name.clone(), unit: curve.unit.clone(), vc_level, embedded_curve: None }
+    }
+
+    pub fn from_embedded_curve(mut curve: WorkspaceCurve) -> Self {
+        let mut reference = Self::from_curve(&curve);
+        curve.id = 0;
+        curve.provenance.parent_ids.clear();
+        for key in ["analysis_dataset", "workspace_dataset_input", "workspace_dataset_input_index", "workspace_dataset_transfer"] {
+            curve.provenance.metadata.remove(key);
+        }
+        curve.provenance.metadata.insert("recipe_embedded".into(), true.into());
+        reference.embedded_curve = Some(Box::new(curve));
+        reference
     }
 
     pub fn resolve(&self, workspace: &Document, trace: TraceKind) -> Result<u64> {
-        workspace.curves.iter().find(|curve| curve.trace == trace && self.matches(curve))
+        self.resolve_with(workspace, |kind| kind == trace)
+    }
+
+    fn resolve_with(&self, workspace: &Document, accepts: impl Fn(TraceKind) -> bool) -> Result<u64> {
+        let mut matches = workspace.curves.iter().filter(|curve| accepts(curve.trace) && self.matches(curve));
+        let first = matches.next();
+        first.filter(|curve| curve.name == self.name)
+            .or_else(|| matches.find(|curve| curve.name == self.name)).or(first)
             .map(|curve| curve.id).ok_or_else(|| Error::Invalid(format!("工作区缺少配方所需的曲线 {}", self.name)))
     }
 
     fn matches(&self, curve: &WorkspaceCurve) -> bool {
+        if let Some(embedded) = &self.embedded_curve {
+            return curve.trace == embedded.trace && curve.unit == embedded.unit
+                && curve.data == embedded.data && curve.nonpositive_clipped == embedded.nonpositive_clipped
+                && curve.provenance.description == embedded.provenance.description
+                && curve.provenance.source_files == embedded.provenance.source_files
+                && curve.provenance.analysis_options == embedded.provenance.analysis_options
+                && curve.provenance.metadata == embedded.provenance.metadata;
+        }
         match self.vc_level {
             Some(level) => curve.trace == TraceKind::Psd && curve.vc_reference_level() == Some(level),
             None => curve.name == self.name && curve.unit == self.unit,
         }
+    }
+
+    fn validate_embedded(&self, accepts: impl Fn(TraceKind) -> bool) -> Result<()> {
+        if let Some(curve) = &self.embedded_curve {
+            if curve.name != self.name || curve.unit != self.unit || !accepts(curve.trace) {
+                return Err(Error::Invalid(format!("配方内嵌曲线 {} 与引用不匹配", self.name)));
+            }
+            curve.data.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -75,11 +116,7 @@ impl DerivationRecipe {
     }
 
     pub fn resolve_targets(&self, workspace: &Document) -> Result<Vec<u64>> {
-        self.targets.iter().map(|target| {
-            workspace.curves.iter().find(|curve| target.matches(curve) && self.accepts_target(curve.trace))
-                .map(|curve| curve.id)
-                .ok_or_else(|| Error::Invalid(format!("工作区缺少配方所需的曲线 {}", target.name)))
-        }).collect()
+        self.targets.iter().map(|target| target.resolve_with(workspace, |trace| self.accepts_target(trace))).collect()
     }
 
     fn validate(&self) -> Result<()> {
@@ -99,12 +136,27 @@ impl DerivationRecipe {
                 .any(|curve| curve.name.trim().is_empty() || curve.name.len() > 1024 || curve.unit.len() > 1024) {
             return Err(Error::Invalid("派生配方格式或字段无效".into()));
         }
+        self.transfer.validate_embedded(|trace| trace == TraceKind::Frf)?;
+        for target in &self.targets {
+            target.validate_embedded(|trace| self.accepts_target(trace))?;
+        }
+        if let Some(coherence) = &self.coherence {
+            coherence.validate_embedded(|trace| trace == TraceKind::Coherence)?;
+        }
         Ok(())
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
-        session::atomic_write(path, |file| { serde_json::to_writer_pretty(file, self)?; Ok(()) })
+        session::atomic_write(path, |file| {
+            let mut writer = std::io::BufWriter::new(file);
+            serde_json::to_writer(&mut writer, self)?;
+            writer.flush()?;
+            if writer.get_ref().metadata()?.len() > MAX_WORKSPACE_FILE_BYTES {
+                return Err(Error::Invalid("派生配方超过 2 GiB".into()));
+            }
+            Ok(())
+        })
     }
 
     fn read_json(path: &Path) -> Result<serde_json::Value> {
@@ -125,23 +177,40 @@ impl DerivationRecipe {
 
     pub fn prepare(path: &Path, workspace: &Document,
         mut series: impl FnMut(&str, TraceKind) -> Result<Option<WorkspaceCurve>>) -> Result<PreparedRecipe> {
-        let document = Self::read_json(path)?;
-        if document.get("format").is_some() {
-            let recipe: Self = serde_json::from_value(document)?;
-            recipe.validate()?;
-            let mut curves = Vec::new();
-            for level in recipe.targets.iter().filter_map(|target| target.vc_level) {
-                let exists = workspace.curves.iter().chain(&curves)
-                    .any(|curve| curve.trace == TraceKind::Psd && curve.vc_reference_level() == Some(level));
-                if !exists {
+        let file = File::open(path)?;
+        let bytes = file.metadata()?.len();
+        if bytes > MAX_WORKSPACE_FILE_BYTES {
+            return Err(Error::Invalid("派生配方超过 2 GiB".into()));
+        }
+        let mut reader = BufReader::new(file);
+        if reader.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
+            reader.consume(3);
+        }
+        let recipe: Self = match serde_json::from_reader(reader) {
+            Ok(recipe) => recipe,
+            Err(error) if bytes <= 1_048_576 => {
+                let document = Self::read_json(path)?;
+                if document.get("format").is_some() { return Err(error.into()); }
+                let prepared = LegacyRecipe::prepare(serde_json::from_value(document)?, workspace, &mut series)?;
+                prepared.recipe.validate()?;
+                return Ok(prepared);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        recipe.validate()?;
+        let mut curves = Vec::new();
+        for reference in std::iter::once(&recipe.transfer).chain(&recipe.targets).chain(&recipe.coherence) {
+            if let Some(embedded) = &reference.embedded_curve {
+                if !workspace.curves.iter().chain(&curves).any(|curve| reference.matches(curve)) {
+                    curves.push(embedded.as_ref().clone());
+                }
+            } else if let Some(level) = reference.vc_level {
+                if !workspace.curves.iter().chain(&curves).any(|curve| reference.matches(curve)) {
                     curves.push(WorkspaceCurve::vc_reference(level, level.acceleration_psd()));
                 }
             }
-            return Ok(PreparedRecipe { recipe, curves });
         }
-        let prepared = LegacyRecipe::prepare(serde_json::from_value(document)?, workspace, &mut series)?;
-        prepared.recipe.validate()?;
-        Ok(prepared)
+        Ok(PreparedRecipe { recipe, curves })
     }
 }
 
@@ -287,7 +356,8 @@ impl LegacyRecipe {
             ensure_series(&mut candidate, target, TraceKind::Psd, &vc_grid, series)?;
         }
         let recipe = self.translate(&candidate.document)?;
-        let curves = candidate.document.curves.into_iter().skip(workspace.curves.len()).collect();
+        let curves = std::sync::Arc::unwrap_or_clone(candidate.document)
+            .curves.into_iter().skip(workspace.curves.len()).collect();
         Ok(PreparedRecipe { recipe, curves })
     }
 
@@ -671,7 +741,7 @@ mod tests{
         assert_eq!(restored.transfer.resolve(&workspace.document, TraceKind::Frf).unwrap(), 2);
         assert_eq!(restored.targets[0].resolve(&workspace.document, TraceKind::Psd).unwrap(), 1);
         assert!(restored.targets[0].resolve(&workspace.document, TraceKind::Time).is_err());
-        workspace.document.curves[0].unit = "N^2/Hz".into();
+        std::sync::Arc::make_mut(&mut workspace.document).curves[0].unit = "N^2/Hz".into();
         assert!(restored.targets[0].resolve(&workspace.document, TraceKind::Psd).is_err());
 
         let mut old = serde_json::to_value(&restored).unwrap();

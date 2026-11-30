@@ -22,7 +22,7 @@ crc32fast = "=1.5.5"
 calamine = { version = "=0.24.0", default-features = false, features = ["dates"] }
 rust_xlsxwriter = { version = "=0.64.2", default-features = false }
 encoding_rs = "=0.8.35"
-regex = "=1.10.4"
+regex = { version = "=1.10.4", default-features = false, features = ["std", "perf", "unicode-case"] }
 chrono = { version = "=0.4.38", default-features = false, features = ["std"] }
 
 [dev-dependencies]

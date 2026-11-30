@@ -4,6 +4,7 @@ use serde::{Deserialize,Serialize};
 use std::{collections::BTreeMap,fs::File,io::{BufReader, Read},path::Path,sync::atomic::{AtomicBool, Ordering}};
 use vna_core::{Error,Result};
 const META_SHEET:&str="PythonVNAMeta";
+pub(crate) const TEXT_TABLE_CELL_LIMIT: usize = 8_000_000;
 
 pub fn is_workbook(path: &Path) -> bool {
     path.extension().and_then(|value| value.to_str()).is_some_and(|extension| {
@@ -39,12 +40,29 @@ pub(crate) fn normalize(headers:&[String])->Vec<String>{
     }result
 }
 pub fn read_text(path:&Path)->Result<String>{
-    let file=File::open(path)?;if file.metadata()?.len()>256*1024*1024{return Err(Error::Invalid("文本文件超过 256 MiB".into()));}
-    let mut bytes=vec![];file.take(256*1024*1024+1).read_to_end(&mut bytes)?;
-    decode_text(&bytes)
+    const BYTE_LIMIT: u64 = 256 * 1024 * 1024;
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > BYTE_LIMIT {
+        return Err(Error::Invalid("单个文本文件超过 256 MiB".into()));
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(BYTE_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > BYTE_LIMIT {
+        return Err(Error::Invalid("单个文本文件超过 256 MiB".into()));
+    }
+    decode_text(bytes)
 }
-pub(crate) fn decode_text(bytes: &[u8]) -> Result<String> {
-    if let Ok(text)=std::str::from_utf8(bytes){return Ok(text.trim_start_matches('\u{feff}').into());}
+fn decode_text(bytes: Vec<u8>) -> Result<String> {
+    let error = match String::from_utf8(bytes) {
+        Ok(mut text) => {
+            let bom_len = text.len() - text.trim_start_matches('\u{feff}').len();
+            if bom_len > 0 { text.drain(..bom_len); }
+            return Ok(text);
+        }
+        Err(error) => error,
+    };
+    let bytes = error.as_bytes();
     if bytes.starts_with(&[0xff,0xfe])||bytes.starts_with(&[0xfe,0xff]){
         let encoding=if bytes[0]==0xff{encoding_rs::UTF_16LE}else{encoding_rs::UTF_16BE};
         let (text,_,errors)=encoding.decode(bytes);
@@ -56,34 +74,80 @@ pub(crate) fn decode_text(bytes: &[u8]) -> Result<String> {
     if errors{return Err(Error::Invalid("无法识别文本编码".into()));}Ok(text.into_owned())
 }
 pub fn parse_text(name:&str,text:&str)->Result<Table>{
-    let mut metadata=BTreeMap::new();let mut data=String::new();
-    for line in text.lines(){
-        let line=line.trim();if line.is_empty(){continue;}
-        if let Some(comment)=line.strip_prefix('#'){
-            if let Some((key,value))=comment.split_once('='){metadata.insert(key.trim().to_lowercase(),value.trim().into());}
-        }else{data.push_str(line);data.push('\n');}
+    parse_text_cancellable(name, text, &AtomicBool::new(false))
+}
+
+pub(crate) fn parse_text_cancellable(name: &str, text: &str, cancel: &AtomicBool) -> Result<Table> {
+    let mut table = Table { name: name.into(), headers: Vec::new(), rows: Vec::new(), metadata: BTreeMap::new() };
+    let mut data = String::new();
+    let check_cancel = || {
+        if cancel.load(Ordering::Relaxed) { Err(Error::Invalid("已取消读取文本表格".into())) } else { Ok(()) }
+    };
+    for (index, line) in text.lines().enumerate() {
+        if index % 1024 == 0 { check_cancel()?; }
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        if let Some(comment) = line.strip_prefix('#') {
+            if let Some((key, value)) = comment.split_once('=') {
+                table.metadata.insert(key.trim().to_lowercase(), value.trim().into());
+            }
+        } else {
+            data.push_str(line);
+            data.push('\n');
+        }
     }
-    let first=data.lines().next().ok_or_else(||Error::Invalid("表格为空".into()))?;
-    let delimiter=if first.contains(','){Some(b',')}else if first.contains('\t'){Some(b'\t')}
-        else if first.contains(';'){Some(b';')}else{None};
-    let mut rows=vec![];
-    if let Some(delimiter)=delimiter{
-        let mut reader=csv::ReaderBuilder::new().has_headers(false).flexible(true).delimiter(delimiter).trim(csv::Trim::All).from_reader(data.as_bytes());
-        for row in reader.records(){rows.push(row.map_err(format_error)?.iter().map(String::from).collect::<Vec<_>>());}
-    }else{rows=data.lines().map(|line|line.split_whitespace().map(String::from).collect()).collect();}
-    if rows.is_empty(){return Err(Error::Invalid("没有表格行".into()));}
-    let header=rows[0].iter().any(|v|v.parse::<f64>().is_err());
-    let width=rows[0].len();
-    if width==0||width>4096||rows.len().checked_mul(width).map_or(true,|v|v>8_000_000){return Err(Error::Invalid("表格列数或数据量过大".into()));}
-    let headers=if header{normalize(&rows.remove(0))}else{(1..=width).map(|i|format!("CH{i}")).collect()};
-    let rows=rows.into_iter().map(|row|{
-        if row.len()>width{return Err(Error::Invalid("表格数据列数超过表头，请检查分隔符".into()));}
-        let mut cells=row.into_iter().map(|v|if v.trim().is_empty(){Cell::Empty}
-            else if let Ok(n)=v.parse::<f64>(){if n.is_finite(){Cell::Number(n)}else{Cell::Empty}}
-            else{Cell::Text(v)}).collect::<Vec<_>>();
-        cells.resize(width,Cell::Empty);Ok(cells)
-    }).collect::<Result<_>>()?;
-    Ok(Table{name:name.into(),headers,rows,metadata})
+    let first = data.lines().next().ok_or_else(|| Error::Invalid("表格为空".into()))?;
+    let delimiter = [b',', b'\t', b';'].into_iter().find(|&byte| first.contains(char::from(byte)));
+    if let Some(delimiter) = delimiter {
+        let mut reader = csv::ReaderBuilder::new().has_headers(false).flexible(true).delimiter(delimiter)
+            .trim(csv::Trim::All).from_reader(data.as_bytes());
+        let mut record = csv::StringRecord::new();
+        while reader.read_record(&mut record).map_err(format_error)? {
+            check_cancel()?;
+            push_text_row(&mut table, record.iter())?;
+        }
+    } else {
+        for line in data.lines() {
+            check_cancel()?;
+            push_text_row(&mut table, line.split_whitespace())?;
+        }
+    }
+    if table.headers.is_empty() { return Err(Error::Invalid("没有表格行".into())); }
+    Ok(table)
+}
+
+fn push_text_row<'a>(table: &mut Table, fields: impl Iterator<Item = &'a str> + Clone) -> Result<()> {
+    if table.headers.is_empty() {
+        let width = fields.clone().count();
+        if !(1..=4096).contains(&width) {
+            return Err(Error::Invalid("单个文本表格需要 1 到 4096 列".into()));
+        }
+        if fields.clone().any(|value| value.parse::<f64>().is_err()) {
+            table.headers = normalize(&fields.map(String::from).collect::<Vec<_>>());
+            return Ok(());
+        }
+        table.headers = (1..=width).map(|index| format!("CH{index}")).collect();
+    }
+    let width = table.headers.len();
+    if (table.rows.len() + 1).saturating_mul(width) > TEXT_TABLE_CELL_LIMIT {
+        return Err(Error::Invalid("单个文本表格超过 800 万单元格，请拆分原文件".into()));
+    }
+    let mut cells = Vec::with_capacity(width);
+    for value in fields {
+        if cells.len() == width {
+            return Err(Error::Invalid("表格数据列数超过表头，请检查分隔符".into()));
+        }
+        cells.push(if value.trim().is_empty() {
+            Cell::Empty
+        } else if let Ok(number) = value.parse::<f64>() {
+            if number.is_finite() { Cell::Number(number) } else { Cell::Empty }
+        } else {
+            Cell::Text(value.into())
+        });
+    }
+    cells.resize(width, Cell::Empty);
+    table.rows.push(cells);
+    Ok(())
 }
 pub fn workbook_sheets(path:&Path)->Result<Vec<String>>{
     let workbook = open_checked_workbook(path, &AtomicBool::new(false))?;

@@ -1,3 +1,5 @@
+#![cfg_attr(not(feature = "legacy-win32-ui"), allow(dead_code))]
+
 use vna_core::{ground::RealCurve, Error, Result};
 use vna_core::traces::XAxisUnit;
 use vna_formats::project::{valid_curve_label, AxisRanges, CurvePresentation, PlotAppearance, PlotLabels, ViewHistory, VIEW_HISTORY_LIMIT};

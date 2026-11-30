@@ -1,22 +1,46 @@
-param(
+﻿param(
     [Parameter(Mandatory=$true)][string]$PreviewDirectory,
+    [string]$CheckerPath = '',
     [string]$ReportRoot = '',
+    [string]$ExamplesDirectory = '',
     [switch]$SkipWindowSmoke
 )
 $ErrorActionPreference = 'Stop'
+
+function Assert-AnalysisPlotGeometry($Result) {
+    $plots = @($Result.plots) + @($Result.third_plot)
+    if ($plots.Count -ne 3) { throw 'Expected three VIanalysis plot panels.' }
+    foreach ($property in @('plot_rect', 'data_rect')) {
+        $reference = $plots[0].$property
+        $previousBottom = 0.0
+        foreach ($plot in $plots) {
+            $rect = $plot.$property
+            if ($rect.Count -ne 4 -or $rect[2] -le $rect[0] -or $rect[3] -le $rect[1] -or
+                $rect[1] -lt $previousBottom -or
+                [Math]::Abs($rect[0] - $reference[0]) -gt 1.0 -or
+                [Math]::Abs($rect[2] - $reference[2]) -gt 1.0 -or
+                [Math]::Abs(($rect[3] - $rect[1]) - ($reference[3] - $reference[1])) -gt 1.0) {
+                $geometry = $plots | ForEach-Object { '[' + ($_.${property} -join ',') + ']' }
+                throw "VIanalysis $property is not aligned: $($geometry -join ' ')"
+            }
+            $previousBottom = $rect[3]
+        }
+    }
+}
+
 $PreviewDirectory = (Resolve-Path -LiteralPath $PreviewDirectory).Path
 $nativeRoot = Split-Path -Parent $PSScriptRoot
 $repository = Split-Path -Parent $nativeRoot
 if (-not $ReportRoot) { $ReportRoot = Join-Path $nativeRoot 'target\preview-verification' }
 $reportDirectory = Join-Path $ReportRoot ([Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $reportDirectory -Force | Out-Null
-$checker = Join-Path $PreviewDirectory 'vna-native-check.exe'
+$checker = if ($CheckerPath) { (Resolve-Path -LiteralPath $CheckerPath).Path } else { Join-Path $PreviewDirectory 'vna-native-check.exe' }
 . (Join-Path $PSScriptRoot 'read-pe.ps1')
 $systemDlls = @('advapi32.dll','bcrypt.dll','comdlg32.dll','comctl32.dll','crypt32.dll','dwmapi.dll',
     'gdi32.dll','imm32.dll','kernel32.dll','ntdll.dll','ole32.dll','oleaut32.dll',
     'opengl32.dll','rpcrt4.dll','secur32.dll','shell32.dll','shlwapi.dll','user32.dll','userenv.dll',
     'uxtheme.dll','version.dll','ws2_32.dll')
-foreach ($file in @('PythonVNATest.exe','VIanalysis.exe','vna-native-check.exe','vna_formats.dll')) {
+foreach ($file in @('VNATest.exe','VIanalysis.exe','VNAUpdater.exe','vna_app.dll')) {
     $pe = Get-NativePeInfo (Join-Path $PreviewDirectory $file)
     if ($pe.Machine -ne 0x8664 -or $pe.OsMajor -gt 6 -or
         ($pe.OsMajor -eq 6 -and $pe.OsMinor -gt 1) -or $pe.SubsystemMajor -gt 6 -or
@@ -26,15 +50,13 @@ foreach ($file in @('PythonVNATest.exe','VIanalysis.exe','vna-native-check.exe',
     $external = @($pe.Imports | Where-Object { $_ -notin $systemDlls })
     if ($external.Count -ne 0) { throw "$file has unbundled runtime dependencies: $($external -join ', ')" }
 }
-foreach ($required in @('PythonVNATest.exe', 'VIanalysis.exe', 'vna_formats.dll',
-    'profiles\USB2404_DASP_modes.json')) {
+foreach ($required in @('VNATest.exe', 'VIanalysis.exe', 'VNAUpdater.exe', 'vna_app.dll')) {
     if (-not (Test-Path -LiteralPath (Join-Path $PreviewDirectory $required))) {
         throw "Missing preview dependency: $required"
     }
 }
 $previousBridge = $env:VNA_FORMATS_DLL
 try {
-    # Exercise the shipped DLL, even when the developer shell has an override.
     Remove-Item Env:VNA_FORMATS_DLL -ErrorAction SilentlyContinue
     & $checker --self-check --output (Join-Path $reportDirectory 'self-check.json') --no-dialog
     if ($LASTEXITCODE -ne 0) { throw 'Native self-check failed.' }
@@ -189,7 +211,9 @@ try {
     $numberedVna = Join-Path $reportDirectory 'Measurement006.vna'
     Copy-Item -LiteralPath $sourceFile -Destination $numberedVna
     [IO.File]::WriteAllText((Join-Path $reportDirectory 'readme.txt'), "004: other`n006,007: sample condition`n", $utf8)
-    foreach ($product in @('PythonVNATest', 'VIanalysis')) {
+    # Clear override before launching shipped GUI apps so they resolve sibling vna_formats.dll naturally.
+    Remove-Item Env:VNA_FORMATS_DLL -ErrorAction SilentlyContinue
+    foreach ($product in @('VNATest', 'VIanalysis')) {
         if ($SkipWindowSmoke) { break }
         foreach ($size in @('960x600', '1366x768')) {
             $report = Join-Path $reportDirectory "$product-$size.json"
@@ -203,28 +227,29 @@ try {
             if ($process.ExitCode -ne 0) { throw "$product smoke exited with $($process.ExitCode)." }
             $result = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($result.frontend -ne 'egui' -or $result.error -or $result.frames_painted -lt 1 -or $result.samples_received -lt 1) {
-                throw "$product did not draw valid data: $($result | ConvertTo-Json -Compress)"
+                throw "$product did not load valid data: $($result | ConvertTo-Json -Compress)"
             }
             if (-not $result.main_layout_fits) {
                 throw "$product controls or plots did not fit the actual window: $($result | ConvertTo-Json -Compress)"
             }
-            if ($product -eq 'PythonVNATest' -and $result.average_count -ne 3) {
+            if ($product -eq 'VNATest' -and $result.average_count -ne 3) {
                 throw 'Simulated averaging did not reach its configured target.'
             }
-            if ($product -eq 'PythonVNATest' -and ($result.acquisition_quality.backend -ne 'simulated' -or
+            if ($product -eq 'VNATest' -and ($result.acquisition_quality.backend -ne 'simulated' -or
                 $result.acquisition_quality.channels.ai0.samples -ne $result.samples_received -or
                 $result.acquisition_quality.bytes_read -ne (4 * 8 * $result.samples_received))) {
                 throw 'Simulated acquisition quality did not account for the received raw samples.'
             }
             if ($product -eq 'VIanalysis') {
-                $emptyPlots = @((@($result.plots) + @($result.third_plot)) | Where-Object {
-                    -not $_ -or -not ($_.series_points | Where-Object { $_ -gt 0 })
+                $drawnPlots = @((@($result.plots) + @($result.third_plot)) | Where-Object {
+                    $_.series_points | Where-Object { $_ -gt 0 }
                 })
                 if ($result.workspace_curve_count -lt 1 -or $result.top_trace -ne 'time' -or
                     $result.bottom_trace -ne 'psd' -or $result.third_trace -ne 'frf' -or
-                    @($result.plots).Count -ne 2 -or $emptyPlots.Count -gt 0) {
-                    throw 'The historical VNA did not populate the Time, PSD and Trans plots.'
+                    @($result.plots).Count -ne 2 -or -not $result.third_plot -or $drawnPlots.Count -gt 0) {
+                    throw 'The historical VNA should load with Time, PSD and Trans ready for channel selection.'
                 }
+                Assert-AnalysisPlotGeometry $result
             }
             if ($product -eq 'VIanalysis' -and ($result.readme_number -cne '006' -or -not $result.readme_matched)) {
                 throw "Analysis did not bind the numbered readme to the imported dataset: $($result | ConvertTo-Json -Compress)"
@@ -255,15 +280,17 @@ try {
             -not $bottomPlot.appearance.show_axis_labels -or $bottomPlot.appearance.legend_size -ne 'auto') {
             throw 'egui project window did not restore independent plot appearance and legacy defaults.'
         }
+        Assert-AnalysisPlotGeometry $result
         if (($result.visible_channels -join '|') -cne $original.channel_names[1] -or
             $topPlot.value_mode -cne 'db' -or $bottomPlot.value_mode -cne 'db' -or
             $topPlot.x_channel -cne $original.channel_names[0] -or
-            $topPlot.tracking -ne $false -or $topPlot.cursor -ne 1 -or -not $bottomPlot.tracking -or
+            $topPlot.tracking -ne $false -or $topPlot.cursor -ne 1 -or
+            $bottomPlot.tracking -ne $false -or $result.third_plot.tracking -ne $false -or
             $topPlot.curve_styles -ne 1 -or $topPlot.annotation_count -ne 1 -or
             ($topPlot.log_axes -join ',') -ne 'False,False' -or
             @($topPlot.series_points).Count -ne 1 -or $topPlot.series_points[0] -ne $original.values[0].Count -or
             ($bottomPlot.series_points -join ',') -cne '3,101' -or $bottomPlot.held_curves -ne 1 -or
-            $bottomPlot.series_labels[1] -notlike '响应通道 *' -or
+            ($bottomPlot.series_labels -join '|') -cne 'Previous time|响应通道 [Gs]' -or
             $bottomPlot.interpolation.time_points.count -ne 101 -or
             $topPlot.integration -ne 2 -or @($topPlot.vc).Count -ne 0 -or ($bottomPlot.vc -join ',') -ne 'B,C' -or
             $topPlot.overlays -ne 1 -or $bottomPlot.overlays -ne 1 -or
@@ -334,11 +361,12 @@ try {
             ($result.vc_levels -join ',') -ne 'B,C' -or $result.integration_index -ne 2) {
             throw 'Portable project window did not restore overlays and VC reference selection.'
         }
-        $report = Join-Path $reportDirectory 'PythonVNATest-replay.json'
-        $session = Join-Path $PreviewDirectory 'examples\hammer-session.json'
-        $source = Join-Path $PreviewDirectory 'examples\hammer-replay.npz'
+        $report = Join-Path $reportDirectory 'VNATest-replay.json'
+        $examplesRoot = if ($ExamplesDirectory) { $ExamplesDirectory } else { Join-Path $PreviewDirectory 'examples' }
+        $session = Join-Path $examplesRoot 'hammer-session.json'
+        $source = Join-Path $examplesRoot 'hammer-replay.npz'
         $arguments = "--offline-session `"$session`" --replay-file `"$source`" --smoke-ms 5500 --size 960x600 --report `"$report`" --no-dialog"
-        $process = Start-Process -FilePath (Join-Path $PreviewDirectory 'PythonVNATest.exe') -ArgumentList $arguments -PassThru
+        $process = Start-Process -FilePath (Join-Path $PreviewDirectory 'VNATest.exe') -ArgumentList $arguments -PassThru
         if (-not $process.WaitForExit(15000)) {
             Stop-Process -Id $process.Id -ErrorAction SilentlyContinue
             throw 'Native impact replay window did not exit.'

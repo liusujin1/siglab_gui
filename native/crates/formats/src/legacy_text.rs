@@ -5,7 +5,7 @@ use crate::{
 };
 use num_complex::Complex64;
 use serde_json::json;
-use std::{collections::{BTreeMap, HashSet}, path::{Component, Path, PathBuf}, sync::atomic::{AtomicBool, Ordering}};
+use std::{collections::{BTreeMap, HashSet}, path::{Component, Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, OnceLock}};
 use vna_core::{
     traces::TraceKind,
     workspace::{CurveData, Provenance, WorkspaceCurve},
@@ -152,7 +152,10 @@ fn vibration_table(path: &Path, lines: &[&str], cancel: &AtomicBool) -> Result<O
     let update = positive_header(&lines[..start], update_pattern)?
         .ok_or_else(|| Error::Invalid("配对振动文件缺少 Update".into()))?;
     let rate = 5000. / update;
-    let samples_pattern = regex::Regex::new(r"(?i)^\s*Samples\s*:\s*([-+0-9.eE]+)").map_err(format_error)?;
+    static SAMPLES_PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    let samples_pattern = SAMPLES_PATTERN.get_or_init(|| {
+        regex::Regex::new(r"(?i)^\s*Samples\s*:\s*([-+0-9.eE]+)").expect("valid static regex")
+    });
     let samples = lines[..start].iter().find_map(|line| {
         samples_pattern.captures(line).and_then(|capture| capture[1].parse::<f64>().ok())
             .filter(|samples| samples.is_finite() && *samples >= 8.)
@@ -200,8 +203,10 @@ fn vibration_table(path: &Path, lines: &[&str], cancel: &AtomicBool) -> Result<O
 }
 
 fn cangfu_index(path: &Path, lines: &[&str], cancel: &AtomicBool) -> Result<Option<Table>> {
-    let reference_pattern = regex::Regex::new(r#"(?i)(?:"([^"]+\.dat)"|([./\\\p{L}\p{N}_:-]+\.dat))\s*;?\s*$"#)
-        .map_err(format_error)?;
+    static REFERENCE_PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    let reference_pattern = REFERENCE_PATTERN.get_or_init(|| {
+        regex::Regex::new(r#"(?i)(?:"([^"]+\.dat)"|([^\s";]+\.dat))\s*;?\s*$"#).expect("valid static regex")
+    });
     let mut references = lines.iter().filter_map(|line| {
         let capture = reference_pattern.captures(line)?;
         capture.get(1).or_else(|| capture.get(2)).map(|value| value.as_str())
@@ -241,21 +246,39 @@ fn cangfu_index(path: &Path, lines: &[&str], cancel: &AtomicBool) -> Result<Opti
         if channel_count > 256 || total_cells > 8_000_000 {
             return Err(Error::Invalid("苍孚索引的累计通道或样本数超过导入上限".into()));
         }
-        inputs.push((referenced.strip_prefix(&parent).unwrap().to_path_buf(), input));
+        let relative = referenced
+            .strip_prefix(&parent)
+            .map_err(|_| Error::Invalid(format!("苍孚索引引用路径超出目录：{reference}")))?
+            .to_path_buf();
+        inputs.push((relative, input));
     }
 
-    let reference = &inputs[0].1;
+    let Some((_, reference)) = inputs.first() else {
+        return Ok(None);
+    };
     let rate = number(&reference.metadata["sample_rate"])?;
-    let count = inputs.iter().map(|(_, input)| input.rows.len()).min().unwrap();
-    let axis = |input: &Table, index: usize| input.rows[index][0].number().unwrap();
+    let count = inputs.iter().map(|(_, input)| input.rows.len()).min().unwrap_or(0);
+    if count == 0 {
+        return Err(Error::Invalid("苍孚索引引用的数据为空".into()));
+    }
+    let axis = |input: &Table, index: usize| -> Result<f64> {
+        input.rows.get(index)
+            .and_then(|row| row.first())
+            .and_then(|cell| cell.number())
+            .ok_or_else(|| Error::Invalid("苍孚记录缺少有效时间列".into()))
+    };
+    let ref_start = axis(reference, 0)?;
     let mut headers = vec!["time_s".into()];
-    let mut rows: Vec<_> = (0..count).map(|index| vec![Cell::Number(axis(reference, index) - axis(reference, 0))]).collect();
+    let mut rows = Vec::with_capacity(count);
+    for index in 0..count {
+        rows.push(vec![Cell::Number(axis(reference, index)? - ref_start)]);
+    }
     let mut source_names: Vec<PathBuf> = vec![];
     for (source, mut input) in inputs {
         check_cancel(cancel)?;
         let source_rate = number(&input.metadata["sample_rate"])?;
-        let start = axis(&input, 0);
-        let width = input.headers.len() - 1;
+        let start = axis(&input, 0)?;
+        let width = input.headers.len().saturating_sub(1);
         let stem = source.file_stem().unwrap_or_default().to_string_lossy();
         headers.extend(input.headers.drain(1..).map(|header| format!("{stem}_{header}")));
         if (rate - source_rate).abs() > rate * 1e-8 {
@@ -264,7 +287,9 @@ fn cangfu_index(path: &Path, lines: &[&str], cancel: &AtomicBool) -> Result<Opti
         for (row_index, (target, values)) in rows.iter_mut().zip(input.rows.into_iter()).enumerate() {
             if row_index % 4096 == 0 { check_cancel(cancel)?; }
             let expected = (row_index as f64) / rate;
-            if (values[0].number().unwrap() - start - expected).abs() > 1e-4 / rate {
+            let sample_time = values.first().and_then(|cell| cell.number())
+                .ok_or_else(|| Error::Invalid(format!("苍孚记录缺少时间值：{}", source.display())))?;
+            if (sample_time - start - expected).abs() > 1e-4 / rate {
                 return Err(Error::Invalid(format!("苍孚记录缺少样本或时间网格不均匀：{}", source.display())));
             }
             target.extend(values.into_iter().skip(1).take(width));
@@ -443,9 +468,11 @@ fn cangfu(path: &Path, lines: &[&str], cancel: &AtomicBool) -> Result<Table> {
             .filter(|v| !v.is_empty()).map(|v| v.parse::<f64>().ok().filter(|v| v.is_finite())).collect();
         values.filter(|v| v.len() >= 2)
     };
-    let start = lines.iter().position(|line| numeric(line).is_some())
+    let (start, width) = lines
+        .iter()
+        .enumerate()
+        .find_map(|(index, line)| numeric(line).map(|values| (index, values.len())))
         .ok_or_else(|| Error::Invalid("Cangfu 文件未找到数值数据行".into()))?;
-    let width = numeric(lines[start]).unwrap().len();
     if width > 257 { return Err(Error::Invalid("Cangfu 通道数超过 256".into())); }
     let mut rows = vec![];
     for (index, line) in lines.iter().enumerate().skip(start) {
@@ -467,7 +494,10 @@ fn cangfu(path: &Path, lines: &[&str], cancel: &AtomicBool) -> Result<Table> {
         let n = differences.len();
         1. / if n % 2 == 0 { (differences[n / 2 - 1] + differences[n / 2]) / 2. } else { differences[n / 2] }
     });
-    let identifier = regex::Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").map_err(format_error)?;
+    static IDENTIFIER: OnceLock<regex::Regex> = OnceLock::new();
+    let identifier = IDENTIFIER.get_or_init(|| {
+        regex::Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").expect("valid static regex")
+    });
     let names: Vec<_> = lines[..start].iter().map(|v| v.trim()).filter(|v| identifier.is_match(v)).collect();
     let units: Vec<_> = lines[..start].iter().map(|v| v.trim())
         .filter(|v| v.starts_with('[') && v.ends_with(']')).collect();

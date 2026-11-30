@@ -1,10 +1,9 @@
 use std::{collections::BTreeMap, ffi::{c_char, c_void, CStr, CString}, io::{Read, Seek, SeekFrom}, path::Path};
-use vna_core::{library::Library, Dataset, Error, Frame, Measurement, Result, SessionConfig};
+use vna_core::{Dataset, Error, Frame, Measurement, Result, SessionConfig};
 use serde::{Deserialize, Serialize};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, MutexGuard};
 
 type Handle = *mut c_void;
-type Open = unsafe extern "C" fn(*const c_char) -> Handle;
 type Close = unsafe extern "C" fn(Handle) -> i32;
 type Next = unsafe extern "C" fn(Handle) -> Handle;
 type Free = unsafe extern "C" fn(Handle);
@@ -23,6 +22,33 @@ const ABI: u32 = 4;
 const NATIVE_METADATA: &str = "PythonVNANative_json";
 pub(crate) static FORMAT_ACCESS: Mutex<()> = Mutex::new(());
 
+extern "C" {
+    fn vna_format_abi() -> u32;
+    fn vna_mat_open(path: *const c_char) -> Handle;
+    fn vna_mat_create(path: *const c_char) -> Handle;
+    fn vna_mat_close(file: Handle) -> i32;
+    fn vna_mat_next(file: Handle) -> Handle;
+    fn vna_var_free(value: Handle);
+    fn vna_var_name(value: Handle) -> *const c_char;
+    fn vna_var_class(value: Handle) -> i32;
+    fn vna_var_rank(value: Handle) -> i32;
+    fn vna_var_dims(value: Handle) -> *const usize;
+    fn vna_var_complex(value: Handle) -> i32;
+    fn vna_var_type(value: Handle) -> i32;
+    fn vna_var_bytes(value: Handle) -> usize;
+    fn vna_var_copy_bytes(value: Handle, output: *mut u8, count: usize) -> i32;
+    fn vna_var_fields(value: Handle) -> usize;
+    fn vna_var_field_name(value: Handle, field: usize) -> *const c_char;
+    fn vna_var_field(value: Handle, field: *const c_char, index: usize) -> Handle;
+    fn vna_var_cell(value: Handle, index: usize) -> Handle;
+    fn vna_var_numbers(value: Handle, real: *mut f64, imaginary: *mut f64, count: usize) -> i32;
+    fn vna_new_numbers(name: *const c_char, rank: i32, dims: *mut usize, real: *mut f64, imaginary: *mut f64) -> Handle;
+    fn vna_new_text(name: *const c_char, text: *mut u16, rows: usize, columns: usize) -> Handle;
+    fn vna_new_struct_count(name: *const c_char, rank: i32, dims: *mut usize, fields: *const *const c_char, count: u32) -> Handle;
+    fn vna_set_field(value: Handle, field: *const c_char, index: usize, child: Handle);
+    fn vna_mat_write(file: Handle, value: Handle) -> i32;
+}
+
 #[derive(Serialize,Deserialize)]
 struct NativeMetadata {
     version: u32,
@@ -33,15 +59,11 @@ struct NativeMetadata {
     metadata: BTreeMap<String,serde_json::Value>,
 }
 
-pub(crate) fn library() -> Result<Library> {
-    let dll = match std::env::var_os("VNA_FORMATS_DLL") {
-        Some(path) => std::path::PathBuf::from(path),
-        None => std::env::current_exe()?.parent().unwrap().join("vna_formats.dll"),
-    };
-    let library = Library::open(&dll)?;
-    let abi: unsafe extern "C" fn() -> u32 = unsafe { library.symbol(b"vna_format_abi\0")? };
-    if unsafe { abi() } != ABI { return Err(Error::Invalid("Unsupported format bridge ABI".into())); }
-    Ok(library)
+pub(crate) fn check_abi() -> Result<()> {
+    if unsafe { vna_format_abi() } != ABI {
+        return Err(Error::Invalid("Unsupported format bridge ABI".into()));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -79,7 +101,6 @@ impl MatValue {
 
 pub struct MatReader {
     _guard: MutexGuard<'static,()>,
-    _library: Library,
     handle: Handle,
     close: Close,
     next: Next,
@@ -101,32 +122,31 @@ pub struct MatReader {
 impl MatReader {
     pub fn open(path: &Path) -> Result<Self> {
         let guard = FORMAT_ACCESS.lock().unwrap_or_else(|e|e.into_inner());
-        let library = library()?;
+        check_abi()?;
         unsafe {
-            let abi: unsafe extern "C" fn() -> u32 = library.symbol(b"vna_format_abi\0")?;
-            if abi() != ABI { return Err(Error::Invalid("Unsupported format bridge ABI".into())); }
-            let open: Open = library.symbol(b"vna_mat_open\0")?;
-            let close = library.symbol(b"vna_mat_close\0")?;
-            let next = library.symbol(b"vna_mat_next\0")?;
-            let free = library.symbol(b"vna_var_free\0")?;
-            let class = library.symbol(b"vna_var_class\0")?;
-            let rank = library.symbol(b"vna_var_rank\0")?;
-            let dims = library.symbol(b"vna_var_dims\0")?;
-            let is_complex = library.symbol(b"vna_var_complex\0")?;
-            let fields = library.symbol(b"vna_var_fields\0")?;
-            let name = library.symbol(b"vna_var_name\0")?;
-            let field_name = library.symbol(b"vna_var_field_name\0")?;
-            let field = library.symbol(b"vna_var_field\0")?;
-            let cell = library.symbol(b"vna_var_cell\0")?;
-            let numbers = library.symbol(b"vna_var_numbers\0")?;
-            let data_type = library.symbol(b"vna_var_type\0")?;
-            let bytes = library.symbol(b"vna_var_bytes\0")?;
-            let copy_bytes = library.symbol(b"vna_var_copy_bytes\0")?;
             let path_string = CString::new(path.to_string_lossy().as_bytes()).map_err(super::format_error)?;
-            let handle = open(path_string.as_ptr());
+            let handle = vna_mat_open(path_string.as_ptr());
             if handle.is_null() { return Err(Error::Invalid(format!("Cannot open MAT file: {}", path.display()))); }
-            Ok(Self { _guard: guard, _library: library, handle, close, next, free, class, rank, dims, is_complex,
-                fields, name, field_name, field, cell, numbers, data_type, bytes, copy_bytes })
+            Ok(Self {
+                _guard: guard,
+                handle,
+                close: vna_mat_close,
+                next: vna_mat_next,
+                free: vna_var_free,
+                class: vna_var_class,
+                rank: vna_var_rank,
+                dims: vna_var_dims,
+                is_complex: vna_var_complex,
+                fields: vna_var_fields,
+                name: vna_var_name,
+                field_name: vna_var_field_name,
+                field: vna_var_field,
+                cell: vna_var_cell,
+                numbers: vna_var_numbers,
+                data_type: vna_var_type,
+                bytes: vna_var_bytes,
+                copy_bytes: vna_var_copy_bytes,
+            })
         }
     }
     pub fn read_all(&self) -> Result<BTreeMap<String, MatValue>> {
@@ -253,23 +273,38 @@ fn hdf5_signature_offset(path: &Path) -> Result<Option<u64>> {
 }
 
 pub fn load_for_analysis(path: &Path, fs_hint: f64, cancel: &std::sync::atomic::AtomicBool) -> Result<AnalysisSource> {
+    load_source(path, fs_hint, cancel, false).map(|(source, _)| source)
+}
+
+type MeasurementSource = (AnalysisSource, Option<Result<crate::legacy_vna::LegacyAcquisition>>);
+
+pub fn load_for_test(path: &Path, fs_hint: f64, cancel: &AtomicBool) -> Result<MeasurementSource> {
+    load_source(path, fs_hint, cancel, true)
+}
+
+fn load_source(path: &Path, fs_hint: f64, cancel: &AtomicBool, restore_acquisition: bool) -> Result<MeasurementSource> {
     let hdf5 = hdf5_signature_offset(path)?;
     let read_hdf5 = || crate::hdf5::read(path, cancel).map(|(dataset, curves)| {
-        if curves.is_empty() { AnalysisSource::Dataset(dataset) } else { AnalysisSource::Legacy(dataset, curves, None) }
+        let source = if curves.is_empty() { AnalysisSource::Dataset(dataset) } else { AnalysisSource::Legacy(dataset, curves, None) };
+        (source, None)
     });
     if hdf5 == Some(0) { return read_hdf5(); }
-    let result = load_mat_for_analysis(path, fs_hint, cancel);
+    let result = load_mat_source(path, fs_hint, cancel, restore_acquisition);
     if result.is_err() && hdf5.is_some() { return read_hdf5().or(result); }
     result
 }
 
-fn load_mat_for_analysis(path: &Path, fs_hint: f64, cancel: &std::sync::atomic::AtomicBool) -> Result<AnalysisSource> {
+fn load_mat_source(path: &Path, fs_hint: f64, cancel: &AtomicBool, restore_acquisition: bool) -> Result<MeasurementSource> {
     let values = MatReader::open(path)?.read_all()?;
     if let Some(table) = crate::cangfu_mat::table(path, &values, cancel)? {
         let imported = crate::external_import::from_table(path, table, &Default::default(), cancel)?;
-        return Ok(AnalysisSource::Cangfu(imported));
+        return Ok((AnalysisSource::Cangfu(imported), None));
     }
-    analysis_from_values(path, fs_hint, &values, cancel, crate::legacy_vna::matlab_view_limits(path), None)
+    let matlab_limits = crate::legacy_vna::matlab_view_limits(path);
+    let source = analysis_from_values(path, fs_hint, &values, cancel, matlab_limits, None)?;
+    let acquisition = (restore_acquisition && values.contains_key("SLm"))
+        .then(|| crate::legacy_vna::parse_measurement_settings(&values, matlab_limits));
+    Ok((source, acquisition))
 }
 
 pub fn capture_for_analysis(path: &Path, session: &SessionConfig, frame: &Frame, measurement: Option<&Measurement>,
@@ -472,40 +507,32 @@ pub fn write_dataset(path: &Path, dataset: &Dataset) -> Result<()> {
     let mut time: Vec<_> = (0..samples).map(|i|i as f64 / dataset.sample_rate).collect();
     let mut data: Vec<_> = dataset.values.iter().flatten().copied().collect();
     let _guard = FORMAT_ACCESS.lock().unwrap_or_else(|e|e.into_inner());
-    let library = library()?;
-    type NewNumbers = unsafe extern "C" fn(*const c_char,i32,*mut usize,*mut f64,*mut f64)->Handle;
-    type Write = unsafe extern "C" fn(Handle,Handle)->i32;
+    check_abi()?;
     unsafe {
-        let create: Open = library.symbol(b"vna_mat_create\0")?;
-        let close: Close = library.symbol(b"vna_mat_close\0")?;
-        let free: Free = library.symbol(b"vna_var_free\0")?;
-        let write: Write = library.symbol(b"vna_mat_write\0")?;
-        let new_numbers: NewNumbers = library.symbol(b"vna_new_numbers\0")?;
-        let new_text: NewText = library.symbol(b"vna_new_text\0")?;
         super::session::atomic_path_write(path,|temporary| {
             let path = CString::new(temporary.to_string_lossy().as_bytes()).map_err(super::format_error)?;
-            let handle = create(path.as_ptr());
+            let handle = vna_mat_create(path.as_ptr());
             if handle.is_null() { return Err(super::format_error("Cannot create MAT staging file")); }
             let result = (|| {
                 let mut dimensions = [samples,dataset.channel_names.len()];
-                let matrix = new_numbers(b"raw_volts\0".as_ptr() as _,2,dimensions.as_mut_ptr(),
+                let matrix = vna_new_numbers(b"raw_volts\0".as_ptr() as _,2,dimensions.as_mut_ptr(),
                     data.as_mut_ptr(),std::ptr::null_mut());
                 let mut dimensions = [samples,1];
-                let axis = new_numbers(b"time\0".as_ptr() as _,2,dimensions.as_mut_ptr(),
+                let axis = vna_new_numbers(b"time\0".as_ptr() as _,2,dimensions.as_mut_ptr(),
                     time.as_mut_ptr(),std::ptr::null_mut());
-                let header = new_text(b"PythonVNANative_json\0".as_ptr() as _,text.as_mut_ptr(),1,text.len());
+                let header = vna_new_text(b"PythonVNANative_json\0".as_ptr() as _,text.as_mut_ptr(),1,text.len());
                 let mut failed = false;
                 for variable in [matrix,axis,header] {
                     if variable.is_null() { failed = true; }
                     else {
-                        if !failed && write(handle,variable) != 0 { failed = true; }
-                        free(variable);
+                        if !failed && vna_mat_write(handle,variable) != 0 { failed = true; }
+                        vna_var_free(variable);
                     }
                 }
                 if failed { return Err(super::format_error("MAT variable write failed")); }
                 Ok(())
             })();
-            let closed = close(handle);
+            let closed = vna_mat_close(handle);
             result?;
             if closed != 0 { return Err(super::format_error("MAT close failed")); }
             Ok(())
@@ -579,26 +606,27 @@ pub(crate) fn write_variables(path: &Path, variables: BTreeMap<String, MatValue>
     }
 
     let _guard = FORMAT_ACCESS.lock().unwrap_or_else(|error| error.into_inner());
-    let library = library()?;
+    check_abi()?;
     unsafe {
-        let create: Open = library.symbol(b"vna_mat_create\0")?;
-        let close: Close = library.symbol(b"vna_mat_close\0")?;
-        let write: unsafe extern "C" fn(Handle, Handle) -> i32 = library.symbol(b"vna_mat_write\0")?;
-        let writer = Writer { free: library.symbol(b"vna_var_free\0")?,
-            numbers: library.symbol(b"vna_new_numbers\0")?, text: library.symbol(b"vna_new_text\0")?,
-            structure: library.symbol(b"vna_new_struct_count\0")?, set: library.symbol(b"vna_set_field\0")? };
+        let writer = Writer {
+            free: vna_var_free,
+            numbers: vna_new_numbers,
+            text: vna_new_text,
+            structure: vna_new_struct_count,
+            set: vna_set_field,
+        };
         super::session::atomic_path_write(path, |temporary| {
             let name = CString::new(temporary.to_string_lossy().as_bytes()).map_err(super::format_error)?;
-            let file = create(name.as_ptr());
+            let file = vna_mat_create(name.as_ptr());
             if file.is_null() { return Err(super::format_error("Cannot create VNA staging file")); }
             let result = (|| {
                 for (name, value) in variables {
                     let variable = writer.new_variable(&name, value)?;
-                    if write(file, variable.0) != 0 { return Err(super::format_error(format!("Cannot write MAT variable {name}"))); }
+                    if vna_mat_write(file, variable.0) != 0 { return Err(super::format_error(format!("Cannot write MAT variable {name}"))); }
                 }
                 Ok(())
             })();
-            let closed = close(file);
+            let closed = vna_mat_close(file);
             result?;
             if closed != 0 { return Err(super::format_error("MAT close failed")); }
             Ok(())

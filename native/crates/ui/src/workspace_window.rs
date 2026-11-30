@@ -4,7 +4,7 @@ use vna_core::{
     curves::{DerivationOptions,Direction},ground::RealCurve,traces::TraceKind,
     workspace::{BatchDerivation,Command,PsdResult},Error,Result,
 };
-use vna_formats::workspace::{CurveReference, DerivationRecipe};
+use vna_formats::workspace::DerivationRecipe;
 use windows_sys::Win32::{Foundation::*,Graphics::Gdi::{HFONT,COLOR_BTNFACE,UpdateWindow},
     System::LibraryLoader::GetModuleHandleW,UI::{Controls::*,Input::KeyboardAndMouse::EnableWindow,WindowsAndMessaging::*}};
 
@@ -160,19 +160,23 @@ impl State{
         let targets = if batch { self.selected() } else { vec![self.input(LEFT)?] };
         let snapshot = self.client.snapshot();
         let reference = |id, kind| snapshot.workspace.curves.iter().find(|curve| curve.id == id && curve.trace == kind)
-            .map(CurveReference::from_curve).ok_or_else(|| Error::Invalid("所选曲线与配方类型不匹配".into()));
+            .ok_or_else(|| Error::Invalid("所选曲线与配方类型不匹配".into()));
         let transfer = reference(self.input(RIGHT)?, TraceKind::Frf)?;
+        let measured = transfer.has_transfer_phase();
         let targets = targets.into_iter().map(|id| {
             if result == PsdResult::ApproximateTime {
-                if let Ok(target) = reference(id, TraceKind::Time) { return Ok(target); }
+                if let Ok(target) = reference(id, TraceKind::Time) {
+                    return snapshot.recipe_curve_reference(target, false);
+                }
             }
-            reference(id, trace)
+            snapshot.recipe_curve_reference(reference(id, trace)?, measured)
         }).collect::<Result<_>>()?;
         let coherence = if trace == TraceKind::Psd {
-            self.coherence_id().map(|id| reference(id, TraceKind::Coherence)).transpose()?
+            self.coherence_id().map(|id| snapshot.recipe_curve_reference(reference(id, TraceKind::Coherence)?, false)).transpose()?
         } else { None };
         Ok(DerivationRecipe { format: "pythonvna-native-derivation".into(), version: 1,
-            trace, result, options: self.derivation_options(operation)?, transfer, targets, coherence,
+            trace, result, options: self.derivation_options(operation)?,
+            transfer: snapshot.recipe_curve_reference(transfer, false)?, targets, coherence,
             name_template: self.text(NAME), export_name_template: None,
             interpolation: self.interpolation, output_unit: self.text(OUTPUT_UNIT), batch })
     }

@@ -1,7 +1,9 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use vna_formats::project::AnalysisChannelKey as Key;
 use vna_ui::{plot_data::ArchivedGains, runtime::DatasetEntry};
+use crate::workspace_target_selection::{TargetKey, TargetSelection};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Row {
@@ -11,12 +13,21 @@ pub(crate) struct Row {
     pub condition: String,
 }
 
+pub(crate) fn is_host_dataset(entry: &DatasetEntry) -> bool {
+    entry.imported.as_ref().is_some_and(|imported| {
+        imported.options.as_ref().is_some_and(|options| options.host_analysis)
+    })
+}
+
+pub(crate) fn is_host_table(entry: &vna_formats::project::TableEntry) -> bool {
+    entry.imported.0.options.as_ref().is_some_and(|options| options.host_analysis)
+}
+
 pub(crate) fn rows(entries: &[DatasetEntry]) -> Vec<Row> {
     let mut used = HashSet::new();
-    entries.iter().flat_map(|entry| {
+    entries.iter().filter(|entry| !is_host_dataset(entry)).flat_map(|entry| {
         let file_name = display_file_name(&entry.source, &entry.dataset.title);
-        let condition = entry.readme.as_ref().and_then(|readme| readme.condition.as_deref())
-            .unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+        let condition = condition_note(entry).split_whitespace().collect::<Vec<_>>().join(" ");
         let condition = if condition.chars().count() > 40 {
             format!("{}...", condition.chars().take(39).collect::<String>())
         } else {
@@ -40,6 +51,22 @@ pub(crate) fn rows(entries: &[DatasetEntry]) -> Vec<Row> {
         }
         rows
     }).collect()
+}
+
+pub(crate) fn condition_note(entry: &DatasetEntry) -> Cow<'_, str> {
+    if let Some(condition) = entry.readme.as_ref().and_then(|readme| readme.condition.as_deref())
+        .filter(|condition| !condition.trim().is_empty())
+    {
+        return Cow::Borrowed(condition);
+    }
+    let note = entry.notes.trim();
+    if (note.is_empty() || note == "Enter your notes here.") && entry.recorded_vna.is_some()
+        && entry.source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vna"))
+    {
+        return Cow::Owned(format!("Imported legacy VNA file: {}",
+            entry.source.file_name().unwrap_or_default().to_string_lossy()));
+    }
+    Cow::Borrowed(&entry.notes)
 }
 
 pub(crate) fn display_file_name<'a>(path: &'a Path, fallback: &'a str) -> &'a str {
@@ -75,39 +102,55 @@ pub(crate) fn strip_factor(label: &str) -> &str {
 #[derive(Default)]
 pub(crate) struct Selection {
     pub keys: Option<Vec<Key>>,
-    anchor: Option<Key>,
+    rows: TargetSelection<Key>,
 }
 
 impl Selection {
     pub fn restore(&mut self, keys: Option<Vec<Key>>) {
+        self.rows = TargetSelection::default();
+        self.rows.replace(keys.clone().unwrap_or_default());
         self.keys = keys;
-        self.anchor = None;
     }
 
     pub fn retain(&mut self, keep: impl Fn(&Key) -> bool) {
         if let Some(keys) = &mut self.keys {
             keys.retain(&keep);
         }
-        if self.anchor.as_ref().is_some_and(|key| !keep(key)) {
-            self.anchor = None;
+        self.rows.retain_where(keep);
+    }
+
+    pub fn replace(&mut self, selected: Vec<Key>) {
+        self.rows.replace(selected.clone());
+        self.keys = Some(selected);
+    }
+
+    pub fn current_index(&self, ordered: &[Key]) -> Option<usize> {
+        self.rows.current_index(ordered)
+    }
+
+    pub fn click(&mut self, ordered: &[Key], index: usize, modifiers: egui::Modifiers, fallback: &[Key]) -> bool {
+        self.prepare(fallback);
+        let changed = self.rows.click(ordered, index, modifiers.command, modifiers.shift);
+        self.sync(ordered, changed)
+    }
+
+    pub fn navigate(&mut self, ordered: &[Key], key: TargetKey, page: usize, modifiers: egui::Modifiers, fallback: &[Key]) -> bool {
+        self.prepare(fallback);
+        let changed = self.rows.key(ordered, key, page, modifiers.command, modifiers.shift);
+        self.sync(ordered, changed)
+    }
+
+    fn prepare(&mut self, fallback: &[Key]) {
+        if self.keys.is_none() {
+            self.rows.replace(fallback.to_vec());
         }
     }
 
-    pub fn click(&mut self, rows: &[Row], index: usize, modifiers: egui::Modifiers, fallback: &[Key]) {
-        let key = &rows[index].key;
-        let mut selected: HashSet<_> = if modifiers.command {
-            self.keys.as_deref().unwrap_or(fallback).iter().collect()
-        } else {
-            HashSet::new()
-        };
-        if modifiers.shift {
-            let anchor = self.anchor.as_ref().and_then(|anchor| rows.iter().position(|row| &row.key == anchor))
-                .unwrap_or(index);
-            selected.extend(rows[anchor.min(index)..=anchor.max(index)].iter().map(|row| &row.key));
-        } else {
-            self.anchor = Some(key.clone());
-            if !selected.remove(key) { selected.insert(key); }
+    fn sync(&mut self, ordered: &[Key], changed: bool) -> bool {
+        if changed {
+            let selected: HashSet<_> = self.rows.selected().iter().collect();
+            self.keys = Some(ordered.iter().filter(|key| selected.contains(key)).cloned().collect());
         }
-        self.keys = Some(rows.iter().filter(|row| selected.contains(&row.key)).map(|row| row.key.clone()).collect());
+        changed
     }
 }

@@ -1,5 +1,63 @@
 use super::foundation_channels::decimal_digit;
 
+pub(super) const COLUMN_GAP: f32 = 6.;
+
+pub(super) fn table_header(
+    ui: &mut egui::Ui,
+    columns: &[(&str, f32)],
+    height: f32,
+    p: super::theme::Palette,
+) {
+    let width = columns.iter().map(|(_, width)| width).sum::<f32>()
+        + COLUMN_GAP * columns.len().saturating_sub(1) as f32;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 2., p.cell_bg);
+    ui.painter().hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1.0, p.border));
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let mut left = rect.left();
+    for (idx, &(title, col_w)) in columns.iter().enumerate() {
+        if idx > 0 {
+            let x = left - COLUMN_GAP * 0.5;
+            ui.painter().vline(x, rect.y_range(), egui::Stroke::new(0.75, p.subtle_border));
+        }
+        ui.painter().text(
+            egui::pos2(left + col_w / 2., rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            title,
+            font.clone(),
+            p.text,
+        );
+        left += col_w + COLUMN_GAP;
+    }
+}
+
+pub(super) fn paint_grid_dividers(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    columns: &[(&str, f32)],
+    row_height: f32,
+    row_spacing: f32,
+    row_count: usize,
+    p: super::theme::Palette,
+) {
+    let stroke = egui::Stroke::new(0.75, p.subtle_border);
+    let stride = row_height + row_spacing;
+    for r in 0..row_count {
+        let y = rect.top() + (r as f32 + 1.0) * stride - row_spacing * 0.5;
+        if y <= rect.bottom() + 1.0 {
+            ui.painter().hline(rect.x_range(), y, stroke);
+        }
+    }
+    let mut left = rect.left();
+    for (idx, &(_, col_w)) in columns.iter().enumerate() {
+        if idx > 0 {
+            let x = left - COLUMN_GAP * 0.5;
+            ui.painter().vline(x, rect.y_range(), stroke);
+        }
+        left += col_w + COLUMN_GAP;
+    }
+}
+
 fn python_space(character: char) -> bool {
     character.is_whitespace() || ('\x1c'..='\x1f').contains(&character)
 }

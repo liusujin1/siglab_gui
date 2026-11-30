@@ -138,7 +138,6 @@ pub struct ModalConfig {
     pub smart_hit_tolerance: f64,
     pub smart_hit_min_hz: f64,
     pub smart_hit_max_hz: f64,
-    pub smart_hit_response_channels: Option<Vec<String>>,
     pub smart_hit_force_limits: bool,
     pub smart_hit_force_min: f64,
     pub smart_hit_force_max: f64,
@@ -150,7 +149,7 @@ impl Default for ModalConfig {
             reject_double_hit: false, double_hit_threshold: 0.5, double_hit_delay_fraction: 0.2,
             reject_overload: false, smart_hit_enabled: true, smart_hit_auto_range_enabled: true,
             smart_hit_initial_trigger_v: 0.01, smart_hit_tolerance: 0.25,
-            smart_hit_min_hz: 0.0, smart_hit_max_hz: 0.0, smart_hit_response_channels: None,
+            smart_hit_min_hz: 0.0, smart_hit_max_hz: 0.0,
             smart_hit_force_limits: false, smart_hit_force_min: 0.0, smart_hit_force_max: 1000.0 }
     }
 }

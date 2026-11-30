@@ -488,6 +488,6 @@ pub fn import(
         dataset: None,
         curves,
         warnings,
-        options: None,
+        options: Some(options.clone()),
     })
 }

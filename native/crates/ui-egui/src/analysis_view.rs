@@ -15,6 +15,13 @@ pub struct TimeWindowEdit {
 }
 
 impl TimeWindowEdit {
+    pub(crate) fn columns(ui: &egui::Ui) -> (f32, f32) {
+        let width = ui.available_width();
+        let label_width = if width >= 270. { 72. } else { 60. };
+        let fields = width - 2. * label_width - 3. * ui.spacing().item_spacing.x;
+        (label_width, (fields / 2.).floor().max(32.))
+    }
+
     pub fn render(
         &mut self, ui: &mut egui::Ui, dataset: Option<&Dataset>, options: &mut AnalysisOptions,
         busy: bool, message: &mut Option<String>,
@@ -40,13 +47,26 @@ impl TimeWindowEdit {
             self.displayed = current;
         }
         let commit = ui.add_enabled_ui(axis.is_some() && !busy, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            let (label_width, field_width) = Self::columns(ui);
+            ui.horizontal(|ui| {
                 let [start, end] = &mut self.fields;
-                ui.label("起始时间");
-                let start = ui.add(egui::TextEdit::singleline(start).id(egui::Id::new("analysis_time_start")).desired_width(56.).hint_text("s"))
+                let row_height = ui.spacing().interact_size.y;
+                let label_size = egui::vec2(label_width, row_height);
+                ui.allocate_ui_with_layout(label_size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_size(label_size);
+                    ui.label("起始时间");
+                });
+                let start = ui.add_sized([field_width, row_height],
+                    egui::TextEdit::singleline(start).id(egui::Id::new("analysis_time_start"))
+                        .min_size(egui::vec2(field_width, row_height)).vertical_align(egui::Align::Center))
                     .on_hover_text("起始时间（秒）");
-                ui.label("结束时间");
-                let end = ui.add(egui::TextEdit::singleline(end).id(egui::Id::new("analysis_time_end")).desired_width(56.).hint_text("auto"))
+                ui.allocate_ui_with_layout(label_size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_size(label_size);
+                    ui.label("结束时间");
+                });
+                let end = ui.add_sized([field_width, row_height],
+                    egui::TextEdit::singleline(end).id(egui::Id::new("analysis_time_end")).hint_text("auto")
+                        .min_size(egui::vec2(field_width, row_height)).vertical_align(egui::Align::Center))
                     .on_hover_text("结束时间（秒）");
                 let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
                 start.lost_focus() || end.lost_focus() || (enter && (start.has_focus() || end.has_focus()))
@@ -178,12 +198,24 @@ impl ChannelEdit {
             self.factor = "1".into();
         }
         ui.add_enabled_ui(target.is_some() && !snapshot.busy, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("重命名");
-                let rename = ui.add(egui::TextEdit::singleline(&mut self.alias).id(egui::Id::new("analysis_channel_alias")).desired_width(84.)
-                    .hint_text("selected channel name").char_limit(256));
-                ui.label("系数");
-                let scale = ui.add(egui::TextEdit::singleline(&mut self.factor).id(egui::Id::new("analysis_channel_factor")).desired_width(64.));
+            ui.horizontal(|ui| {
+                let height = 26.;
+                let label_width = 36.;
+                let factor_label_width = 24.;
+                let factor_width = 64.;
+                let alias_width = (ui.available_width() - label_width - factor_label_width - factor_width
+                    - 3. * ui.spacing().item_spacing.x - 2.).max(48.);
+                ui.add_sized([label_width, height], egui::Label::new("重命名"));
+                let rename = ui.add_sized([alias_width, height],
+                    egui::TextEdit::singleline(&mut self.alias).id(egui::Id::new("analysis_channel_alias"))
+                        .desired_width(alias_width).min_size(egui::vec2(alias_width, height))
+                        .hint_text("selected channel name").char_limit(256)
+                        .vertical_align(egui::Align::Center));
+                ui.add_sized([factor_label_width, height], egui::Label::new("系数"));
+                let scale = ui.add_sized([factor_width, height],
+                    egui::TextEdit::singleline(&mut self.factor).id(egui::Id::new("analysis_channel_factor"))
+                        .desired_width(factor_width).min_size(egui::vec2(factor_width, height))
+                        .vertical_align(egui::Align::Center));
                 let Some((entry, index, channel, config, factor, base_label)) = target else { return; };
                 if snapshot.busy { return; }
 

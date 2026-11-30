@@ -59,20 +59,36 @@ pub(super) fn read_array(data: &[u8]) -> Result<Value> {
     let descriptor = field("descr")
         .and_then(py_literal::Value::as_string)
         .ok_or_else(invalid)?;
-    let size = match descriptor.as_str() {
-        "|b1" | "|u1" | "|i1" => 1,
-        "<i2" | ">i2" | "<u2" | ">u2" | "<f2" | ">f2" => 2,
-        "<f4" | ">f4" | "<i4" | ">i4" | "<u4" | ">u4" => 4,
-        "<f8" | ">f8" | "<i8" | ">i8" | "<u8" | ">u8" | "<c8" | ">c8" => 8,
-        "<c16" | ">c16" => 16,
-        _ => {
-            return Err(Error::Invalid(format!(
-                "不支持的模态数组类型：{descriptor}"
-            )))
+    let string_descriptor = parse_string_descriptor(descriptor);
+    let size = if let Some((_, item_bytes)) = string_descriptor {
+        item_bytes
+    } else {
+        match descriptor.as_str() {
+            "|b1" | "|u1" | "|i1" => 1,
+            "<i2" | ">i2" | "<u2" | ">u2" | "<f2" | ">f2" => 2,
+            "<f4" | ">f4" | "<i4" | ">i4" | "<u4" | ">u4" => 4,
+            "<f8" | ">f8" | "<i8" | ">i8" | "<u8" | ">u8" | "<c8" | ">c8" => 8,
+            "<c16" | ">c16" => 16,
+            _ => {
+                return Err(Error::Invalid(format!(
+                    "不支持的模态数组类型：{descriptor}"
+                )))
+            }
         }
     };
-    if count * size != payload.len() {
+    if span.checked_mul(size).map_or(true, |bytes| bytes > MAX_VALUES * 16)
+        || count.checked_mul(size) != Some(payload.len())
+    {
         return Err(invalid());
+    }
+    if let Some((kind, item_bytes)) = string_descriptor {
+        let fortran = field("fortran_order")
+            .and_then(py_literal::Value::as_boolean)
+            .ok_or_else(invalid)?;
+        let values = decode_strings(payload, kind, item_bytes)?;
+        let array = ArrayD::from_shape_vec(IxDyn(&shape).set_f(fortran), values)
+            .map_err(format_error)?;
+        return Ok(array_ref_value(&array, |value| json!(value)));
     }
     macro_rules! numeric {
         ($ty:ty) => {
@@ -114,6 +130,80 @@ pub(super) fn read_array(data: &[u8]) -> Result<Value> {
         }
         _ => Err(invalid()),
     }
+}
+
+#[derive(Clone, Copy)]
+enum StringKind {
+    UnicodeLe,
+    UnicodeBe,
+    Bytes,
+}
+
+fn parse_string_descriptor(descriptor: &str) -> Option<(StringKind, usize)> {
+    let bytes = descriptor.as_bytes();
+    if bytes.len() < 3 {
+        return None;
+    }
+    let kind = match (bytes[0], bytes[1]) {
+        (b'<' | b'|' | b'=', b'U') => StringKind::UnicodeLe,
+        (b'>', b'U') => StringKind::UnicodeBe,
+        (b'|' | b'<' | b'>' | b'=', b'S') => StringKind::Bytes,
+        _ => return None,
+    };
+    let count: usize = descriptor[2..].parse().ok()?;
+    if count == 0 {
+        return None;
+    }
+    let item_bytes = match kind {
+        StringKind::UnicodeLe | StringKind::UnicodeBe => count.checked_mul(4)?,
+        StringKind::Bytes => count,
+    };
+    Some((kind, item_bytes))
+}
+
+fn decode_strings(payload: &[u8], kind: StringKind, item_bytes: usize) -> Result<Vec<String>> {
+    let mut values = Vec::with_capacity(payload.len() / item_bytes);
+    for chunk in payload.chunks_exact(item_bytes) {
+        let text = match kind {
+            StringKind::Bytes => {
+                let end = chunk
+                    .iter()
+                    .rposition(|&byte| byte != 0)
+                    .map_or(0, |index| index + 1);
+                let slice = &chunk[..end];
+                match std::str::from_utf8(slice) {
+                    Ok(valid) => valid.to_owned(),
+                    Err(_) => slice.iter().map(|&byte| char::from(byte)).collect(),
+                }
+            }
+            StringKind::UnicodeLe | StringKind::UnicodeBe => {
+                let order = match kind {
+                    StringKind::UnicodeLe => u32::from_le_bytes,
+                    StringKind::UnicodeBe => u32::from_be_bytes,
+                    StringKind::Bytes => unreachable!(),
+                };
+                let code_points: Vec<u32> = chunk
+                    .chunks_exact(4)
+                    .map(|quad| order([quad[0], quad[1], quad[2], quad[3]]))
+                    .collect();
+                let end = code_points
+                    .iter()
+                    .rposition(|&code| code != 0)
+                    .map_or(0, |index| index + 1);
+                code_points[..end]
+                    .iter()
+                    .map(|&code| char::from_u32(code).ok_or_else(invalid))
+                    .collect::<Result<String>>()?
+            }
+        };
+        values.push(text);
+    }
+    Ok(values)
+}
+
+fn array_ref_value<T>(array: &ArrayD<T>, convert: impl Fn(&T) -> Value) -> Value {
+    let mut values = array.iter();
+    nested(array.shape(), &mut values, &convert)
 }
 
 fn binary16(bits: u16) -> f64 {

@@ -1,39 +1,61 @@
 pub mod runtime;
 pub mod host_logs;
+#[cfg(feature = "legacy-win32-ui")]
 mod window;
+#[cfg(feature = "legacy-win32-ui")]
 mod analysis_settings;
+#[cfg(feature = "legacy-win32-ui")]
 mod acquisition_settings;
 pub mod acquisition_defaults;
+#[cfg(feature = "legacy-win32-ui")]
 mod dasp_import;
+#[cfg(feature = "legacy-win32-ui")]
 mod impact_window;
 mod controls;
+#[cfg(feature = "legacy-win32-ui")]
 mod dialog_layout;
+#[cfg(feature = "legacy-win32-ui")]
 mod workspace_window;
+#[cfg(feature = "legacy-win32-ui")]
 mod curve_editor;
+#[cfg(feature = "legacy-win32-ui")]
 mod curve_presentation;
 pub mod plot_data;
 pub mod plot_interactions;
+#[cfg(feature = "legacy-win32-ui")]
 mod plot_range;
+#[cfg(feature = "legacy-win32-ui")]
 mod log_window;
+#[cfg(feature = "legacy-win32-ui")]
 mod load_report;
+#[cfg(feature = "legacy-win32-ui")]
 mod readme_editor;
+#[cfg(feature = "legacy-win32-ui")]
 mod mimo_window;
 pub mod mimo_display;
 pub mod workspace_display;
 pub mod workspace_export;
 pub mod workspace_input;
 mod workspace_input_labels;
+#[cfg(feature = "legacy-win32-ui")]
 mod mimo_transfer;
 pub mod foundation;
 mod recipe_import;
+#[cfg(feature = "legacy-win32-ui")]
 mod recording_window;
+#[cfg(feature = "legacy-win32-ui")]
 mod modal_window;
 pub mod modal_inputs;
+#[cfg(feature = "legacy-win32-ui")]
 mod modal_settings;
+#[cfg(feature = "legacy-win32-ui")]
 mod candidate_settings;
+#[cfg(feature = "legacy-win32-ui")]
 mod modal_plot;
+#[cfg(feature = "legacy-win32-ui")]
 mod modal_quality;
 mod modal_gif;
+#[cfg(feature = "legacy-win32-ui")]
 mod import_window;
 pub mod image_export;
 mod shape_window;
@@ -62,4 +84,5 @@ pub struct Options {
     pub startup_measurement_stdin: bool,
 }
 
+#[cfg(feature = "legacy-win32-ui")]
 pub fn run(options: Options) -> vna_core::Result<()> { window::run(options) }

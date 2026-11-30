@@ -1,13 +1,17 @@
 use super::{defaults::default_channels, ModalRow, ModalViewState};
-use crate::{batch_targets::Selection, modal_table_input::row_number, theme};
+use crate::{
+    batch_targets::Selection,
+    modal_table_input::{row_number, table_header, COLUMN_GAP},
+    theme,
+};
 use std::collections::BTreeSet;
 use vna_core::{Error, Result};
 use vna_formats::point_map::{self, MeasurementRow, Row};
 use vna_ui::{modal_inputs::workspace_measurements, runtime::Snapshot};
 
 const HEADERS: [(&str, f32); 13] = [
-    ("", 28.),
-    ("启用", 34.),
+    ("", 36.),
+    ("启用", 36.),
     ("测点", 54.),
     ("文件", 90.),
     ("X通道", 44.),
@@ -56,37 +60,72 @@ impl PointTable {
 
 impl ModalViewState {
     pub(super) fn point_mappings(&self) -> impl Iterator<Item = (Row, Location)> {
-        let mut drafts: Vec<_> = self.geometry_points.iter().enumerate()
-            .map(|(index, row)| (row.clone(), Location { indices: [None; 3], draft: Some(index) }))
+        let mut drafts: Vec<_> = self
+            .geometry_points
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                (
+                    row.clone(),
+                    Location {
+                        indices: [None; 3],
+                        draft: Some(index),
+                    },
+                )
+            })
             .collect();
         let mut resolved = Vec::new();
-        for MeasurementRow { mut mapping, indices } in point_map::measurement_rows(
-            self.rows.iter().map(|row| (&row.measurement, row.enabled)),
-        ) {
+        for MeasurementRow {
+            mut mapping,
+            indices,
+        } in
+            point_map::measurement_rows(self.rows.iter().map(|row| (&row.measurement, row.enabled)))
+        {
             for (axis, index) in indices.iter().enumerate() {
                 if let Some(index) = index {
-                    mapping.factors[axis] /= self.embedded_response_factor(&self.rows[*index].measurement);
+                    mapping.factors[axis] /=
+                        self.embedded_response_factor(&self.rows[*index].measurement);
                 }
             }
             let draft = drafts.iter_mut().find(|(row, location)| {
-                location.indices == [None; 3] && !row.is_geometry_only()
-                    && row.file_name == mapping.file_name && row.point == mapping.point
-                    && row.coordinates == mapping.coordinates && row.enabled == mapping.enabled
-                    && mapping.channels.iter().enumerate().all(|(axis, &channel)| {
-                        channel == 0 || row.channels[axis] == channel
-                    })
+                location.indices == [None; 3]
+                    && !row.is_geometry_only()
+                    && row.file_name == mapping.file_name
+                    && row.point == mapping.point
+                    && row.coordinates == mapping.coordinates
+                    && row.enabled == mapping.enabled
+                    && mapping
+                        .channels
+                        .iter()
+                        .enumerate()
+                        .all(|(axis, &channel)| channel == 0 || row.channels[axis] == channel)
             });
             if let Some((row, location)) = draft {
                 location.indices = indices;
                 resolved.push((row.clone(), *location));
             } else {
-                resolved.push((mapping, Location { indices, draft: None }));
+                resolved.push((
+                    mapping,
+                    Location {
+                        indices,
+                        draft: None,
+                    },
+                ));
             }
         }
-        resolved.extend(drafts.into_iter().filter(|(_, location)| location.indices == [None; 3]));
+        resolved.extend(
+            drafts
+                .into_iter()
+                .filter(|(_, location)| location.indices == [None; 3]),
+        );
         if !self.point_order.is_empty() {
             let positions = point_map::order_positions(&self.point_order);
-            resolved.sort_by_cached_key(|(row, _)| positions.get(&row.order_key()).copied().unwrap_or(usize::MAX));
+            resolved.sort_by_cached_key(|(row, _)| {
+                positions
+                    .get(&row.order_key())
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
         }
         resolved.into_iter()
     }
@@ -111,7 +150,10 @@ impl ModalViewState {
 
     pub(super) fn remember_point(&mut self, row: &Row) {
         if self.point_order.is_empty() {
-            self.point_order = self.point_mappings().map(|(row, _)| row.order_key()).collect();
+            self.point_order = self
+                .point_mappings()
+                .map(|(row, _)| row.order_key())
+                .collect();
         }
         let identity = row.order_key();
         if !self.point_order.contains(&identity) {
@@ -122,7 +164,10 @@ impl ModalViewState {
     pub(super) fn restore_point_order(&mut self, order: &[[String; 2]]) {
         self.point_order = order.to_vec();
         if self.point_order.is_empty() {
-            self.point_order = self.point_mappings().map(|(row, _)| row.order_key()).collect();
+            self.point_order = self
+                .point_mappings()
+                .map(|(row, _)| row.order_key())
+                .collect();
         }
     }
 
@@ -160,7 +205,10 @@ impl ModalViewState {
             keep
         });
         self.remove_invalid_lines();
-        let active: BTreeSet<_> = self.point_mappings().map(|(row, _)| row.order_key()).collect();
+        let active: BTreeSet<_> = self
+            .point_mappings()
+            .map(|(row, _)| row.order_key())
+            .collect();
         self.point_order.retain(|key| active.contains(key));
         self.points_changed();
     }
@@ -176,7 +224,11 @@ impl ModalViewState {
         }
     }
 
-    pub(super) fn replace_measurements(&mut self, removed: &BTreeSet<usize>, replacements: Vec<ModalRow>) {
+    pub(super) fn replace_measurements(
+        &mut self,
+        removed: &BTreeSet<usize>,
+        replacements: Vec<ModalRow>,
+    ) {
         let previous_driver = self.driving_index;
         let removed_driver = self
             .rows
@@ -257,50 +309,60 @@ impl ModalViewState {
         let source_changed =
             before.file_name != after.file_name || before.channels != after.channels;
         if !source_changed {
-                for (axis, index) in location.indices.into_iter().enumerate() {
-                    if let Some(index) = index {
-                        let scale = self.embedded_response_factor(&self.rows[index].measurement);
-                        let measurement = &mut self.rows[index].measurement;
-                        measurement.point.clone_from(&after.point);
-                        measurement.coordinates = after.coordinates;
-                        measurement.response_factor = after.factors[axis] * scale;
-                    }
+            for (axis, index) in location.indices.into_iter().enumerate() {
+                if let Some(index) = index {
+                    let scale = self.embedded_response_factor(&self.rows[index].measurement);
+                    let measurement = &mut self.rows[index].measurement;
+                    measurement.point.clone_from(&after.point);
+                    measurement.coordinates = after.coordinates;
+                    measurement.response_factor = after.factors[axis] * scale;
                 }
-                if let Some(index) = location.draft {
-                    self.geometry_points[index] = after;
-                }
+            }
+            if let Some(index) = location.draft {
+                self.geometry_points[index] = after;
+            }
         } else {
-                let removed: BTreeSet<_> = location.indices.into_iter().flatten().collect();
-                let replacements = if after.is_geometry_only() {
-                    Vec::new()
-                } else if let Some(path) = self.embedded_path(&after.file_name) {
-                    self.bind_embedded_point(path, &after)?
-                } else if let Some(entry) = super::sources::find_entry(snapshot, &after.file_name) {
-                    self.bind_shared_point(snapshot, entry, &after)?
-                } else {
-                    self.bind_edited_point(location, before, &after, snapshot)?
-                };
-                if self.rows.len() - removed.len() + replacements.len() > 256 {
-                    return Err(Error::Invalid("模态识别最多支持 256 条测点响应".into()));
-                }
-                let mut after = after;
-                if let Some(measurement) = replacements.first() {
-                    after.file_name.clone_from(&measurement.measurement.file_name);
-                    next_order = after.order_key();
-                }
-                let keep_draft = after.is_geometry_only() || replacements.len() < after.channels.iter().filter(|&&number| number != 0).count();
-                self.replace_measurements(&removed, replacements);
-                if let Some(index) = location.draft {
-                    self.geometry_points.remove(index);
-                }
-                if keep_draft {
-                    self.geometry_points.push(after);
-                }
-                self.point_table = PointTable::default();
+            let removed: BTreeSet<_> = location.indices.into_iter().flatten().collect();
+            let replacements = if after.is_geometry_only() {
+                Vec::new()
+            } else if let Some(path) = self.embedded_path(&after.file_name) {
+                self.bind_embedded_point(path, &after)?
+            } else if let Some(entry) = super::sources::find_entry(snapshot, &after.file_name) {
+                self.bind_shared_point(snapshot, entry, &after)?
+            } else {
+                self.bind_edited_point(location, before, &after, snapshot)?
+            };
+            if self.rows.len() - removed.len() + replacements.len() > 256 {
+                return Err(Error::Invalid("模态识别最多支持 256 条测点响应".into()));
+            }
+            let mut after = after;
+            if let Some(measurement) = replacements.first() {
+                after
+                    .file_name
+                    .clone_from(&measurement.measurement.file_name);
+                next_order = after.order_key();
+            }
+            let keep_draft = after.is_geometry_only()
+                || replacements.len()
+                    < after.channels.iter().filter(|&&number| number != 0).count();
+            self.replace_measurements(&removed, replacements);
+            if let Some(index) = location.draft {
+                self.geometry_points.remove(index);
+            }
+            if keep_draft {
+                self.geometry_points.push(after);
+            }
+            self.point_table = PointTable::default();
         }
         if previous_order != next_order && !self.point_order.contains(&next_order) {
-            if let Some(index) = self.point_order.iter().position(|key| *key == previous_order) {
-                let old_exists = self.point_mappings().any(|(row, _)| row.order_key() == previous_order);
+            if let Some(index) = self
+                .point_order
+                .iter()
+                .position(|key| *key == previous_order)
+            {
+                let old_exists = self
+                    .point_mappings()
+                    .any(|(row, _)| row.order_key() == previous_order);
                 if old_exists {
                     self.point_order.insert(index + 1, next_order);
                 } else {
@@ -322,18 +384,17 @@ impl ModalViewState {
         let mut mapping = after.clone();
         let mut unchanged = Vec::new();
         if before.file_name == after.file_name {
-                for (axis, index) in location.indices.into_iter().enumerate() {
-                    if let Some(index) =
-                        index.filter(|_| before.channels[axis] == after.channels[axis])
-                    {
-                        let mut row = self.rows[index].clone();
-                        row.measurement.point.clone_from(&after.point);
-                        row.measurement.coordinates = after.coordinates;
-                        row.measurement.response_factor = after.factors[axis];
-                        unchanged.push(row);
-                        mapping.channels[axis] = 0;
-                    }
+            for (axis, index) in location.indices.into_iter().enumerate() {
+                if let Some(index) = index.filter(|_| before.channels[axis] == after.channels[axis])
+                {
+                    let mut row = self.rows[index].clone();
+                    row.measurement.point.clone_from(&after.point);
+                    row.measurement.coordinates = after.coordinates;
+                    row.measurement.response_factor = after.factors[axis];
+                    unchanged.push(row);
+                    mapping.channels[axis] = 0;
                 }
+            }
         }
         if mapping.channels == [0; 3] {
             return Ok(unchanged);
@@ -387,64 +448,85 @@ impl ModalViewState {
         let mut edited = None;
         let height = ui.spacing().interact_size.y.max(22.);
         ui.spacing_mut().item_spacing.y = 3.;
-        egui::ScrollArea::both()
+        let table_height = ui.available_height().clamp(64., 240.);
+        egui::ScrollArea::horizontal()
             .id_source("modal_point_rows")
-            .max_height(240.)
             .drag_to_scroll(false)
-            .auto_shrink([false, false])
-            .show_rows(ui, height, mappings.len() + 1, |ui, visible| {
-                egui::Grid::new("modal_point_grid")
-                    .striped(true)
-                    .spacing([6., 3.])
-                    .start_row(visible.start)
-                    .show(ui, |ui| {
-                        for row in visible {
-                            if row == 0 {
-                                for (label, width) in HEADERS {
-                                    ui.add_sized(
-                                        [width, height],
-                                        egui::Label::new(egui::RichText::new(label).strong()),
-                                    );
-                                }
-                            } else {
-                                {
-                                    let index = row - 1;
+            .show(ui, |ui| {
+                table_header(ui, &HEADERS, height, p);
+                egui::ScrollArea::vertical()
+                    .id_source("modal-point-body")
+                    .max_height(table_height - height - ui.spacing().item_spacing.y)
+                    .drag_to_scroll(false)
+                    .auto_shrink([false, false])
+                    .show_rows(ui, height, mappings.len(), |ui, visible| {
+                        let visible_count = visible.len();
+                        let grid_resp = egui::Grid::new("modal_point_grid")
+                            .striped(true)
+                            .spacing([COLUMN_GAP, 3.])
+                            .start_row(visible.start)
+                            .show(ui, |ui| {
+                                for index in visible {
+                                    let row = index + 1;
                                     let (before, _) = &mappings[index];
                                     let selected =
                                         self.point_table.selection.selected().contains(&index);
-                                    let response = ui.push_id((row, "number"), |ui| {
-                                        ui.add_sized(
-                                            [HEADERS[0].1, height],
-                                            egui::SelectableLabel::new(selected, row.to_string()),
-                                        )
-                                    }).inner;
+                                    let response = ui
+                                        .push_id((row, "number"), |ui| {
+                                            ui.add_sized(
+                                                [HEADERS[0].1, height],
+                                                egui::SelectableLabel::new(
+                                                    selected,
+                                                    row.to_string(),
+                                                ),
+                                            )
+                                        })
+                                        .inner;
                                     let mut checked = before.enabled;
-                                    let checkbox = ui.checkbox(&mut checked, "");
+                                    let checkbox = ui.add_sized(
+                                        [HEADERS[1].1, height],
+                                        egui::Checkbox::without_text(&mut checked),
+                                    );
                                     let checkbox_changed = checkbox.changed();
                                     let mut response = response | checkbox;
                                     let mut after = before.clone();
-                                    response |=
-                                        text_cell(ui, (row, "point"), &mut after.point, 54.);
-                                    response |=
-                                        text_cell(ui, (row, "file"), &mut after.file_name, 90.);
+                                    response |= text_cell(
+                                        ui,
+                                        (row, "point"),
+                                        &mut after.point,
+                                        HEADERS[2].1,
+                                    );
+                                    response |= text_cell(
+                                        ui,
+                                        (row, "file"),
+                                        &mut after.file_name,
+                                        HEADERS[3].1,
+                                    );
                                     for (axis, channel) in after.channels.iter_mut().enumerate() {
-                                        response |= ui.push_id((row, "channel", axis), |ui| {
-                                            ui.add_sized(
-                                                [44., height],
-                                                egui::DragValue::new(channel)
-                                                    .clamp_range(0..=u32::MAX as usize),
-                                            )
-                                        }).inner;
+                                        response |= ui
+                                            .push_id((row, "channel", axis), |ui| {
+                                                ui.add_sized(
+                                                    [HEADERS[4 + axis].1, height],
+                                                    egui::DragValue::new(channel)
+                                                        .clamp_range(0..=u32::MAX as usize),
+                                                )
+                                            })
+                                            .inner;
                                     }
-                                    for (column, value) in
-                                        after.factors.iter_mut().chain(&mut after.coordinates).enumerate()
+                                    for (column, value) in after
+                                        .factors
+                                        .iter_mut()
+                                        .chain(&mut after.coordinates)
+                                        .enumerate()
                                     {
-                                        response |= ui.push_id((row, "value", column), |ui| {
-                                            ui.add_sized(
-                                                [46., height],
-                                                egui::DragValue::new(value).speed(0.01),
-                                            )
-                                        }).inner;
+                                        response |= ui
+                                            .push_id((row, "value", column), |ui| {
+                                                ui.add_sized(
+                                                    [HEADERS[7 + column].1, height],
+                                                    egui::DragValue::new(value).speed(0.01),
+                                                )
+                                            })
+                                            .inner;
                                     }
                                     if response.secondary_clicked() && !selected {
                                         self.point_table.selection.replace(vec![index]);
@@ -479,10 +561,18 @@ impl ModalViewState {
                                     if after != *before {
                                         edited = Some((index, after));
                                     }
+                                    ui.end_row();
                                 }
-                            }
-                            ui.end_row();
-                        }
+                            });
+                        crate::modal_table_input::paint_grid_dividers(
+                            ui,
+                            grid_resp.response.rect,
+                            &HEADERS,
+                            height,
+                            3.0,
+                            visible_count,
+                            p,
+                        );
                     });
             });
         if let Some(value) = enabled {
@@ -537,10 +627,11 @@ fn text_cell(
         }
     });
     let response = ui
-        .add(
+        .add_sized(
+            [width, ui.spacing().interact_size.y],
             egui::TextEdit::singleline(&mut draft)
                 .id(id)
-                .desired_width(width),
+                .desired_width(0.),
         )
         .on_hover_text(value.as_str());
     if response.lost_focus() {
@@ -682,6 +773,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("{label} is clipped"))
         };
         let none = egui::Modifiers::NONE;
+        let header = paint(vec![], none);
+        for column in ["启用", "测点", "文件", "X通道"] {
+            hover(&header, column);
+        }
         let mut click = |label, button, modifiers| {
             let pos = hover(&paint(vec![], modifiers), label);
             for pressed in [true, false] {

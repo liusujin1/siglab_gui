@@ -2,8 +2,8 @@ pub(super) type Extent = Option<[f64; 2]>;
 
 const MARGIN: [f64; 2] = [0.04, 0.08];
 
-pub(super) fn extent(values: &[f64], log: bool) -> Extent {
-    values.iter().copied().fold(None, |extent, value| {
+pub(super) fn extent(values: impl IntoIterator<Item = f64>, log: bool) -> Extent {
+    values.into_iter().fold(None, |extent, value| {
         if value.is_finite() && (!log || value > 0.) {
             merge(extent, Some([value, value]))
         } else {
@@ -20,6 +20,10 @@ pub(super) fn merge(left: Extent, right: Extent) -> Extent {
 }
 
 pub(super) fn plot_extent([lo, hi]: [f64; 2], log: bool, axis: usize) -> [f64; 2] {
+    padded_extent([lo, hi], log, MARGIN[axis])
+}
+
+pub(super) fn padded_extent([lo, hi]: [f64; 2], log: bool, padding: f64) -> [f64; 2] {
     let [lo, hi] = if log {
         if lo == hi {
             let center = lo.max(1e-300);
@@ -34,6 +38,6 @@ pub(super) fn plot_extent([lo, hi]: [f64; 2], log: bool, axis: usize) -> [f64; 2
     } else {
         [lo, hi]
     };
-    let margin = MARGIN[axis] * (hi - lo);
+    let margin = padding * (hi - lo);
     [lo - margin, hi + margin]
 }

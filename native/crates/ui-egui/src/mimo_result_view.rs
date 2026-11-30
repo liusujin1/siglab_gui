@@ -1,4 +1,4 @@
-use crate::{plot::{workspace_plot_buttons, PlotPanelState}, theme::Palette};
+use crate::{plot::{workspace_plot_buttons, PlotPanelState}, theme::Palette, workspace_view::curve_combo};
 use std::sync::{Arc, Weak};
 use vna_core::{
     coupling::{Evaluation, MatrixGroup, Model},
@@ -40,7 +40,8 @@ impl ResultView {
         runtime: &Runtime,
         p: Palette,
         display: MimoDisplay,
-        height: f32,
+        plot_bottom: f32,
+        transfer_ready: bool,
     ) {
         self.set_result(result);
         let options = |mode, scope| PlotOptions {
@@ -54,12 +55,14 @@ impl ResultView {
                 .as_ref()
                 .filter(|plot| plot.options == options && plot.belongs_to(result))
         };
+        let compact = ui.available_width() < 160.;
         let mut action = None;
-        self.controls(ui, |ui, mode, scope| {
+        self.controls(ui, p, |ui, mode, scope| {
             let enabled = !snapshot.busy
                 && preview(options(mode, scope)).is_some_and(|plot| !plot.curves.is_empty());
-            action = workspace_plot_buttons(ui, enabled, true, true);
+            action = workspace_plot_buttons(ui, enabled, true, true, compact);
         });
+        let height = (plot_bottom - ui.next_widget_position().y).max(66.0);
         let options = options(self.mode, self.scope);
         if let Some(data) = preview(options) {
             self.requested = Some(options);
@@ -71,10 +74,10 @@ impl ResultView {
             if let Some(action) = action {
                 self.panel.apply_workspace_plot_action(action, p.dark, &mut self.status);
             }
-            self.panel.render_workspace_plot(ui, p, height, &mut self.status);
+            self.panel.render_workspace_plot(ui, p, height, &mut self.status, compact);
         } else {
             ui.allocate_space(egui::vec2(ui.available_width(), height));
-            if !snapshot.busy && self.requested != Some(options) {
+            if transfer_ready && !snapshot.busy && self.requested != Some(options) {
                 self.requested = Some(options);
                 runtime.request(Request::PreviewMimo {
                     expected: result.clone(),
@@ -107,23 +110,41 @@ impl ResultView {
     fn controls(
         &mut self,
         ui: &mut egui::Ui,
+        p: Palette,
         actions: impl FnOnce(&mut egui::Ui, ResultMode, ResultScope),
     ) {
+        let compact = ui.available_width() < 160.;
         ui.horizontal_wrapped(|ui| {
-            ui.strong("换算图窗");
-            egui::ComboBox::from_id_source("mimo-result-mode")
-                .selected_text(self.mode.title())
-                .show_ui(ui, |ui| {
+            let render_mode = |ui: &mut egui::Ui, state: &mut Self| {
+                let title = state.mode.title();
+                let combo = if compact {
+                    curve_combo(ui, "mimo-result-mode", title, 78.)
+                } else {
+                    egui::ComboBox::from_id_source("mimo-result-mode").selected_text(title)
+                };
+                combo.show_ui(ui, |ui| {
                     for mode in ResultMode::ALL {
-                        if ui
-                            .selectable_value(&mut self.mode, mode, mode.title())
-                            .clicked()
-                        {
-                            self.requested = None;
+                        if ui.selectable_value(&mut state.mode, mode, mode.title()).clicked() {
+                            state.requested = None;
                         }
                     }
                 });
-            actions(ui, self.mode, self.scope);
+            };
+            if compact {
+                let spacing = ui.spacing_mut();
+                spacing.item_spacing = egui::vec2(2., 2.);
+                spacing.button_padding = egui::vec2(1., 2.);
+                spacing.interact_size = egui::vec2(0., 18.);
+            }
+            ui.label(egui::RichText::new("换算图窗").strong().color(p.text));
+            if compact {
+                actions(ui, self.mode, self.scope);
+                ui.end_row();
+                render_mode(ui, self);
+            } else {
+                render_mode(ui, self);
+                actions(ui, self.mode, self.scope);
+            }
         });
     }
 
@@ -204,7 +225,7 @@ mod tests {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            view.controls(ui, |_, _, _| {});
+                            view.controls(ui, Palette::of(false), |_, _, _| {});
                         });
                     },
                 )

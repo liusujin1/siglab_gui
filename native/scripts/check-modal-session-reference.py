@@ -266,8 +266,23 @@ def main():
         loaded["identification"]["stale"] = True
         save_modal_session(raw_source, loaded)
         run("--modal-session", raw_source, "--output", reloaded_json)
-        assert json.loads(reloaded_json.read_text(encoding="utf-8"))["identified"] is None
-        print("Stale or mismatched cached identification is discarded without discarding embedded FRFs.", flush=True)
+        stale = json.loads(reloaded_json.read_text(encoding="utf-8"))
+        assert stale["identified"] is None
+        cached = loaded["identification"]["result"]
+        frequency = cached["frequency_hz"]
+        magnitude = 20 * np.log10(np.maximum(
+            np.linalg.norm(cached["measured"] * (2 * np.pi * frequency[:, None]) ** 2, axis=1), 1e-300,
+        ))
+        historical_cmif = stale["preview_views"]["historical_cmif"]
+        np.testing.assert_allclose(historical_cmif, np.column_stack((frequency, magnitude)), atol=1e-10, rtol=0)
+        native_json.write_text(json.dumps(stale, ensure_ascii=False), encoding="utf-8")
+        stale_target = root/"historical-cmif.vnamodal"
+        run("--modal-session-save", native_json, "--output", stale_target)
+        run("--modal-session", stale_target, "--output", reloaded_json)
+        restored = json.loads(reloaded_json.read_text(encoding="utf-8"))
+        assert restored["identified"] is None
+        assert restored["preview_views"]["historical_cmif"] == historical_cmif
+        print("Stale CMIF survives reopening as a preview without restoring cached identification.", flush=True)
 
         coordinates = np.array([[0., 0., 0.], [3., 0., 0.]])
         displacements = np.array([[1. + 2.j, 0., 0.], [0., -0.5j, 0.]])
@@ -656,6 +671,31 @@ def main():
         app.processEvents()
         print("Imported text FRF, coherence and narrow numeric arrays round-trip without the source files.", flush=True)
 
+        # Historical non-VNA session with non-numeric NumPy arrays (<U, |S) and real autospectra.
+        non_vna_state = load_modal_session(external_input)
+        non_vna_ds = non_vna_state["datasets"][0]
+        non_vna_ds.autospectrum["ai1"] = np.array([1.25, 2.5, 3.75], dtype=np.float32)
+        non_vna_ds.metadata["channel_tags_u"] = np.array(["力锤", "响应Z"], dtype="<U4")
+        non_vna_ds.metadata["channel_tags_s"] = np.array([b"CH1", b"CH2"], dtype="|S4")
+        non_vna_state["last_mode"]["labels"] = np.array(non_vna_state["last_mode"]["labels"], dtype="<U8")
+        non_vna_input = root / "非VNA非数值数组-Python.vnamodal"
+        non_vna_output = root / "非VNA非数值数组-Rust.vnamodal"
+        save_modal_session(non_vna_input, non_vna_state)
+        run("--modal-session", non_vna_input, "--output", reloaded_json)
+        non_vna_doc = json.loads(reloaded_json.read_text(encoding="utf-8"))
+        assert len(non_vna_doc["embedded_autospectra"]) == 1
+        assert "外部传函" in [
+            point["label"]
+            for point in non_vna_doc["preview_views"]["single_frequency"]["shape"]["points"]
+        ]
+        run("--modal-session-save", non_vna_input, "--output", non_vna_output)
+        non_vna_restored = load_modal_session(non_vna_output)
+        restored_ds = non_vna_restored["datasets"][0]
+        assert restored_ds.metadata["channel_tags_u"] == ["力锤", "响应Z"]
+        assert restored_ds.metadata["channel_tags_s"] == ["CH1", "CH2"]
+        np.testing.assert_allclose(restored_ds.autospectrum["ai1"], [1.25, 2.5, 3.75], rtol=1e-6)
+        print("Historical non-VNA session with non-numeric NumPy arrays and real autospectra passed.", flush=True)
+
         before = target.read_bytes()
         if args.fixture_directory:
             args.fixture_directory.mkdir(parents=True, exist_ok=True)
@@ -673,7 +713,7 @@ def main():
             "--output", str(target), "--no-dialog"], capture_output=True, timeout=30)
         assert result.returncode != 0 and target.read_bytes() == before
         print("Corrupt result rejection and preservation of existing archive passed.", flush=True)
-    print("21 modal session interoperability checks passed.")
+    print("22 modal session interoperability checks passed.")
 
 
 if __name__ == "__main__":

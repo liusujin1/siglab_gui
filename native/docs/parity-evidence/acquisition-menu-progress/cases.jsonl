@@ -1,0 +1,13 @@
+{"fn": "acquisition_menu_progress", "args": [0], "ok": ""}
+{"fn": "acquisition_menu_progress", "args": [1], "ok": "平均  0 / 6  （等待采集）"}
+{"fn": "acquisition_menu_progress", "args": [2], "ok": "平均  0 / 6  （等待触发）"}
+{"fn": "acquisition_menu_progress", "args": [3], "ok": "平均  2 / 6  （采集中）"}
+{"fn": "acquisition_menu_progress", "args": [4], "ok": "平均  2 / 6  （本帧剔除）"}
+{"fn": "acquisition_menu_progress", "args": [5], "ok": "平均  0 / 6  （停止中）"}
+{"fn": "acquisition_menu_progress", "args": [6], "ok": "平均  2 / 6  （未完成）"}
+{"fn": "acquisition_menu_progress", "args": [7], "ok": "平均  6 / 6  （完成）"}
+{"fn": "acquisition_menu_progress", "args": [8], "ok": "平均  0 次  （已停止）"}
+{"fn": "acquisition_menu_progress", "args": [9], "ok": "0:0"}
+{"fn": "acquisition_menu_progress", "args": [10], "ok": ""}
+{"fn": "acquisition_menu_progress", "args": [11], "ok": "平均  2 / 6  （暂存）"}
+{"fn": "acquisition_menu_progress", "args": [12], "ok": "平均  0 / 6  （采集失败）"}

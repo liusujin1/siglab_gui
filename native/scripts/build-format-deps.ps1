@@ -1,12 +1,28 @@
 param([string]$OutputDirectory = '')
 $ErrorActionPreference = 'Stop'
 $nativeRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$vendorRoot = Join-Path $nativeRoot 'vendor-build'
+$buildRoot = if ($env:VNA_NATIVE_BUILD_ROOT) {
+    [IO.Path]::GetFullPath($env:VNA_NATIVE_BUILD_ROOT)
+} else { $nativeRoot }
+$vendorRoot = Join-Path $buildRoot 'vendor-build'
 $installRoot = Join-Path $vendorRoot 'install'
-if (-not $OutputDirectory) { $OutputDirectory = Join-Path $nativeRoot 'target\format-bridge' }
+if (-not $OutputDirectory) {
+    $OutputDirectory = if ($env:VNA_NATIVE_BUILD_ROOT) { Join-Path $buildRoot 'format-bridge' }
+        else { Join-Path $nativeRoot 'target\format-bridge' }
+}
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw 'Visual Studio C++ Build Tools are required.' }
+$vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json |
+    Out-String | ConvertFrom-Json
+if (-not $vs) { throw 'Visual Studio C++ Build Tools with the x64 toolset are required.' }
+$generator = switch (([version]$vs.installationVersion).Major) {
+    17 { 'Visual Studio 17 2022' }
+    18 { 'Visual Studio 18 2026' }
+    default { throw "Unsupported Visual Studio version: $($vs.installationVersion)" }
+}
 $cmake = (Get-Command cmake -ErrorAction SilentlyContinue).Source
 if (-not $cmake) {
-    $cmake = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+    $cmake = Join-Path $vs.installationPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
 }
 if (-not (Test-Path -LiteralPath $cmake)) { throw 'CMake and Visual Studio C++ Build Tools are required.' }
 New-Item -ItemType Directory -Path $vendorRoot -Force | Out-Null
@@ -24,10 +40,14 @@ foreach ($source in $sources) {
         throw "Source archive hash mismatch: $archive"
     }
     $directory = Join-Path $vendorRoot $source.Name
-    if (-not (Test-Path -LiteralPath $directory)) {
-        New-Item -ItemType Directory -Path $directory | Out-Null
+    $stamp = Join-Path $directory '.vna-source-sha256'
+    if (-not (Test-Path -LiteralPath (Join-Path $directory 'CMakeLists.txt') -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $stamp -PathType Leaf) -or
+        [IO.File]::ReadAllText($stamp) -ne $source.Hash) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
         & tar.exe -xzf $archive --strip-components=1 -C $directory
         if ($LASTEXITCODE -ne 0) { throw "Could not unpack $archive" }
+        [IO.File]::WriteAllText($stamp, $source.Hash)
     }
 }
 
@@ -68,7 +88,7 @@ function Invoke-CMake {
         throw "CMake failed: $LogName. See $log"
     }
 }
-$common = @('-G','Visual Studio 18 2026','-A','x64',
+$common = @('-G',$generator,'-A','x64',"-DCMAKE_GENERATOR_INSTANCE=$($vs.installationPath)",
     '-DCMAKE_POLICY_VERSION_MINIMUM=3.5',
     '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
     '-DCMAKE_C_FLAGS_RELEASE=/MT /O2 /DNDEBUG /D_WIN32_WINNT=0x0601',
@@ -95,5 +115,5 @@ Invoke-CMake 'hdf5-build' @('--build',$hdfBuild,'--config','Release','--target',
 Invoke-CMake 'bridge-configure' (@('-S',(Join-Path $nativeRoot 'format-bridge'),'-B',$OutputDirectory) + $common + @(
     "-DMATIO_SOURCE=$(Join-Path $vendorRoot 'matio')","-DCMAKE_PREFIX_PATH=$installRoot",
     '-DHDF5_USE_STATIC_LIBRARIES=ON','-DBUILD_TESTING=OFF') + $zlibOptions)
-Invoke-CMake 'bridge-build' @('--build',$OutputDirectory,'--config','Release','--target','vna_formats','--parallel','4')
-Write-Host "Format bridge: $(Join-Path $OutputDirectory 'Release\vna_formats.dll')"
+Invoke-CMake 'bridge-build' @('--build',$OutputDirectory,'--config','Release','--target','vna_formats_static','vna_formats','--parallel','4')
+Write-Host "Format bridge static: $(Join-Path $OutputDirectory 'Release\vna_formats_static.lib')"

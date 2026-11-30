@@ -1,2 +1,8 @@
+[build]
+jobs = 2
+
+[alias]
+ui-preview = ["build", "--locked", "--target", "x86_64-pc-windows-msvc", "-p", "vna-app-runtime", "-p", "vna-apps", "--lib", "--bin", "VNATest", "--bin", "VIanalysis"]
+
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/OSVERSION:6.1"]
