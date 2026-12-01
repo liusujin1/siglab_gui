@@ -109,6 +109,8 @@ pub struct Annotation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curve_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_time: Option<crate::recording::RecordingTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_offset: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_quadrant: Option<[bool; 2]>,

@@ -27,6 +27,8 @@ mod modal_view;
 mod modal_table_input;
 mod modal_line_table;
 mod plot;
+mod recording_plot;
+mod recording_raster;
 mod software_backend;
 mod windows_font_hinting;
 #[cfg(feature = "font-demo")]

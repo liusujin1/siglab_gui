@@ -187,6 +187,15 @@ type CurveAttachment<'a> = (&'a Arc<Mutex<vna_core::workspace::Workspace>>,
     Vec<vna_core::workspace::WorkspaceCurve>, Option<Arc<vna_formats::recorded_vna::RecordedSpectra>>);
 
 impl DatasetEntry {
+    pub fn uses_streamed_psd(&self, options: &AnalysisOptions) -> bool {
+        options.uses_full_recording() && self.dataset.metadata.contains_key("recording_source")
+            && self.dataset.metadata.get("partial_preview").and_then(serde_json::Value::as_bool) == Some(true)
+    }
+
+    pub fn needs_streamed_psd(&self, options: &AnalysisOptions) -> bool {
+        self.uses_streamed_psd(options) && self.analysis.as_ref().and_then(|result| result.recording_psd.as_ref()).is_none()
+    }
+
     pub fn archived_channels(&self) -> &[String] {
         self.recorded_vna.as_ref().map_or(&self.dataset.channel_names, |archive| archive.channel_names())
     }
@@ -1540,6 +1549,8 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                                 results.push(entry);
                             }
                             if cancel.load(Ordering::Relaxed) { return Ok(()); }
+                            let completed_psd = results.iter().any(|entry| entry.analysis.as_ref()
+                                .is_some_and(|result| result.recording_psd.is_some()));
                             update(&state, |view| {
                                 for entry in results {
                                     if view.active_dataset == Some(entry.id) {
@@ -1556,7 +1567,7 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                                         *current = entry;
                                     }
                                 }
-                                view.status = "所选数据计算完成".into();
+                                view.status = if completed_psd { "全程 PSD 计算完成" } else { "所选数据计算完成" }.into();
                             });
                             Ok(())
                         }));
@@ -1598,22 +1609,21 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                                 || options.calibrations.iter().any(|value| !value.factor.is_finite()) {
                                 return Err(Error::Invalid("待提交的通道系数无效".into()));
                             }
-                            entry.options = options;
                             if !entry.dataset.values.is_empty() {
                                 update(&state, |view| {
                                     view.busy = true; view.error = None; view.status = "正在重算通道标定…".into();
                                 });
                                 let state = state.clone();
                                 offline = Some(OfflineTask::spawn(move |cancel| {
-                                    let result = analyze_offline(&entry.dataset, &entry.options, &state, &cancel)?;
+                                    reanalyze_selection(&mut entry, options, &state, &cancel)?;
                                     if !cancel.load(Ordering::Relaxed) {
-                                        entry.analysis = Some(Arc::new(result));
                                         install_channel_edit(&state, entry);
                                     }
                                     Ok(())
                                 }));
                                 return Ok(());
                             }
+                            entry.options = options;
                         }
                         install_channel_edit(&state, entry);
                     }
@@ -3762,6 +3772,53 @@ fn reanalyze_selection(
     entry: &mut DatasetEntry, mut options: AnalysisOptions,
     state: &Arc<Mutex<Snapshot>>, cancel: &AtomicBool,
 ) -> Result<()> {
+    if entry.uses_streamed_psd(&options) {
+        let mut reader = vna_formats::recording::RecordingReader::open_cancellable(&entry.source, cancel)?;
+        let metadata = &entry.dataset.metadata;
+        let cached_start = metadata.get("recording_sample_start").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let origin = metadata.get("recording_source_sample_start").and_then(serde_json::Value::as_u64)
+            .unwrap_or(cached_start).saturating_sub(cached_start);
+        let expected_count = metadata.get("total_samples").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        if reader.sample_rate != entry.dataset.sample_rate || reader.channels != entry.dataset.channel_names
+            || reader.sample_origin() != origin || reader.total_samples < expected_count
+        {
+            return Err(Error::Invalid("记录源的采样或通道信息已变化，请重新导入".into()));
+        }
+        let total = reader.total_samples;
+        if entry.options == options && entry.analysis.as_ref().and_then(|result| result.recording_psd.as_ref())
+            .is_some_and(|psd| psd.sample_count == total)
+        {
+            return Ok(());
+        }
+        options.sample_start = 0;
+        options.sample_end = None;
+        let mut result = if cached_start != 0 {
+            let preview = vna_formats::recording::load_recording_preview(&entry.source, cancel,
+                &mut |current, total| update(state, |view| view.status = format!("读取记录预览 {current}/{total} 点…")))?;
+            let (analysis, frame, measurement, _) =
+                prepare_dataset(&preview, &options, Some(entry.session.clone()), state, cancel)?;
+            entry.dataset = Arc::new(preview);
+            entry.frame = Some(Arc::new(frame));
+            entry.measurement = Some(Arc::new(measurement));
+            analysis
+        } else {
+            analyze_offline(&entry.dataset, &options, state, cancel)?
+        };
+        let mut last_report = Instant::now();
+        update(state, |view| view.status = "正在计算全程 PSD…".into());
+        result.recording_psd = Some(analysis::scan_recording_psd(&entry.dataset, &options, total,
+            |remaining| Ok(reader.read_cancellable(remaining.min(8192) as usize, cancel)?
+                .map_or_else(Vec::new, |frame| frame.volts)),
+            cancel, &mut |current, total| {
+                if last_report.elapsed() >= Duration::from_millis(100) || current == total {
+                    update(state, |view| view.status = format!("计算全程 PSD {current}/{total} 点…"));
+                    last_report = Instant::now();
+                }
+            })?);
+        entry.options = options;
+        entry.analysis = Some(Arc::new(result));
+        return Ok(());
+    }
     if let Some(seconds) = options.time_window_seconds.filter(|_| {
         entry.dataset.metadata.contains_key("recording_source")
     }) {

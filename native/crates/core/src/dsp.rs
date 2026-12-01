@@ -165,11 +165,7 @@ pub fn welch(reference: &[f64], response: &[f64], fs: f64, block: usize, overlap
         return Err(Error::Invalid("Invalid Welch parameters".into()));
     }
     let n = block.min(reference.len());
-    let scaled = n as f64 * overlap_percent / 100.0;
-    let lower = scaled.floor();
-    let round_up = scaled - lower > 0.5 || (scaled - lower == 0.5 && lower as usize % 2 == 1);
-    let overlap = (lower as usize + usize::from(round_up)).min(n.saturating_sub(1));
-    let hop = n.saturating_sub(overlap).max(1);
+    let hop = welch_hop(n, overlap_percent);
     let mut fft = Spectrum::new(n)?;
     let weights = window(n, kind);
     let energy = weights.iter().map(|v| v * v).sum::<f64>();
@@ -205,6 +201,14 @@ pub fn welch(reference: &[f64], response: &[f64], fs: f64, block: usize, overlap
     }).collect();
     Ok(Welch { frequencies: frequencies(n, fs), reference_psd: pxx, response_psd: pyy,
         cross_psd: cross, frf, coherence })
+}
+
+pub(crate) fn welch_hop(block: usize, overlap_percent: f64) -> usize {
+    let scaled = block as f64 * overlap_percent / 100.0;
+    let lower = scaled.floor();
+    let round_up = scaled - lower > 0.5 || (scaled - lower == 0.5 && lower as usize % 2 == 1);
+    let overlap = (lower as usize + usize::from(round_up)).min(block.saturating_sub(1));
+    block.saturating_sub(overlap).max(1)
 }
 
 pub struct Processor {

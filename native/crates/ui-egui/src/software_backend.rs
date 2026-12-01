@@ -22,14 +22,17 @@ use windows_sys::{
 };
 use winit::{
     event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder},
+    event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopWindowTarget},
+    window::Window,
 };
 
 pub(crate) const SOFTWARE_RENDER_ENV: &str = "VNA_SOFTWARE_RENDER";
 
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
-    Repaint(Duration),
+    Repaint(ViewportId, Duration),
+    #[cfg(test)]
+    ExitTest,
 }
 
 pub(crate) fn software_render_requested() -> bool {
@@ -896,189 +899,260 @@ pub(crate) fn window_hwnd(window: &winit::window::Window) -> Option<HWND> {
     Some(handle.hwnd.get())
 }
 
-pub(crate) fn run(
-    startup: Options,
-    viewport: egui::ViewportBuilder,
-    entered: Instant,
-) -> Result<()> {
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event()
-        .build()
-        .map_err(|e| Error::Invalid(format!("软件渲染事件循环初始化失败: {e}")))?;
+struct SoftwareWindow {
+    window: Window,
+    input: egui_winit::State,
+    info: ViewportInfo,
+    builder: egui::ViewportBuilder,
+    callback: Option<Arc<egui::DeferredViewportUiCallback>>,
+    canvas: SoftwareCanvas,
+    redraw_at: Option<Instant>,
+    pending_screenshot: Option<Arc<ColorImage>>,
+    screenshot_requested: bool,
+}
+
+impl SoftwareWindow {
+    fn new(ctx: &egui::Context, event_loop: &EventLoopWindowTarget<UserEvent>, id: ViewportId,
+        builder: egui::ViewportBuilder,
+    ) -> Result<Self> {
+        let window = egui_winit::create_window(ctx, event_loop, &builder)
+            .map_err(|error| Error::Invalid(format!("软件渲染窗口创建失败: {error}")))?;
+        let input = egui_winit::State::new(ctx.clone(), id, event_loop,
+            Some(window.scale_factor() as f32), Some(8192));
+        let mut info = ViewportInfo::default();
+        egui_winit::update_viewport_info(&mut info, ctx, &window);
+        window.request_redraw();
+        Ok(Self { window, input, info, builder, callback: None, canvas: SoftwareCanvas::default(),
+            redraw_at: None, pending_screenshot: None, screenshot_requested: false })
+    }
+
+    fn request_repaint(&mut self, delay: Duration) {
+        if delay.is_zero() {
+            self.redraw_at = None;
+            self.window.request_redraw();
+        } else if let Some(deadline) = Instant::now().checked_add(delay) {
+            self.redraw_at = Some(self.redraw_at.map_or(deadline, |old| old.min(deadline)));
+        }
+    }
+
+    fn paint(&mut self, ctx: &egui::Context, textures: &SoftwareTextures, shapes: Vec<egui::epaint::ClippedShape>,
+        pixels_per_point: f32,
+    ) {
+        let inner = self.window.inner_size();
+        if inner.width == 0 || inner.height == 0 { return; }
+        self.canvas.resize(inner.width as usize, inner.height as usize);
+        self.canvas.clear(ctx.style().visuals.window_fill());
+        let primitives = ctx.tessellate(shapes, pixels_per_point);
+        self.canvas.paint(&primitives, textures, pixels_per_point);
+        if let Some(hwnd) = window_hwnd(&self.window) {
+            self.canvas.present_to_hwnd(hwnd);
+        }
+        if std::mem::take(&mut self.screenshot_requested) {
+            self.pending_screenshot = Some(Arc::new(self.canvas.to_color_image()));
+            self.request_repaint(Duration::ZERO);
+        }
+    }
+}
+
+pub(crate) fn run(startup: Options, viewport: egui::ViewportBuilder, entered: Instant) -> Result<()> {
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build()
+        .map_err(|error| Error::Invalid(format!("软件渲染事件循环初始化失败: {error}")))?;
+    run_windows(event_loop, viewport, move |ctx| {
+        let mut app = VnaEguiApp::new_with_context(ctx, startup, entered);
+        move |ctx, hwnd| app.update_with_hwnd(ctx, hwnd, "software-gdi")
+    })
+}
+
+fn run_windows<F>(
+    event_loop: EventLoop<UserEvent>, viewport: egui::ViewportBuilder,
+    initialize: impl FnOnce(&egui::Context) -> F,
+) -> Result<()>
+where F: FnMut(&egui::Context, Option<HWND>) + 'static,
+{
     let proxy = event_loop.create_proxy();
-
-    let egui_ctx = egui::Context::default();
-    egui_ctx.set_embed_viewports(true);
-    let window = egui_winit::create_window(&egui_ctx, &event_loop, &viewport)
-        .map_err(|e| Error::Invalid(format!("软件渲染窗口创建失败: {e}")))?;
-
-    let mut egui_state = egui_winit::State::new(
-        egui_ctx.clone(),
-        ViewportId::ROOT,
-        &event_loop,
-        Some(window.scale_factor() as f32),
-        Some(8192),
-    );
-    egui_ctx.set_request_repaint_callback(move |info| {
-        let _ = proxy.send_event(UserEvent::Repaint(info.delay));
+    let ctx = egui::Context::default();
+    ctx.set_embed_viewports(false);
+    ctx.set_request_repaint_callback(move |info| {
+        let _ = proxy.send_event(UserEvent::Repaint(info.viewport_id, info.delay));
     });
-
-    let hwnd = window_hwnd(&window);
-    let mut app = VnaEguiApp::new_with_context(&egui_ctx, startup, entered);
+    let root = SoftwareWindow::new(&ctx, &event_loop, ViewportId::ROOT, viewport)?;
+    let root_hwnd = window_hwnd(&root.window);
+    let mut windows = HashMap::from([(ViewportId::ROOT, root)]);
+    let mut show_root = initialize(&ctx);
     let mut textures = SoftwareTextures::for_window();
-    let mut canvas = SoftwareCanvas::default();
-    let mut viewport_info = ViewportInfo::default();
-    let mut next_repaint: Option<Instant> = Some(Instant::now());
-    let mut pending_screenshot: Option<Arc<ColorImage>> = None;
 
-    window.request_redraw();
-
-    event_loop
-        .run(move |event, elwt| {
-            match event {
-                Event::UserEvent(UserEvent::Repaint(delay)) => {
-                    let target = Instant::now() + delay;
-                    if delay.is_zero() {
-                        next_repaint = None;
-                        window.request_redraw();
-                    } else {
-                        next_repaint = Some(match next_repaint {
-                            Some(prev) => prev.min(target),
-                            None => target,
-                        });
-                    }
-                }
-                Event::WindowEvent { event, .. } => {
-                    if let WindowEvent::CloseRequested = &event {
-                        viewport_info.events.push(egui::ViewportEvent::Close);
-                        window.request_redraw();
-                        return;
-                    }
-                    if let WindowEvent::RedrawRequested = &event {
-                        next_repaint = None;
-                        egui_winit::update_viewport_info(&mut viewport_info, &egui_ctx, &window);
-                        let close_requested = viewport_info
-                            .events
-                            .iter()
-                            .any(|ev| matches!(ev, egui::ViewportEvent::Close));
-
-                        let mut raw_input = egui_state.take_egui_input(&window);
-                        raw_input
-                            .viewports
-                            .insert(ViewportId::ROOT, viewport_info.clone());
-                        viewport_info.events.clear();
-                        if let Some(image) = pending_screenshot.take() {
-                            raw_input.events.push(egui::Event::Screenshot {
-                                viewport_id: ViewportId::ROOT,
-                                image,
-                            });
-                        }
-
-                        let FullOutput {
-                            platform_output,
-                            textures_delta,
-                            shapes,
-                            pixels_per_point,
-                            viewport_output,
-                        } = egui_ctx.run(raw_input, |ctx| {
-                            app.update_with_hwnd(ctx, hwnd, "software-gdi");
-                        });
-
-                        egui_state.handle_platform_output(&window, platform_output);
-
-                        let mut close_cmd = false;
-                        let mut cancel_close = false;
-                        let mut screenshot_requested = false;
-                        let mut repaint_delay = Duration::MAX;
-
-                        if let Some(root_out) = viewport_output.get(&ViewportId::ROOT) {
-                            repaint_delay = root_out.repaint_delay;
-                            for cmd in &root_out.commands {
-                                match cmd {
-                                    ViewportCommand::Close => close_cmd = true,
-                                    ViewportCommand::CancelClose => cancel_close = true,
-                                    _ => {}
-                                }
-                            }
-                            egui_winit::process_viewport_commands(
-                                &egui_ctx,
-                                &mut viewport_info,
-                                root_out.commands.clone(),
-                                &window,
-                                window.has_focus(),
-                                &mut screenshot_requested,
-                            );
-                        }
-
-                        if close_cmd || (close_requested && !cancel_close) {
-                            elwt.exit();
-                            return;
-                        }
-
-                        textures.apply_set(&textures_delta.set);
-                        let inner = window.inner_size();
-                        if inner.width > 0 && inner.height > 0 {
-                            canvas.resize(inner.width as usize, inner.height as usize);
-                            canvas.clear(egui_ctx.style().visuals.window_fill());
-                            let primitives = egui_ctx.tessellate(shapes, pixels_per_point);
-                            canvas.paint(&primitives, &textures, pixels_per_point);
-                            if let Some(hwnd) = hwnd {
-                                canvas.present_to_hwnd(hwnd);
-                            }
-                            if screenshot_requested {
-                                pending_screenshot = Some(Arc::new(canvas.to_color_image()));
-                                next_repaint = Some(Instant::now());
-                            }
-                        }
-                        textures.apply_free(&textures_delta.free);
-
-                        if repaint_delay.is_zero() {
-                            next_repaint = Some(Instant::now());
-                        } else if repaint_delay < Duration::from_secs(3600) {
-                            let target = Instant::now() + repaint_delay;
-                            next_repaint = Some(match next_repaint {
-                                Some(prev) => prev.min(target),
-                                None => target,
-                            });
-                        }
-                        return;
-                    }
-
-                    let response = egui_state.on_window_event(&window, &event);
-                    if response.repaint
-                        || matches!(
-                            event,
-                            WindowEvent::Resized(_)
-                                | WindowEvent::ScaleFactorChanged { .. }
-                                | WindowEvent::Focused(_)
-                                | WindowEvent::Moved(_)
-                        )
-                    {
-                        window.request_redraw();
-                    }
-                }
-                Event::AboutToWait => {
-                    if let Some(deadline) = next_repaint {
-                        let now = Instant::now();
-                        if now >= deadline {
-                            next_repaint = None;
-                            window.request_redraw();
-                            elwt.set_control_flow(ControlFlow::Wait);
-                        } else {
-                            elwt.set_control_flow(ControlFlow::WaitUntil(deadline));
-                        }
-                    } else {
-                        elwt.set_control_flow(ControlFlow::Wait);
-                    }
-                }
-                _ => {}
+    event_loop.run(move |event, elwt| match event {
+        #[cfg(test)]
+        Event::UserEvent(UserEvent::ExitTest) => elwt.exit(),
+        Event::UserEvent(UserEvent::Repaint(id, delay)) => {
+            if let Some(window) = windows.get_mut(&id) { window.request_repaint(delay); }
+        }
+        Event::WindowEvent { window_id, event } => {
+            let Some(id) = windows.iter().find_map(|(&id, window)| (window.window.id() == window_id).then_some(id))
+            else { return; };
+            let window = windows.get_mut(&id).unwrap();
+            if matches!(event, WindowEvent::CloseRequested) {
+                window.info.events.push(egui::ViewportEvent::Close);
+                window.request_repaint(Duration::ZERO);
+                return;
             }
-        })
-        .map_err(|e| Error::Invalid(format!("软件渲染事件循环错误: {e}")))
+            if !matches!(event, WindowEvent::RedrawRequested) {
+                let response = window.input.on_window_event(&window.window, &event);
+                if response.repaint || matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+                    | WindowEvent::Focused(_) | WindowEvent::Moved(_))
+                {
+                    window.request_repaint(Duration::ZERO);
+                }
+                return;
+            }
+
+            window.redraw_at = None;
+            egui_winit::update_viewport_info(&mut window.info, &ctx, &window.window);
+            let close_requested = window.info.close_requested();
+            let callback = window.callback.clone();
+            let mut raw = window.input.take_egui_input(&window.window);
+            if let Some(image) = window.pending_screenshot.take() {
+                raw.events.push(egui::Event::Screenshot { viewport_id: id, image });
+            }
+            raw.viewports = windows.iter().map(|(&id, window)| (id, window.info.clone())).collect();
+            windows.get_mut(&id).unwrap().info.events.clear();
+            let FullOutput { platform_output, textures_delta, shapes, pixels_per_point, viewport_output } =
+                ctx.run(raw, |ctx| {
+                    if id == ViewportId::ROOT {
+                        show_root(ctx, root_hwnd);
+                    } else if let Some(callback) = &callback {
+                        callback(ctx);
+                    }
+                });
+
+            let window = windows.get_mut(&id).unwrap();
+            window.input.handle_platform_output(&window.window, platform_output);
+            let root_commands = viewport_output.get(&ViewportId::ROOT).map(|out| &out.commands[..]).unwrap_or(&[]);
+            let cancel_close = root_commands.iter().any(|command| matches!(command, ViewportCommand::CancelClose));
+            if root_commands.iter().any(|command| matches!(command, ViewportCommand::Close))
+                || (id == ViewportId::ROOT && close_requested && !cancel_close)
+            {
+                elwt.exit();
+                return;
+            }
+
+            textures.apply_set(&textures_delta.set);
+            for (&viewport_id, output) in &viewport_output {
+                if viewport_id != ViewportId::ROOT && output.viewport_ui_cb.is_none() { continue; }
+                if let std::collections::hash_map::Entry::Vacant(entry) = windows.entry(viewport_id) {
+                    match SoftwareWindow::new(&ctx, elwt, viewport_id, output.builder.clone()) {
+                        Ok(window) => { entry.insert(window); }
+                        Err(error) => {
+                            eprintln!("{error}");
+                            ctx.set_embed_viewports(true);
+                            ctx.request_repaint_of(ViewportId::ROOT);
+                            continue;
+                        }
+                    }
+                }
+                let window = windows.get_mut(&viewport_id).unwrap();
+                window.info.parent = (viewport_id != ViewportId::ROOT).then_some(output.parent);
+                window.callback.clone_from(&output.viewport_ui_cb);
+                let (commands, _) = window.builder.patch(output.builder.clone());
+                egui_winit::process_viewport_commands(&ctx, &mut window.info,
+                    commands.into_iter().chain(output.commands.iter().cloned()),
+                    &window.window, window.window.has_focus(), &mut window.screenshot_requested);
+                if !output.commands.is_empty() {
+                    window.request_repaint(Duration::ZERO);
+                } else if viewport_id == id && output.repaint_delay < Duration::from_secs(3600) {
+                    window.request_repaint(output.repaint_delay);
+                }
+            }
+            if let Some(window) = windows.get_mut(&id) {
+                window.paint(&ctx, &textures, shapes, pixels_per_point);
+            }
+            textures.apply_free(&textures_delta.free);
+            windows.retain(|id, _| *id == ViewportId::ROOT || viewport_output.contains_key(id));
+        }
+        Event::AboutToWait => {
+            let now = Instant::now();
+            for window in windows.values_mut() {
+                if window.redraw_at.is_some_and(|deadline| deadline <= now) {
+                    window.request_repaint(Duration::ZERO);
+                }
+            }
+            let next = windows.values().filter_map(|window| window.redraw_at).min();
+            elwt.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        }
+        _ => {}
+    }).map_err(|error| Error::Invalid(format!("软件渲染事件循环错误: {error}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn software_renderer_opens_and_closes_a_native_child_viewport() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+
+        let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().with_any_thread(true)
+            .build().unwrap();
+        let phase = Arc::new(AtomicUsize::new(0));
+        let root_phase = phase.clone();
+        let proxy = event_loop.create_proxy();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(8));
+            let _ = proxy.send_event(UserEvent::ExitTest);
+        });
+        run_windows(event_loop, egui::ViewportBuilder::default()
+            .with_title("VNA GDI viewport test root").with_inner_size([320., 230.]), |_| {
+            move |ctx, root| {
+                let native_child = || unsafe { FindWindowW(std::ptr::null(), w!("VNA GDI viewport test child")) };
+                if root_phase.load(Ordering::Relaxed) < 4 {
+                    let child_phase = root_phase.clone();
+                    let child_id = egui::ViewportId::from_hash_of("software-test-child");
+                    ctx.show_viewport_deferred(child_id,
+                        egui::ViewportBuilder::default().with_title("VNA GDI viewport test child")
+                            .with_inner_size([320., 230.]),
+                        move |ctx, class| {
+                            assert!(class == egui::ViewportClass::Deferred);
+                            let child = native_child();
+                            assert!(child != 0 && Some(child) != root);
+                            egui::CentralPanel::default().show(ctx, |ui| { ui.label("Detached plot"); });
+                            match child_phase.load(Ordering::Relaxed) {
+                                0 => {
+                                    child_phase.store(1, Ordering::Relaxed);
+                                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(420., 300.)));
+                                }
+                                1 if ctx.input(|input| input.screen_rect().width()) >= 419. => {
+                                    child_phase.store(2, Ordering::Relaxed);
+                                    ctx.send_viewport_cmd(ViewportCommand::Screenshot);
+                                }
+                                2 if ctx.input(|input| input.events.iter().any(
+                                    |event| matches!(event, egui::Event::Screenshot { viewport_id, image }
+                                        if *viewport_id == child_id && image.size[0] > 0)
+                                )) => {
+                                    child_phase.store(3, Ordering::Relaxed);
+                                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                                }
+                                3 if ctx.input(|input| input.viewport().close_requested()) => {
+                                    child_phase.store(4, Ordering::Relaxed);
+                                    ctx.request_repaint_of(ViewportId::ROOT);
+                                }
+                                _ => {}
+                            }
+                        },
+                    );
+                } else if native_child() == 0 {
+                    root_phase.store(5, Ordering::Relaxed);
+                }
+                if root_phase.load(Ordering::Relaxed) == 5 {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(30));
+                }
+            }
+        }).unwrap();
+        assert_eq!(phase.load(Ordering::Relaxed), 5);
+    }
 
     #[test]
     fn parses_gl_major_version_strings() {

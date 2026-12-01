@@ -21,6 +21,52 @@ pub fn unix_ns() -> u64 {
         .unwrap_or_default().as_nanos().min(u64::MAX as u128) as u64
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub enum RecordingTime {
+    Measured(u64),
+    Estimated(u64),
+    Elapsed,
+}
+
+impl RecordingTime {
+    pub fn label(self, elapsed: f64) -> String {
+        let absolute = match self {
+            Self::Measured(ns) => Some((ns, "记录时间")),
+            Self::Estimated(ns) => Some((ns, "记录时间（估算）")),
+            Self::Elapsed => None,
+        };
+        if let Some((ns, label)) = absolute {
+            if let Some(time) = chrono::DateTime::from_timestamp((ns / 1_000_000_000) as i64,
+                (ns % 1_000_000_000) as u32)
+            {
+                return format!("{label} {}\nUTC", time.format("%Y-%m-%d %H:%M:%S%.6f"));
+            }
+        }
+        let milliseconds = (elapsed.max(0.) * 1000.).round() as u64;
+        let seconds = milliseconds / 1000;
+        format!("记录时刻 {:02}:{:02}:{:02}.{:03}",
+            seconds / 3600, seconds / 60 % 60, seconds % 60, milliseconds % 1000)
+    }
+}
+
+pub fn sample_recording_time(metadata: &BTreeMap<String, Value>, rate: f64, index: usize) -> Option<RecordingTime> {
+    metadata.get("recording_source")?;
+    if let Some(ns) = metadata.get("sample_unix_ns").and_then(Value::as_array)
+        .and_then(|times| times.get(index)).and_then(Value::as_u64).filter(|ns| *ns > 0)
+    {
+        return Some(RecordingTime::Measured(ns));
+    }
+    if let Some(start_ns) = metadata.get("recording_start_unix_ns").and_then(Value::as_u64)
+        .filter(|ns| *ns > 0 && !metadata.contains_key("dasp_conversion") && rate.is_finite() && rate > 0.)
+    {
+        let start = metadata.get("recording_sample_start").and_then(Value::as_u64).unwrap_or(0);
+        let sample = start.saturating_add(index as u64);
+        let offset = (sample as f64 * 1e9 / rate).round() as u64;
+        return Some(RecordingTime::Estimated(start_ns.saturating_add(offset)));
+    }
+    Some(RecordingTime::Elapsed)
+}
+
 struct RecordingEnd {
     unix_ns: u64,
     error: Option<String>,
@@ -301,7 +347,10 @@ impl RecordingReader {
         Self::open_cancellable(path, &AtomicBool::new(false))
     }
 
-    fn open_cancellable(path: &Path, cancel: &AtomicBool) -> Result<Self> {
+    pub fn open_cancellable(path: &Path, cancel: &AtomicBool) -> Result<Self> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Invalid("已取消记录读取".into()));
+        }
         if crate::dasp::is_raw_file(path) || (path.is_dir() && !path.join("manifest.json").is_file()) {
             let dasp = crate::dasp::Recording::open(path, cancel)?;
             let mut session = SessionConfig::default();
@@ -415,6 +464,10 @@ impl RecordingReader {
         });
         self.remaining=samples-offset;self.segment_index=index+1;Ok(())
     }
+    pub fn sample_origin(&self) -> u64 {
+        self.sample_origin
+    }
+
     pub fn seek_sample(&mut self,position:u64)->Result<()> {
         self.seek_sample_cancellable(position,&AtomicBool::new(false))
     }
@@ -474,8 +527,10 @@ impl RecordingReader {
         }
         let mut rows = vec![Vec::with_capacity(count); self.channels.len()];
         let start=self.position;
-        let mut bytes = [0u8; 8];
+        let mut bytes = Vec::new();
         let mut timestamps=vec![];
+        let stride = rows.len() * std::mem::size_of::<f64>();
+        let binary_batch = (128 * 1024 / stride).max(1);
         while rows[0].len() < count {
             if cancel.load(Ordering::Relaxed){return Err(Error::Invalid("已取消记录读取".into()));}
             if self.remaining == 0 {
@@ -483,19 +538,33 @@ impl RecordingReader {
                 self.open_segment(self.segment_index,0,cancel)?;
                 if self.remaining == 0 { continue; }
             }
-            let n = (count - rows[0].len()).min(self.remaining as usize);
+            let mut n = (count - rows[0].len()).min(self.remaining as usize);
             let reader = self.reader.as_mut().unwrap();
             match reader {
                 SegmentReader::Binary(reader)=>{
-                    for _ in 0..n {for row in &mut rows {reader.read_exact(&mut bytes)?;row.push(f64::from_le_bytes(bytes));}}
-                    timestamps.extend(std::iter::repeat(None).take(n));
+                    n = n.min(binary_batch);
+                    bytes.resize(n * stride, 0);
+                    reader.read_exact(&mut bytes)?;
+                    for sample in bytes.chunks_exact(stride) {
+                        for (value, row) in sample.chunks_exact(8).zip(&mut rows) {
+                            row.push(f64::from_le_bytes(value.try_into().unwrap()));
+                        }
+                    }
+                    if !timestamps.is_empty() {
+                        timestamps.resize(rows[0].len(), None);
+                    }
                 }
                 SegmentReader::Text(reader)=>{
                     for i in 0..n {
                         if i%1024==0&&cancel.load(Ordering::Relaxed){return Err(Error::Invalid("已取消记录读取".into()));}
                         let (values,unix)=reader.read_row(self.sample_origin+self.position+i as u64,self.sample_rate)?;
                         for (row,value) in rows.iter_mut().zip(values){row.push(value);}
-                        timestamps.push(unix);
+                        if unix.is_some() && timestamps.is_empty() {
+                            timestamps.resize(rows[0].len() - 1, None);
+                        }
+                        if unix.is_some() || !timestamps.is_empty() {
+                            timestamps.push(unix);
+                        }
                     }
                 }
             }
@@ -856,6 +925,8 @@ mod tests {
         let data = load_recording(&path, None).unwrap();
         assert_eq!(data.values, frame.volts);
         assert_eq!(data.metadata["sample_unix_ns"], json!(timestamps));
+        assert_eq!(sample_recording_time(&data.metadata, data.sample_rate, 6),
+            Some(RecordingTime::Measured(timestamps[6])));
         let segment = load_recording(&path.join("segment_0002.dat"), None).unwrap();
         assert_eq!(segment.values[0], frame.volts[0][3..6]);
         assert_eq!(segment.metadata["recording_source_sample_start"], 3);

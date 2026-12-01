@@ -34,7 +34,7 @@ mod overlay_paint;
 #[path = "plot_legend.rs"]
 mod legend_placement;
 #[path = "plot_lines.rs"]
-mod plot_lines;
+pub(crate) mod plot_lines;
 #[path = "plot_marker.rs"]
 mod marker;
 #[path = "plot_ticks.rs"]
@@ -99,7 +99,7 @@ pub const INTEGRATION_LABELS: &[&str] = &["原始", "1次积分", "2次积分", 
 const TRACE_CURVE_WIDTH: f32 = 1.45;
 const TRACE_CURVE_ALPHA: u8 = 225;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StrokeKind {
     Solid,
     Dashed,
@@ -268,6 +268,7 @@ pub struct PlotPanelState {
     // The stored cursor uses canonical x coordinates, independent of display units and logarithmic axes.
     pub cursor: Option<f64>,
     cursor_sample: Option<(String, usize)>,
+    recording_cursor: Option<crate::recording_raster::Sample>,
     interpolated_cursor_curve: Option<String>,
     // A/B markers stored in displayed linear/physical coordinates (not log10)
     pub marker_a: Option<[f64; 2]>,
@@ -356,6 +357,7 @@ struct DetachedPlot {
     lower: Option<PlotPanelState>,
     snapshot: Snapshot,
     visible_channels: Vec<bool>,
+    recording: Option<crate::recording_plot::RecordingPlot>,
     closed: bool,
     status: Option<String>,
 }
@@ -529,6 +531,7 @@ impl PlotPanelState {
             painted_legend: None,
             cursor: None,
             cursor_sample: None,
+            recording_cursor: None,
             interpolated_cursor_curve: None,
             marker_a: None,
             marker_b: None,
@@ -1252,12 +1255,16 @@ impl PlotPanelState {
     pub(crate) fn restore_cursor(&mut self, cursor: Option<f64>) {
         self.cursor = cursor;
         self.cursor_sample = None;
+        self.recording_cursor = None;
         self.interpolated_cursor_curve = None;
     }
 
     fn cursor_y(&self, series: &[DisplaySeries], unit: XAxisUnit, canonical_x: f64) -> Option<f64> {
         if let Some((key, index)) = &self.cursor_sample {
             let curve = series.iter().find(|curve| curve.key == *key && !self.curve_hidden(curve))?;
+            if let Some(sample) = &self.recording_cursor {
+                return (sample.time == canonical_x).then_some(sample.value);
+            }
             let x = unit.canonical(*curve.x.get(*index)?);
             if x != canonical_x { return None; }
             return curve.y.get(*index).copied().filter(|y| y.is_finite());
@@ -2593,6 +2600,11 @@ fn collect_source_series(
     // 3) Offline analysis result (VIanalysis)
     if let Some(analysis) = analysis {
         available_channels = analysis.channels.iter().map(|c| c.name.clone()).collect();
+        if matches!(panel.trace, TraceKind::Psd | TraceKind::Cumulative) && analysis.recording_psd.is_none()
+            && entry.is_some_and(|entry| entry.uses_streamed_psd(&analysis.options))
+        {
+            return (series, x_label, y_label, available_channels);
+        }
         if panel.channel_plane() {
             let x_ch = panel.xy_channel.min(analysis.channels.len().saturating_sub(1));
             if let Some(base) = analysis.channels.get(x_ch) {
@@ -2645,7 +2657,7 @@ fn collect_source_series(
                 let label = label_for(&ch.name);
                 if let Ok(mut curve) = analysis.curve_scaled(i, panel.trace, &display, panel.analysis_scale) {
                     if workbench_psd.is_some() && panel.trace == TraceKind::Psd {
-                        (curve.x, curve.y) = curve.x.into_iter().zip(curve.y).zip(&ch.psd)
+                        (curve.x, curve.y) = curve.x.into_iter().zip(curve.y).zip(analysis.psd_density(i).unwrap_or(&[]))
                             .filter_map(|((x, y), power)| (x > 0. && *power > 0. && y.is_finite()).then_some((x, y)))
                             .unzip();
                     }
@@ -3477,6 +3489,7 @@ impl PlotPanelState {
             lower: None,
             snapshot,
             visible_channels: visible.to_vec(),
+            recording: None,
             closed: false,
             status: None,
         })));
@@ -3484,10 +3497,10 @@ impl PlotPanelState {
 
     pub(crate) fn open_acquisition_window(
         &mut self, lower: &Self, snapshot: &Snapshot, visible: &[bool], dark: bool,
-    ) -> bool {
+    ) -> Option<egui::ViewportId> {
         if !self.has_visible_curves(snapshot, PlotSlot::Upper, visible, dark)
             && !lower.has_visible_curves(snapshot, PlotSlot::Lower, visible, dark) {
-            return false;
+            return None;
         }
         let mut panel = self.detached_copy(PlotSlot::Upper);
         let mut lower = lower.detached_copy(PlotSlot::Lower);
@@ -3497,23 +3510,37 @@ impl PlotPanelState {
         lower.overlays.clear();
         panel.set_interaction_mode((false, false));
         lower.set_interaction_mode((false, false));
-        let refreshed = DetachedPlot {
-            viewport: egui::ViewportId::from_hash_of("acquisition-detached"),
+        let viewport = egui::ViewportId::from_hash_of("acquisition-detached");
+        let mut refreshed = DetachedPlot {
+            viewport,
             title: "Current Plot Window".to_owned(),
             diagnostic: false,
             panel, lower: Some(lower), snapshot: snapshot.clone(),
-            visible_channels: visible.to_vec(), closed: false, status: None,
+            visible_channels: visible.to_vec(), recording: None, closed: false, status: None,
         };
         if let Some(window) = self.detached.first() {
             let mut window = window.lock().unwrap_or_else(|error| error.into_inner());
-            let tips = window.panel.data_tips_active();
+            if !window.closed {
+                let DetachedPlot { panel, lower, .. } = &mut *window;
+                let tips = panel.data_tips_active();
+                for (new, previous) in std::iter::once((&mut refreshed.panel, panel))
+                    .chain(refreshed.lower.iter_mut().zip(lower.iter_mut()))
+                {
+                    new.toggle_data_tips(tips);
+                    if new.trace == previous.trace && new.value_mode == previous.value_mode
+                        && new.log_axes() == previous.log_axes()
+                    {
+                        new.annotations = std::mem::take(&mut previous.annotations);
+                        new.history = std::mem::take(&mut previous.history);
+                        new.restore_ranges(previous.ranges());
+                    }
+                }
+            }
             *window = refreshed;
-            window.panel.toggle_data_tips(tips);
-            if let Some(lower) = &mut window.lower { lower.toggle_data_tips(tips); }
         } else {
             self.detached.push(Arc::new(Mutex::new(refreshed)));
         }
-        true
+        Some(viewport)
     }
 
     fn has_visible_curves(&self, snapshot: &Snapshot, slot: PlotSlot, visible: &[bool], dark: bool) -> bool {
@@ -3642,6 +3669,20 @@ fn workspace_plot_action_buttons(
 }
 
 impl PlotPanelState {
+    pub(crate) fn detached_recording_source(&self, viewport: egui::ViewportId) -> Option<std::path::PathBuf> {
+        self.with_detached_analysis(viewport, |window| {
+            window.recording.as_ref().map(|source| source.path().to_path_buf())
+        }).flatten()
+    }
+
+    pub(crate) fn take_detached_recording_export(&self) -> Option<std::path::PathBuf> {
+        self.detached.iter().find_map(|handle| {
+            let mut window = handle.lock().unwrap_or_else(|error| error.into_inner());
+            let recording = window.recording.as_mut()?;
+            recording.take_export().then(|| recording.path().to_path_buf())
+        })
+    }
+
     pub(crate) fn export_detached_analysis(
         &mut self, viewport: egui::ViewportId, slot: PlotSlot, dark: bool, status: &mut Option<String>,
     ) -> bool {
@@ -4048,7 +4089,7 @@ pub fn render_plot_panel_analysis_style(
 ) -> bool {
     let chrome = if empty_stack { PlotChrome::EmptyAnalysisHeaderBar } else { PlotChrome::AnalysisHeaderBar };
     let response = render_plot_with_collapse(ui, panel, snapshot, slot, visible_channels, p, height,
-        link_x_group, status_toast, true, chrome, None);
+        link_x_group, status_toast, true, chrome, None, None);
     response.contains_pointer() && ui.input(|input| {
         input.pointer.any_pressed()
     })
@@ -4070,10 +4111,23 @@ pub fn render_plot_panel_analysis_collapsible(
 ) -> bool {
     let chrome = if empty_stack { PlotChrome::EmptyAnalysisHeaderBar } else { PlotChrome::AnalysisHeaderBar };
     let response = render_plot_with_collapse(ui, panel, snapshot, slot, visible_channels, p, height,
-        link_x_group, status_toast, true, chrome, Some((expanded, can_collapse)));
+        link_x_group, status_toast, true, chrome, Some((expanded, can_collapse)), None);
     response.contains_pointer() && ui.input(|input| {
         input.pointer.any_pressed()
     })
+}
+
+pub(crate) fn render_recording_analysis_panel(
+    ui: &mut egui::Ui, panel: &mut PlotPanelState, snapshot: &Snapshot, slot: PlotSlot,
+    visible_channels: &[bool], p: Palette, height: f32, status_toast: &mut Option<String>,
+    collapse: Option<(&mut bool, bool)>, link_x_group: Option<egui::Id>,
+    recording: &mut crate::recording_plot::RecordingPlot,
+) -> bool {
+    let response = render_plot_with_collapse(ui, panel, snapshot, slot, visible_channels, p, height,
+        link_x_group, status_toast, true, PlotChrome::AnalysisHeaderBar, collapse, Some(recording));
+    let active = response.contains_pointer() && ui.input(|input| input.pointer.any_pressed());
+    if active { panel.choose_for_analysis(); }
+    active
 }
 
 impl PlotPanelState {
@@ -4138,16 +4192,21 @@ fn show_detached_window(context: &egui::Context, handle: Arc<Mutex<DetachedPlot>
                 .with_inner_size(size).with_min_inner_size([330., 250.]),
             move |ctx, class| {
                 let mut detached = handle.lock().unwrap_or_else(|error| error.into_inner());
-                let DetachedPlot { panel, lower, snapshot, visible_channels, closed, status, diagnostic, .. } = &mut *detached;
+                let DetachedPlot { panel, lower, snapshot, visible_channels, recording, closed, status, diagnostic, .. } = &mut *detached;
+                if let Some(error) = recording.as_ref().and_then(|source| source.opening_error()) {
+                    *status = Some(format!("读取完整记录失败，显示已载入区间：{error}"));
+                    *recording = None;
+                }
                 if *closed { return; }
                 let mut contents = |ui: &mut egui::Ui| {
                     ui.push_id(id, |ui| {
                         if let Some(lower) = lower {
                             render_acquisition_window(ui, [panel, lower], snapshot, visible_channels, p, status);
                         } else {
-                            render_plot(ui, panel, snapshot, slot, visible_channels,
+                            render_plot_with_collapse(ui, panel, snapshot, slot, visible_channels,
                                 p, ui.available_height(), None, status, false,
-                                if *diagnostic { PlotChrome::DetachedDiagnostic } else { PlotChrome::DetachedAnalysis });
+                                if *diagnostic { PlotChrome::DetachedDiagnostic } else { PlotChrome::DetachedAnalysis },
+                                None, recording.as_mut());
                         }
                     });
                 };
@@ -4160,7 +4219,9 @@ fn show_detached_window(context: &egui::Context, handle: Arc<Mutex<DetachedPlot>
                     *closed = ctx.input(|input| input.viewport().close_requested());
                     if !*closed { egui::CentralPanel::default().show(ctx, &mut contents); }
                 }
-                if *closed || status.is_some() { ctx.request_repaint_of(egui::ViewportId::ROOT); }
+                if *closed || status.is_some() || recording.as_ref().is_some_and(|source| source.export_requested()) {
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
             },
         );
 }
@@ -4708,6 +4769,20 @@ fn apply_wheel_zoom(plot: &mut egui_plot::PlotUi, pointer: egui::Pos2, angle: f6
 
 pub(crate) const ANALYSIS_PLOT_TOOLBAR_WIDTH: f32 = 228.;
 
+pub(crate) fn wheel_angle(input: &egui::InputState) -> f64 {
+    let mut angles = input.events.iter().filter_map(|event| match event {
+        egui::Event::MouseWheel { delta, unit, .. } => Some(f64::from(delta.y) * match unit {
+            egui::MouseWheelUnit::Line => 120.,
+            egui::MouseWheelUnit::Point => 120. / 50.,
+            egui::MouseWheelUnit::Page => 120.,
+        }),
+        _ => None,
+    });
+    // egui-winit maps one wheel line to 50 scroll points.
+    angles.next().map_or(f64::from(input.raw_scroll_delta.y) * (120. / 50.),
+        |first| first + angles.sum::<f64>())
+}
+
 fn render_plot(
     ui: &mut egui::Ui, panel: &mut PlotPanelState, snapshot: &Snapshot, slot: PlotSlot,
     visible_channels: &[bool], p: Palette, height: f32, link_x_group: Option<egui::Id>,
@@ -4715,7 +4790,7 @@ fn render_plot(
 ) -> egui::Response {
     render_plot_with_collapse(
         ui, panel, snapshot, slot, visible_channels, p, height,
-        link_x_group, status_toast, allow_detach, chrome, None,
+        link_x_group, status_toast, allow_detach, chrome, None, None,
     )
 }
 
@@ -4724,6 +4799,7 @@ fn render_plot_with_collapse(
     visible_channels: &[bool], p: Palette, height: f32, link_x_group: Option<egui::Id>,
     status_toast: &mut Option<String>, allow_detach: bool, chrome: PlotChrome,
     mut collapse: Option<(&mut bool, bool)>,
+    mut recording: Option<&mut crate::recording_plot::RecordingPlot>,
 ) -> egui::Response {
     let main_plot = chrome.is_main_analysis();
     let empty_stack = chrome == PlotChrome::EmptyAnalysisHeaderBar;
@@ -4889,7 +4965,9 @@ fn render_plot_with_collapse(
                         export_csv = true;
                     }
                     let interp_on = panel.interpolation_steps.is_some();
-                    if ui.add_sized([if compact { 32. } else { 38. }, 19.], flat_btn("插值", interp_on))
+                    if ui.add_enabled_ui(recording.is_none(), |ui| {
+                        ui.add_sized([if compact { 32. } else { 38. }, 19.], flat_btn("插值", interp_on))
+                    }).inner
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
@@ -4942,6 +5020,12 @@ fn render_plot_with_collapse(
             panel.series(snapshot, slot, visible_channels, p.dark)
         };
         let (series, x_label, y_label, available_channels) = cached.as_ref();
+        let mut recording = recording.as_deref_mut().filter(|source| {
+            panel.trace == TraceKind::Time && !panel.cleared && !series.is_empty()
+                && series.iter().all(|curve| source.channel(&curve.key, available_channels).is_some())
+        });
+        if let Some(source) = &mut recording { source.prepare(ui.ctx()); }
+        let recording_info = recording.as_ref().and_then(|source| source.info());
         let acquisition_plot = matches!(chrome, PlotChrome::LeftAxisSidebar | PlotChrome::AcquisitionCanvasOnly);
         let acquisition = acquisition_plot || chrome == PlotChrome::DetachedAcquisition;
         if acquisition {
@@ -5214,12 +5298,17 @@ fn render_plot_with_collapse(
         }
 
         let [log_x, log_y] = if empty_stack { [false; 2] } else { panel.log_axes() };
-        let draw = panel.draw_points(&cached, [log_x, log_y]);
+        let draw = if recording_info.is_some() {
+            Arc::new(DrawPoints::Vector(Vec::new()))
+        } else {
+            panel.draw_points(&cached, [log_x, log_y])
+        };
         let mut axis_labels = if acquisition {
             acquisition_axis_titles(snapshot, panel, slot)
         } else {
             None
         }.unwrap_or_else(|| [x_label.clone(), y_label.clone()]);
+        if recording_info.is_some() { axis_labels[1] = "V".into(); }
         if initial_empty || empty_diagnostic || empty_stack {
             axis_labels = Default::default();
         } else if main_plot && log_plot.is_none() && !panel.channel_plane()
@@ -5251,6 +5340,7 @@ fn render_plot_with_collapse(
         let axis_unit = if log_source.is_some_and(|source| source.sample_axis) { XAxisUnit::Native }
             else { panel.axis_unit() };
 
+        let record_axes = crate::recording_raster::Axes { x_scale: axis_unit.display(1.), logs: [log_x, log_y] };
         let plot_height = (plot_bottom - ui.next_widget_position().y).max(64.0);
         let tracking = panel.tracking && !panel.annotation_pick && chrome != PlotChrome::DetachedAcquisition;
         let pointer_in_legend = panel.painted_legend.take().is_some_and(|rect| ui.rect_contains_pointer(rect));
@@ -5260,19 +5350,7 @@ fn render_plot_with_collapse(
         }
         let original_wheel = chrome.context().is_some();
         let wheel_angle = if original_wheel && !legend_hover && panel.label_editor.is_none() {
-            ui.input(|input| {
-                let mut angles = input.events.iter().filter_map(|event| match event {
-                    egui::Event::MouseWheel { delta, unit, .. } => Some(f64::from(delta.y) * match unit {
-                        egui::MouseWheelUnit::Line => 120.,
-                        egui::MouseWheelUnit::Point => 120. / 50.,
-                        egui::MouseWheelUnit::Page => 120.,
-                    }),
-                    _ => None,
-                });
-                // egui-winit maps one wheel line to 50 scroll points.
-                angles.next().map_or(f64::from(input.raw_scroll_delta.y) * (120. / 50.),
-                    |first| first + angles.sum::<f64>())
-            })
+            ui.input(wheel_angle)
         } else {
             0.
         };
@@ -5293,6 +5371,12 @@ fn render_plot_with_collapse(
             visible_time_indices
                 .iter()
                 .map(|&idx| {
+                    if let Some(extent) = recording_info.as_ref().and_then(|info| {
+                        let channel = recording.as_ref()?.channel(&series[idx].key, available_channels)?;
+                        info.extents.get(channel)
+                    }) {
+                        return extent.low.abs().max(extent.high.abs()).max(1e-30);
+                    }
                     series[idx]
                         .y
                         .iter()
@@ -5451,7 +5535,21 @@ fn render_plot_with_collapse(
         if analysis_auto_bounded {
             plot = plot.set_margin_fraction(egui::Vec2::ZERO);
             let logs = [log_x, log_y];
-            let extents = panel.series_extents(&cached, logs, None);
+            let extents = if let (Some(source), Some(info)) = (&recording, &recording_info) {
+                let x = info.time_extent(log_x).map(|value| axis_unit.display(value));
+                let mut y = time_stacked_active.then_some([0., visible_time_indices.len() as f64]);
+                if !time_stacked_active {
+                    for curve in series.iter().filter(|curve| !panel.curve_hidden(curve)) {
+                        let channel = source.channel(&curve.key, available_channels).unwrap();
+                        let extent = info.extents[channel];
+                        let low = if log_y { extent.positive } else { extent.low };
+                        if low.is_finite() { y = analysis_range::merge(y, Some([low, extent.high])); }
+                    }
+                }
+                [Some(x), y]
+            } else {
+                panel.series_extents(&cached, logs, None)
+            };
             let [x_extent, y_extent] = [0, 1].map(|axis| {
                 extents[axis].map(|extent| analysis_range::plot_extent(extent, logs[axis], axis))
             });
@@ -5569,6 +5667,7 @@ fn render_plot_with_collapse(
         let mut wheel_axes = [false; 2];
         let grid_layer = ui.painter().add(egui::Shape::Noop);
         let fill_layer = ui.painter().add(egui::Shape::Noop);
+        let waveform_layer = recording.is_some().then(|| ui.painter().add(egui::Shape::Noop));
         let solo = panel.hovered_legend_curve.clone();
         let lane_mapping = |series_idx| {
             if !time_stacked_active { return None; }
@@ -5577,6 +5676,21 @@ fn render_plot_with_collapse(
                 (lane + 0.5, 0.42 / time_lane_peaks[pos])
             })
         };
+        let (recording_traces, recording_colors): (Vec<_>, Vec<_>) = recording.as_ref().map_or_else(Default::default, |source| {
+            series.iter().enumerate().filter_map(|(index, curve)| {
+                let channel = source.channel(&curve.key, available_channels)?;
+                let style = panel.styles.get(&curve.key);
+                if time_stacked_active && panel.curve_hidden(curve) { return None; }
+                let width = style.map_or(curve.width, |style| style.width);
+                let trace = crate::recording_raster::Trace {
+                    channel, width: f64::from(width),
+                    lane: lane_mapping(index), stroke: style.map_or(curve.stroke, |style| style.stroke),
+                };
+                let color = curve_drawn(curve, &panel.styles, solo.as_deref())
+                    .then(|| trace_stroke(panel, curve, p.dark).color);
+                Some((trace, color))
+            }).unzip()
+        });
         let response = theme::show_plot(ui, plot, |plot_ui| {
             if let Some(count) = subplot_count {
                 for index in 1..count {
@@ -5731,6 +5845,22 @@ fn render_plot_with_collapse(
 
         });
 
+        if let (Some(source), Some(layer)) = (&mut recording, waveform_layer) {
+            let frame = *response.transform.frame();
+            let painter = ui.painter().with_clip_rect(frame.intersect(ui.clip_rect()));
+            if let Some(image) = source.image(ui.ctx(), &response.transform, painter.clip_rect(),
+                record_axes, &recording_traces, &recording_colors)
+            {
+                painter.set(layer, image);
+            }
+            if !panel.exporting_image {
+                source.update_view(ui.ctx(), &response.transform, record_axes, recording_traces.clone());
+                if let Some(status) = source.status() {
+                    painter.text(frame.left_top() + egui::vec2(8., 8.), egui::Align2::LEFT_TOP,
+                        status, egui::FontId::proportional(11.5), p.muted_text);
+                }
+            }
+        }
         let y_title_rect = numeric_axis.map(|axis| axis.finish(ui, *response.transform.frame(), p.axis));
         grid_view::paint(ui.painter(), grid_layer, &response.transform, [log_x, log_y],
             [panel.appearance.show_grid, panel.appearance.show_grid && subplot_count.is_none()], p);
@@ -5983,13 +6113,44 @@ fn render_plot_with_collapse(
             indices: &visible_time_indices,
             peaks: &time_lane_peaks,
         });
-        let clicked_point = quick_drag.or_else(|| response.response.interact_pointer_pos())
+        let pointer_pick = quick_drag.or_else(|| response.response.interact_pointer_pos())
             .or_else(|| (host_log.is_some() && cursor_drag)
                 .then(|| ui.input(|input| input.pointer.latest_pos())).flatten())
             .filter(|pointer| frame.contains(*pointer) && (cursor_drag
                 || (response.response.clicked() && !response.response.double_clicked())
-                || response.response.secondary_clicked()))
-            .and_then(|pointer| {
+                || response.response.secondary_clicked()));
+        let shared_revision = panel.analysis_interaction.as_ref().map(|mode| mode.get().1);
+        let mut picked_recording = recording.as_mut().and_then(|source| source.poll_pick(ui.ctx()));
+        if let (Some(source), Some(pointer)) = (&mut recording, pointer_pick) {
+            let active = cursor_drag.then(|| panel.context_curve(series)).flatten()
+                .and_then(|curve| source.channel(&curve.key, available_channels));
+            let active = stacked_lanes.and_then(|lanes| {
+                let y = response.transform.value_from_position(pointer).y;
+                let index = lanes.lane_curve_at(y)?;
+                source.channel(&series[index].key, available_channels)
+            }).or(active);
+            let traces = recording_traces.iter().zip(&recording_colors).filter_map(|(trace, color)| {
+                (color.is_some() && active.map_or(true, |channel| trace.channel == channel)).then(|| trace.clone())
+            }).collect();
+            source.request_pick(ui.ctx(), crate::recording_plot::PickTarget::Plot {
+                clicked: response.response.clicked(), dragged: cursor_drag, revision: shared_revision,
+            }, record_axes, traces, &response.transform, pointer);
+        }
+        let mut clicked = response.response.clicked();
+        let mut dragged = cursor_drag;
+        let clicked_point = if let (Some(source), Some((target, sample))) = (&recording, &picked_recording) {
+            if let crate::recording_plot::PickTarget::Plot { clicked: was_clicked, dragged: was_dragged, revision } = target {
+                clicked = *was_clicked;
+                dragged = *was_dragged;
+                (*revision == shared_revision).then(|| series.iter().find(|curve| {
+                    source.channel(&curve.key, available_channels) == Some(sample.channel)
+                        && curve_drawn(curve, &panel.styles, solo.as_deref())
+                })).flatten().map(|curve| (curve, sample.index as usize, [axis_unit.display(sample.time), sample.value]))
+            } else {
+                None
+            }
+        } else if recording.is_none() {
+            pointer_pick.and_then(|pointer| {
                 if let Some(stacked) = stacked_lanes {
                     stacked_time_pick(series, stacked, pointer, &response.transform, log_x)
                         .filter(|(curve, _, _)| curve_drawn(curve, &panel.styles, solo.as_deref()))
@@ -6006,27 +6167,36 @@ fn render_plot_with_collapse(
                 } else {
                     nearest_point_on_series(series, &panel.styles, solo.as_deref(), pointer, &response.transform, [log_x, log_y])
                 }
-            });
+            })
+        } else {
+            None
+        };
         if let Some((curve, index, snapped)) = clicked_point {
             panel.selected_curve = Some(curve.key.clone());
-            if !picking && (response.response.clicked() || cursor_drag) {
+            let sample_time = picked_recording.as_ref().map(|(_, sample)| sample.recording_time);
+            if !picking && (clicked || dragged) {
                 panel.apply_analysis_plot_action(ui.ctx(), analysis_mode::Action::PickPoint);
                 if host_log.is_some() {
                     panel.set_tracking(true);
                 }
                 if tracking || ((panel.analysis_interaction.is_some() || host_log.is_some()) && panel.tracking) {
-                    panel.cursor = Some(axis_unit.canonical(snapped[0]));
+                    let original = picked_recording.take().map(|(_, sample)| sample);
+                    panel.cursor = Some(original.as_ref().map_or(axis_unit.canonical(snapped[0]), |sample| sample.time));
                     panel.cursor_sample = Some((curve.key.clone(), index));
+                    panel.recording_cursor = original;
                     panel.interpolated_cursor_curve = None;
                     if panel.marker_follows_cursor {
                         panel.marker_b = Some(snapped);
                     }
                 }
             }
-            if response.response.clicked() {
+            if clicked {
                 if panel.annotation_pick && panel.annotations.len() < 1024 {
+                    let x = axis_unit.canonical(snapped[0]);
                     panel.annotations.push(Annotation {
-                        x: axis_unit.canonical(snapped[0]), y: snapped[1],
+                        x, y: snapped[1],
+                        recording_time: sample_time.or_else(|| (panel.trace == TraceKind::Time)
+                            .then(|| cached_recording_time(snapshot, &curve.key, x)).flatten()),
                         curve_key: Some(curve.key.clone()), ..Default::default()
                     });
                 }
@@ -6146,7 +6316,18 @@ fn render_plot_with_collapse(
                                 let sy = *curve.y.get(*index)?;
                                 (axis_unit.canonical(sx) == canonical && sy.is_finite()).then_some([sx, sy])
                             });
-                        let Some([sx, sy]) = picked.or_else(|| nearest_sample_by_x(curve, x, log_x).map(|(_, point)| point))
+                        let sample = if let Some(source) = recording.as_ref() {
+                            panel.recording_cursor.as_ref().and_then(|sample| {
+                                let channel = source.channel(&curve.key, available_channels)?;
+                                (sample.time == canonical).then_some(())?;
+                                let value = sample.values.get(channel).copied()
+                                    .or_else(|| (channel == sample.channel).then_some(sample.value))?;
+                                Some([x, value])
+                            })
+                        } else {
+                            picked.or_else(|| nearest_sample_by_x(curve, x, log_x).map(|(_, point)| point))
+                        };
+                        let Some([sx, sy]) = sample
                         else { continue };
                         let mapped_y = stacked.map_lane_y(pos, sy);
                         let px = if log_x { sx.log10() } else { sx };
@@ -6200,6 +6381,8 @@ fn render_plot_with_collapse(
         render_annotations(
             ui, panel, snapshot, acquisition, series, &response.transform, axis_unit, [log_x, log_y], p, host_log, stacked_lanes,
             solo.as_deref(),
+            recording.map(|source| (source, record_axes, &recording_traces[..], &available_channels[..])),
+            picked_recording,
         );
         if panel.pending_image.is_some() {
             export_axes = Some(axis_labels);
@@ -6240,7 +6423,9 @@ fn render_plot_with_collapse(
     }
     if export_csv {
         panel.choose_for_analysis();
-        if main_plot {
+        if let Some(source) = recording.as_deref_mut().filter(|_| panel.trace == TraceKind::Time) {
+            source.request_export();
+        } else if main_plot {
             panel.export_analysis_csv(snapshot, slot, visible_channels, p.dark, status_toast);
         } else {
             panel.export_csv(snapshot, slot, visible_channels, p.dark, status_toast);
@@ -6260,6 +6445,11 @@ fn render_plot_with_collapse(
     }
     if open_detached {
         panel.open_detached(snapshot, slot, visible_channels, detached_axes);
+        if let Some(recording) = recording.as_deref().filter(|_| panel.trace == TraceKind::Time) {
+            if let Some(window) = panel.detached.last() {
+                window.lock().unwrap_or_else(|error| error.into_inner()).recording = Some(recording.clone());
+            }
+        }
     }
     if let Some(action) = panel.pending_image.take() {
         if let Some((area, _)) = panel.painted_plot {
@@ -6271,6 +6461,7 @@ fn render_plot_with_collapse(
                 _ => PlotChrome::DetachedAnalysis,
             };
             let mut export_panel = panel.for_image_export(export_axes);
+            let mut export_recording = recording.as_deref().cloned();
             let mut dummy_toast = None;
             let canvas_size = egui::vec2(area.width().max(520.0), area.height().max(300.0));
             image::finish_high_res(action, canvas_size, p.dark, |off_ui| {
@@ -6287,6 +6478,7 @@ fn render_plot_with_collapse(
                     false,
                     export_chrome,
                     None,
+                    export_recording.as_mut(),
                 );
             }, status_toast);
         }
@@ -7675,12 +7867,35 @@ fn readout_inside_frame(origin: egui::Pos2, size: egui::Vec2, frame: egui::Rect)
     origin.clamp(frame.min, max_origin)
 }
 
+fn cached_recording_time(
+    snapshot: &Snapshot, key: &str, time: f64,
+) -> Option<vna_formats::recording::RecordingTime> {
+    let dataset = if let Some(key) = key.strip_prefix("data#") {
+        let (id, channel) = key.split_once("/ch/")?;
+        let id = id.parse::<u64>().ok()?;
+        &snapshot.datasets.iter().find(|entry| entry.id == id && entry.dataset.channel_names.iter()
+            .any(|name| name == channel))?.dataset
+    } else {
+        key.strip_prefix("ch_")?.parse::<usize>().ok()?;
+        snapshot.dataset.as_ref()?
+    };
+    let position = ((time - dataset.time_origin_seconds()) * dataset.sample_rate).round();
+    let count = dataset.values.first()?.len();
+    if !position.is_finite() || position < 0. || position >= count as f64 {
+        return None;
+    }
+    vna_formats::recording::sample_recording_time(&dataset.metadata, dataset.sample_rate, position as usize)
+}
+
 fn render_annotations(
     ui: &egui::Ui, panel: &mut PlotPanelState, snapshot: &Snapshot, acquisition: bool,
     series: &[DisplaySeries], transform: &PlotTransform,
     axis_unit: XAxisUnit, log_axes: [bool; 2], p: Palette, host_log: Option<HostLogPlot<'_>>,
     stacked: Option<StackedLanes<'_>>,
     solo: Option<&str>,
+    mut recording: Option<(&mut crate::recording_plot::RecordingPlot, crate::recording_raster::Axes,
+        &[crate::recording_raster::Trace], &[String])>,
+    recording_pick: Option<(crate::recording_plot::PickTarget, crate::recording_raster::Sample)>,
 ) {
     let frame = *transform.frame();
     let clipped = frame.intersect(ui.clip_rect());
@@ -7690,6 +7905,15 @@ fn render_annotations(
     let primary = egui::PointerButton::Primary;
     let anchored_readout = panel.analysis_interaction.is_some() || host_log.is_some();
     for (index, annotation) in panel.annotations.iter_mut().enumerate() {
+        if let (Some((source, _, _, channels)), Some((crate::recording_plot::PickTarget::Annotation { index: picked }, sample)))
+            = (&recording, &recording_pick)
+        {
+            if *picked == index && annotation.curve_key.as_deref().and_then(|key| source.channel(key, channels)) == Some(sample.channel) {
+                annotation.x = sample.time;
+                annotation.y = sample.value;
+                annotation.recording_time = Some(sample.recording_time);
+            }
+        }
         let own_curve = annotation.curve_key.as_deref().and_then(|key| {
             series.iter().find(|curve| curve.key == key && !curve.is_reference)
         });
@@ -7715,7 +7939,13 @@ fn render_annotations(
             let pointer = point_response
                 .interact_pointer_pos()
                 .or_else(|| ui.input(|input| input.pointer.latest_pos()));
-            if let Some((curve, [nx, ny], [px, py])) = pointer.and_then(|pointer| {
+            if let Some((source, axes, traces, channels)) = &mut recording {
+                if let Some((pointer, channel)) = pointer.zip(own_curve.and_then(|curve| source.channel(&curve.key, channels))) {
+                    let traces = traces.iter().filter(|trace| trace.channel == channel).cloned().collect();
+                    source.request_pick(ui.ctx(), crate::recording_plot::PickTarget::Annotation { index },
+                        *axes, traces, transform, frame.clamp(pointer));
+                }
+            } else if let Some((curve, [nx, ny], [px, py])) = pointer.and_then(|pointer| {
                 let pointer = frame.clamp(pointer);
                 let (curve, _, [nx, ny]) = if let Some(stacked) = stacked {
                     if let Some(own) = own_curve {
@@ -7742,6 +7972,8 @@ fn render_annotations(
                 annotation.x = axis_unit.canonical(nx);
                 annotation.y = ny;
                 annotation.curve_key = Some(curve.key.clone());
+                annotation.recording_time = (panel.trace == TraceKind::Time)
+                    .then(|| cached_recording_time(snapshot, &curve.key, annotation.x)).flatten();
                 anchor = transform.position_from_point(&PlotPoint::new(px, py));
                 if !anchored_readout {
                     panel.selected_curve = Some(curve.key.clone());
@@ -7764,7 +7996,7 @@ fn render_annotations(
         });
         let [bg_r, bg_g, bg_b, _] = p.plot_bg.to_array();
         let colors = analysis_readout::Colors::annotation([bg_r, bg_g, bg_b]);
-        let text = if !annotation.name.trim().is_empty() {
+        let mut text = if !annotation.name.trim().is_empty() {
             annotation.name.clone()
         } else if let Some(log) = host_log {
             host_log_readout(
@@ -7782,6 +8014,14 @@ fn render_annotations(
         } else {
             annotation_text(annotation, axis_unit)
         };
+        if let Some(time) = annotation.recording_time.or_else(|| {
+            (panel.trace == TraceKind::Time).then(|| {
+                cached_recording_time(snapshot, annotation.curve_key.as_deref()?, annotation.x)
+            }).flatten()
+        }) {
+            text.push('\n');
+            text.push_str(&time.label(annotation.x));
+        }
         let galley = painter.layout(
             text,
             egui::FontId::monospace(10.5),
@@ -10149,7 +10389,7 @@ pub(crate) mod tests {
                 ..Default::default()
             }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    render_annotations(ui, panel, &snapshot, false, &series.0, &transform, XAxisUnit::Milliseconds, [false, false], Palette::of(false), None, None, None);
+                    render_annotations(ui, panel, &snapshot, false, &series.0, &transform, XAxisUnit::Milliseconds, [false, false], Palette::of(false), None, None, None, None, None);
                 });
             }).shapes
         };
@@ -10198,7 +10438,7 @@ pub(crate) mod tests {
                 ..Default::default()
             }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    render_annotations(ui, panel, &snapshot, false, &series.0, &transform, XAxisUnit::Native, [false; 2], Palette::of(false), None, None, None);
+                    render_annotations(ui, panel, &snapshot, false, &series.0, &transform, XAxisUnit::Native, [false; 2], Palette::of(false), None, None, None, None, None);
                 });
             }).shapes
         };
@@ -10686,7 +10926,7 @@ pub(crate) mod tests {
         assert!(shape_label(&shapes, "Seconds").is_some());
         assert!(shape_label(&shapes, "N,m/s^2,mm/s").is_some());
 
-        assert!(upper.open_acquisition_window(&lower, &snapshot, &[], false));
+        assert!(upper.open_acquisition_window(&lower, &snapshot, &[], false).is_some());
         let handle = Arc::clone(&upper.detached[0]);
         snapshot.session.ai_channels[1].engineering_unit = "V".into();
         let mut window = handle.lock().unwrap();
@@ -11533,19 +11773,32 @@ pub(crate) mod tests {
         snapshot.workspace_lower.push(6);
         let mut upper = PlotPanelState::new("test-upper", "上图", TraceKind::Time);
         let mut lower = PlotPanelState::new("test-lower", "下图", TraceKind::Psd);
-        assert!(!upper.open_acquisition_window(&lower, &Snapshot::default(), &[], false));
+        assert!(upper.open_acquisition_window(&lower, &Snapshot::default(), &[], false).is_none());
         upper.capture_plot_overlay(&snapshot, PlotSlot::Upper, &[], false, &mut None);
         lower.capture_plot_overlay(&snapshot, PlotSlot::Lower, &[], false, &mut None);
         assert!(!upper.overlays.is_empty());
         assert!(!lower.overlays.is_empty());
-        assert!(upper.open_acquisition_window(&lower, &snapshot, &[], false));
+        let viewport = upper.open_acquisition_window(&lower, &snapshot, &[], false).unwrap();
         let handle = upper.detached[0].clone();
-        handle.lock().unwrap().panel.toggle_data_tips(true);
-        assert!(upper.open_acquisition_window(&lower, &snapshot, &[], false));
+        let zoom = [Some([0.25, 1.75]), Some([-0.5, 3.5])];
+        {
+            let mut window = handle.lock().unwrap();
+            window.panel.toggle_data_tips(true);
+            window.panel.change_view(zoom);
+            window.panel.annotations.push(Annotation {
+                name: "Saved annotation".into(), x: 1., y: 1., curve_key: Some("ws#1".into()),
+                ..Default::default()
+            });
+        }
+        assert_eq!(upper.open_acquisition_window(&lower, &snapshot, &[], false), Some(viewport));
         assert_eq!(upper.detached.len(), 1);
         assert!(Arc::ptr_eq(&handle, &upper.detached[0]));
         let mut detached = handle.lock().unwrap();
         let DetachedPlot { panel, lower: detached_lower, snapshot, visible_channels, status, .. } = &mut *detached;
+        assert_eq!(panel.ranges(), zoom);
+        assert_eq!(panel.history.previous, [[None; 2]]);
+        assert!(upper.annotations.is_empty());
+        assert_eq!(upper.ranges(), [None; 2]);
         assert!(panel.data_tips_active());
         assert!(detached_lower.as_ref().unwrap().data_tips_active());
         assert!(panel.overlays.is_empty());
@@ -11565,6 +11818,7 @@ pub(crate) mod tests {
         for label in ["数据标注", "清除标注", "自动范围", "Top - y(t) / real", "Bottom - PSD / rms^2"] {
             assert!(shape_label(&output.shapes, label).is_some(), "{label}");
         }
+        assert!(shape_label(&output.shapes, "Saved annotation").is_some());
         for label in ["导出 CSV", "标 A", "捕获叠加", "曲线样式"] {
             assert!(shape_label(&output.shapes, label).is_none(), "{label}");
         }
@@ -11842,7 +12096,7 @@ pub(crate) mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     render_annotations(
                         ui, panel, &snapshot, true, &series.0, &transform,
-                        XAxisUnit::Native, [false, false], palette, None, None, None,
+                        XAxisUnit::Native, [false, false], palette, None, None, None, None, None,
                     );
                 });
             });

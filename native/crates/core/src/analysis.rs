@@ -6,6 +6,10 @@ use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "recording_psd.rs"]
+mod recording_psd;
+pub use recording_psd::{scan_recording_psd, RecordingPsd};
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SpectralMethod { Periodogram, Welch, MatlabTfestimate, Workbench }
@@ -78,6 +82,11 @@ impl Default for AnalysisOptions {
     }
 }
 impl AnalysisOptions {
+    pub fn uses_full_recording(&self) -> bool {
+        self.time_window_seconds.map_or(self.sample_start == 0 && self.sample_end.is_none(),
+            |seconds| seconds == [None; 2])
+    }
+
     pub fn workbench_defaults() -> Self {
         Self {
             method: SpectralMethod::Workbench,
@@ -185,9 +194,20 @@ pub struct AnalysisResult {
     pub frequencies: Vec<f64>,
     pub rbw_hz: f64,
     pub channels: Vec<AnalysisChannel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_psd: Option<RecordingPsd>,
 }
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Relaxed) { Err(Error::Invalid("Analysis cancelled".into())) } else { Ok(()) }
+}
+
+fn spectral_settings(options: &AnalysisOptions) -> (Window, f64, bool) {
+    match options.method {
+        SpectralMethod::Workbench => (Window::HannPeriodic, 0., true),
+        SpectralMethod::MatlabTfestimate => (Window::HannSymmetric, options.overlap_percent, false),
+        SpectralMethod::Periodogram => (options.window.dsp(), 0., options.detrend),
+        SpectralMethod::Welch => (options.window.dsp(), options.overlap_percent, options.detrend),
+    }
 }
 
 fn filtered_channel(
@@ -258,12 +278,7 @@ pub fn analyze_cancellable(
     }
     let count = signals[0].1.len();
     let block = if options.method == SpectralMethod::Periodogram { count } else { options.block_size.min(count) };
-    let (window, overlap, detrend) = match options.method {
-        SpectralMethod::Workbench => (Window::HannPeriodic, 0., true),
-        SpectralMethod::MatlabTfestimate => (Window::HannSymmetric, options.overlap_percent, false),
-        SpectralMethod::Periodogram => (options.window.dsp(), 0., options.detrend),
-        SpectralMethod::Welch => (options.window.dsp(), options.overlap_percent, options.detrend),
-    };
+    let (window, overlap, detrend) = spectral_settings(options);
     let reference = &signals[options.reference_channel].1;
     let conversion_highpass = options.conversion_highpass_hz();
     let mut channels = vec![];
@@ -328,10 +343,16 @@ pub fn analyze_cancellable(
         time_axis: (0..count).map(|i| origin+(offset+i)as f64/dataset.sample_rate).collect(),
         fft_frequencies: dsp::frequencies(count, dataset.sample_rate),
         frequencies: dsp::frequencies(block, dataset.sample_rate), rbw_hz: dataset.sample_rate / block as f64,
-        channels,
+        channels, recording_psd: None,
     })
 }
 impl AnalysisResult {
+    pub fn psd_density(&self, channel: usize) -> Option<&[f64]> {
+        self.recording_psd.as_ref().and_then(|psd| psd.density.get(channel))
+            .or_else(|| self.channels.get(channel).map(|values| &values.psd))
+            .map(Vec::as_slice)
+    }
+
     pub fn curve(&self, channel: usize, kind: TraceKind, display: &PowerDisplay) -> Result<RealCurve> {
         self.curve_scaled(channel, kind, display, 1.)
     }
@@ -357,7 +378,10 @@ impl AnalysisResult {
             TraceKind::Fft => complex_curve(&self.fft_frequencies, &values.fft),
             TraceKind::Psd | TraceKind::Autospectrum => {
                 let mut config = display.clone();
-                config.rbw_hz = self.rbw_hz;
+                let recording = self.recording_psd.as_ref().filter(|_| kind == TraceKind::Psd);
+                let frequencies = recording.map_or(&self.frequencies, |psd| &psd.frequencies);
+                let density = recording.map_or(&values.psd, |psd| &psd.density[channel]);
+                config.rbw_hz = recording.map_or(self.rbw_hz, |psd| psd.rbw_hz);
                 if kind == TraceKind::Psd {
                     config.mode = match config.mode {
                         ValueMode::Db => ValueMode::DbPerSqrtHz,
@@ -365,9 +389,9 @@ impl AnalysisResult {
                         ValueMode::Power => ValueMode::PowerPerHz, mode => mode,
                     };
                 }
-                RealCurve { x: self.frequencies.clone(),
-                    y: traces::power_display(&self.frequencies,
-                        &values.psd.iter().map(|v| v * self.rbw_hz * gain).collect::<Vec<_>>(), &config) }
+                RealCurve { x: frequencies.clone(),
+                    y: traces::power_display(frequencies,
+                        &density.iter().map(|v| v * config.rbw_hz * gain).collect::<Vec<_>>(), &config) }
             }
             TraceKind::CrossSpectrum => complex_curve(&self.frequencies, &values.cross_psd),
             TraceKind::Frf => complex_curve(&self.frequencies, &values.frf),
@@ -381,7 +405,17 @@ impl AnalysisResult {
                 let axis: Vec<_> = (0..values.impulse_response.len()).map(|i| i as f64 / self.sample_rate).collect();
                 real_curve(&axis, &values.impulse_response)
             }
-            TraceKind::Cumulative => scale_real_curve(&values.cumulative),
+            TraceKind::Cumulative => {
+                let cumulative = self.recording_psd.as_ref().map(|psd| {
+                    let (frequencies, power): (Vec<_>, Vec<_>) = psd.frequencies.iter().copied()
+                        .zip(psd.density[channel].iter().copied())
+                        .filter(|(frequency, power)| self.options.method != SpectralMethod::Workbench
+                            || (*frequency > 0. && power.is_finite() && *power > 0.))
+                        .unzip();
+                    ground::cumulative(&frequencies, &power)
+                });
+                scale_real_curve(cumulative.as_ref().unwrap_or(&values.cumulative))
+            }
             TraceKind::ThirdOctave => scale_real_curve(&values.third_octave),
             TraceKind::DynamicStiffness => values.dynamic_stiffness.clone(),
             TraceKind::Xy=>return Err(Error::Invalid("普通 XY 曲线由表格导入，不由时域频谱计算生成".into())),

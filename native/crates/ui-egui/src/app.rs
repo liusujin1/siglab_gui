@@ -203,6 +203,7 @@ pub struct VnaEguiApp {
     // Offline processing draft
     analysis_opts: AnalysisOptions,
     time_window_edit: TimeWindowEdit,
+    recording_plot: Option<crate::recording_plot::RecordingPlot>,
     workspace_analysis_opts: AnalysisOptions,
     workspace_time_window_edit: TimeWindowEdit,
     analysis_redraw: Option<AnalysisRedraw>,
@@ -338,6 +339,7 @@ impl VnaEguiApp {
             analysis_proc_open: true,
             show_analysis_advanced: false,
             time_window_edit: TimeWindowEdit::default(),
+            recording_plot: None,
             workspace_analysis_opts: AnalysisOptions::workbench_defaults(),
             workspace_time_window_edit: TimeWindowEdit::default(),
             show_readme_panel: false,
@@ -567,6 +569,9 @@ impl VnaEguiApp {
         let restored_project = self.snapshot.project_display.as_ref().is_some_and(|display| {
             !self.project_display.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, display))
         });
+        if new_source || switched_source || restored_project {
+            self.recording_plot = None;
+        }
         if restored_project {
             self.analysis_redraw = None;
         } else if self.product == Product::Analysis && !Arc::ptr_eq(&previous_workspace, &self.snapshot.workspace)
@@ -654,6 +659,14 @@ impl VnaEguiApp {
                         panel.analysis_channels = surviving_panel_keys[slot].clone().map(Arc::<[AnalysisChannelKey]>::from);
                     }
                 }
+            }
+            if !had_vna_datasets && switched_source && !self.analysis_hold_plots
+                && self.snapshot.datasets.iter().any(|entry| {
+                    Some(entry.id) == self.snapshot.active_dataset && entry.uses_streamed_psd(&self.analysis_opts)
+                })
+            {
+                self.analysis_selection.restore(None);
+                self.set_plotted_analysis_channels(None);
             }
         }
         for ((slot, panel), previous) in PlotSlot::ALL.into_iter()
@@ -750,6 +763,11 @@ impl VnaEguiApp {
         }
         if self.product == Product::Analysis {
             self.modal_state.sync_from_snapshot(&self.snapshot);
+            if (new_source || switched_source) && !restored_project
+                && [&self.upper, &self.lower, &self.third].iter().any(|panel| !panel.cleared)
+            {
+                self.configure_recording_plot(true);
+            }
         }
     }
 
@@ -1530,7 +1548,9 @@ impl VnaEguiApp {
                             }
                             ui.separator();
                             if ui.button("打开当前图像").clicked() {
-                                if !self.upper.open_acquisition_window(&self.lower, &self.snapshot, &visible, self.dark) {
+                                if let Some(viewport) = self.upper.open_acquisition_window(&self.lower, &self.snapshot, &visible, self.dark) {
+                                    ui.ctx().request_repaint_of(viewport);
+                                } else {
                                     self.status_toast = Some("当前没有可显示的曲线".into());
                                 }
                                 ui.close_menu();
@@ -2787,6 +2807,25 @@ impl VnaEguiApp {
 
     fn export_active_analysis_plot(&mut self) {
         use plot::AnalysisPlotTarget::{Detached, Panel};
+        if let Some(Detached(viewport)) = self.analysis_plot_mode.target() {
+            if let Some(source) = [&self.upper, &self.lower, &self.third].into_iter()
+                .find_map(|panel| panel.detached_recording_source(viewport))
+            {
+                self.export_full_recording(&source);
+                return;
+            }
+        }
+        if let Some(slot) = self.full_recording_slot() {
+            let panel = match slot { PlotSlot::Upper => &self.upper, PlotSlot::Lower => &self.lower, PlotSlot::Third => &self.third };
+            if matches!(self.analysis_plot_mode.target(), Some(Panel(id)) if id == panel.id)
+                || (self.analysis_plot_mode.target().is_none() && self.active_plot_slot() == slot)
+            {
+                if let Some(plot) = &self.recording_plot {
+                    self.export_full_recording(plot.path());
+                    return;
+                }
+            }
+        }
         if let Some(target) = self.analysis_plot_mode.target() {
             for (slot, panel) in PlotSlot::ALL.into_iter().zip([&mut self.upper, &mut self.lower, &mut self.third]) {
                 match target {
@@ -2806,6 +2845,14 @@ impl VnaEguiApp {
         }
         self.upper.export_analysis_csv(&self.snapshot, PlotSlot::Upper, &self.visible_channels,
             self.dark, &mut self.status_toast);
+    }
+
+    fn export_full_recording(&self, source: &std::path::Path) {
+        if let Some(target) = dialogs::save_file("导出完整原始记录（所有通道）",
+            "recording.csv", "csv", dialogs::CSV_FILTERS)
+        {
+            self.runtime.request(Request::ExportRecording { source: source.to_path_buf(), target });
+        }
     }
 
     fn default_analysis_channels(&self, rows: &[analysis_series::Row]) -> Vec<AnalysisChannelKey> {
@@ -2850,7 +2897,50 @@ impl VnaEguiApp {
         }
     }
 
+    fn configure_recording_plot(&mut self, schedule_psd: bool) {
+        let dataset_id = match self.analysis_selection.keys.as_deref() {
+            Some([first, rest @ ..]) if rest.iter().all(|key| key.dataset == first.dataset) => Some(first.dataset),
+            Some(_) => None,
+            None => self.snapshot.active_dataset,
+        };
+        let source = self.snapshot.datasets.iter().find(|entry| {
+            !self.analysis_hold_plots && Some(entry.id) == dataset_id
+                && entry.uses_streamed_psd(&self.analysis_opts)
+        });
+        let Some(entry) = source else { self.recording_plot = None; return; };
+        let channels: Vec<_> = entry.dataset.channel_names.iter().enumerate().filter(|(index, name)| {
+            self.analysis_selection.keys.as_ref().map_or_else(
+                || self.channel_visible(*index, name),
+                |keys| keys.iter().any(|key| key.channel == **name),
+            )
+        }).map(|(_, name)| name.clone()).collect();
+        if channels.is_empty() {
+            self.recording_plot = None;
+            return;
+        }
+        let samples = entry.dataset.metadata.get("total_samples").and_then(serde_json::Value::as_u64);
+        if !self.recording_plot.as_ref().is_some_and(|plot| plot.matches(&entry.source, entry.id, &channels, samples)) {
+            self.recording_plot = Some(crate::recording_plot::RecordingPlot::new(
+                entry.source.clone(), entry.id, channels,
+            ));
+        }
+        if schedule_psd && self.analysis_redraw.is_none() && entry.needs_streamed_psd(&self.analysis_opts) {
+            self.analysis_redraw = Some(AnalysisRedraw::AfterEdit(Instant::now()));
+        }
+    }
+
+    fn full_recording_slot(&self) -> Option<PlotSlot> {
+        self.recording_plot.as_ref()?;
+        PlotSlot::ALL.into_iter().zip([&self.upper, &self.lower, &self.third])
+            .take(if self.single_plot { 1 } else { 3 })
+            .find_map(|(slot, panel)| {
+                (panel.trace == TraceKind::Time && !panel.channel_plane()
+                    && self.snapshot.plot_log(slot).is_none()).then_some(slot)
+            })
+    }
+
     fn plot_current_analysis(&mut self) {
+        self.configure_recording_plot(false);
         match self.analysis_selection.keys.as_deref() {
             Some([]) => self.status_toast = Some("No channels selected".into()),
             Some(_) => self.analysis_redraw = Some(AnalysisRedraw::Immediate),
@@ -2874,6 +2964,7 @@ impl VnaEguiApp {
 
     fn clear_analysis_plots(&mut self) {
         self.analysis_redraw = None;
+        self.recording_plot = None;
         for panel in [&mut self.upper, &mut self.lower, &mut self.third] {
             panel.clear_curves();
         }
@@ -2883,6 +2974,7 @@ impl VnaEguiApp {
 
     fn plot_selected_analysis_channels(&mut self) {
         let Some(keys) = self.analysis_selection.keys.clone().filter(|keys| !keys.is_empty()) else { return; };
+        self.configure_recording_plot(true);
         self.main_analysis_status = Some(format!("Plotted {} selected channel(s)", keys.len()));
         self.status_toast = None;
         let pairing = keys.len() == 2;
@@ -2979,6 +3071,10 @@ impl VnaEguiApp {
         if self.closing || self.snapshot.busy || self.snapshot.running { return; }
         if matches!(redraw, AnalysisRedraw::AfterEdit(due) if now < due || dragging) { return; }
         self.analysis_redraw = None;
+        if self.recording_plot.is_some() || self.analysis_opts.time_window_seconds == Some([None, None]) {
+            self.configure_recording_plot(false);
+        }
+        let draft = self.analysis_opts.clone();
         if let Some(keys) = &self.analysis_selection.keys {
             let Some(reference) = self.snapshot.dataset.as_deref().filter(|dataset| !dataset.values.is_empty())
                 .or_else(|| self.snapshot.datasets.iter().find(|entry| {
@@ -2994,9 +3090,9 @@ impl VnaEguiApp {
                 !entry.dataset.values.is_empty() && keys.iter().any(|key| key.dataset == entry.id)
             }).filter_map(|entry| {
                 let options = analysis_view::options_for_selected_source(
-                    &self.analysis_opts, reference, entry, Some(entry.id) == self.snapshot.active_dataset,
+                    &draft, reference, entry, Some(entry.id) == self.snapshot.active_dataset,
                 );
-                (options != entry.options).then_some((entry.id, options))
+                (options != entry.options || entry.needs_streamed_psd(&options)).then_some((entry.id, options))
             }).collect::<Vec<_>>();
             if jobs.is_empty() {
                 if matches!(redraw, AnalysisRedraw::Immediate) {
@@ -3010,15 +3106,19 @@ impl VnaEguiApp {
             return;
         }
         let Some(current) = &self.snapshot.analysis else { return; };
-        if matches!(redraw, AnalysisRedraw::AfterEdit(_)) && current.options == self.analysis_opts { return; }
+        let needs_recording_psd = self.snapshot.datasets.iter().any(|entry| {
+            Some(entry.id) == self.snapshot.active_dataset && entry.needs_streamed_psd(&draft)
+        });
+        if matches!(redraw, AnalysisRedraw::AfterEdit(_)) && current.options == draft && !needs_recording_psd {
+            return;
+        }
         self.foundation_state.request_redraw();
         for panel in [&mut self.upper, &mut self.lower, &mut self.third] {
             panel.cleared = false;
         }
-        let options = self.analysis_opts.clone();
+        let options = draft;
         if let Some(id) = self.snapshot.active_dataset.filter(|_| {
-            options.time_window_seconds.is_some()
-                && self.snapshot.dataset.as_ref().is_some_and(|data| data.metadata.contains_key("recording_source"))
+            self.snapshot.dataset.as_ref().is_some_and(|data| data.metadata.contains_key("recording_source"))
         }) {
             self.runtime.request(Request::AnalyzeSelection { jobs: vec![(id, options)] });
         } else {
@@ -3115,8 +3215,9 @@ impl VnaEguiApp {
             panel.sync_usb_display_range(usb_range, &self.snapshot.channels, visible);
         }
         let count = if self.single_plot { 1 } else if self.product == Product::Analysis { 3 } else { 2 };
+        let recording_slot = self.full_recording_slot();
         let mut panels = [&mut self.upper, &mut self.lower, &mut self.third];
-        let empty_stack = self.product == Product::Analysis && panels.iter_mut().take(count)
+        let empty_stack = self.product == Product::Analysis && recording_slot.is_none() && panels.iter_mut().take(count)
             .zip(PlotSlot::ALL).all(|(panel, slot)| panel.can_use_empty_axes(snapshot, slot, visible, p.dark));
         let mut links = [None; 3];
         if self.link_x_axes {
@@ -3204,6 +3305,10 @@ impl VnaEguiApp {
                         plot::render_plot_panel_with_axis_strip(ui, panel, snapshot, slot,
                             visible, p, slot_height, links[index], &mut self.status_toast)
                     }
+                } else if Some(slot) == recording_slot {
+                    let collapse = collapsible_analysis.then_some((&mut self.analysis_plot_open[index], can_collapse));
+                    plot::render_recording_analysis_panel(ui, panel, snapshot, slot, visible, p, slot_height,
+                        &mut self.status_toast, collapse, links[index], self.recording_plot.as_mut().unwrap())
                 } else if collapsible_analysis {
                     plot::render_plot_panel_analysis_collapsible(
                         ui, panel, &self.snapshot, slot, visible, p, slot_height, links[index],
@@ -3254,6 +3359,13 @@ impl VnaEguiApp {
                 .show(ui, |ui| render(ui, minimum_plot_height));
         } else {
             render(ui, height);
+        }
+        if let Some(error) = self.recording_plot.as_ref().and_then(|plot| plot.opening_error()) {
+            self.status_toast = Some(format!("读取完整记录失败，显示已载入区间：{error}"));
+            self.recording_plot = None;
+            ui.ctx().request_repaint();
+        } else if self.recording_plot.as_mut().is_some_and(|plot| plot.take_export()) {
+            if let Some(source) = &self.recording_plot { self.export_full_recording(source.path()); }
         }
         if let Some(slot) = drop_slot {
             if let Some((keys, label)) = self.dragging_analysis_channels.take() {
@@ -5539,6 +5651,209 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn selecting_analysis_data_draws_the_full_recording_without_the_plot_button() {
+        use crate::recording_raster::tests::{RecordingFixture, START_NS};
+        use vna_formats::recording::RecordingTime;
+        let fixture = RecordingFixture::new(&std::env::temp_dir(), &[1_000_000, 4096], 2);
+        fixture.write(1, 2048, 0, 9.);
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let mut app = VnaEguiApp::new_with_context(&ctx, Options {
+            product: Product::Analysis, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+            report: None, window_size: Some((960, 600)),
+        }, Instant::now());
+        app.load_user_paths(vec![fixture.dir.clone()]);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            app.sync_snapshot();
+            if !app.snapshot.busy && app.snapshot.active_dataset.is_some() { break; }
+            assert!(Instant::now() < deadline, "{}: {:?}", app.snapshot.status, app.snapshot.error);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.recording_plot.is_some(), "import should start the full recording");
+        assert_eq!(app.full_recording_slot(), Some(PlotSlot::Upper));
+        let time = std::cell::Cell::new(0.);
+        let run = |app: &mut VnaEguiApp, events| {
+            time.set(time.get() + 0.08);
+            ctx.run(egui::RawInput {
+                events,
+                time: Some(time.get()),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.))),
+                ..Default::default()
+            }, |ctx| {
+                app.render_inspector(ctx, Palette::of(false));
+                app.submit_analysis_redraw(Instant::now(), false);
+                egui::CentralPanel::default().show(ctx, |ui| app.render_main_plots(ui, Palette::of(false)));
+                app.upper.render_detached(ctx, PlotSlot::Upper, Palette::of(false), &mut app.status_toast);
+            })
+        };
+        run(&mut app, vec![]);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            app.sync_snapshot();
+            if let Some(psd) = app.snapshot.analysis.as_ref().filter(|_| !app.snapshot.busy)
+                .and_then(|result| result.recording_psd.as_ref())
+            {
+                assert_eq!(psd.sample_count, 1_004_096);
+                assert!(psd.density[0].iter().any(|power| *power > 0.));
+                assert!(psd.density[1].iter().all(|power| *power == 0.));
+                break;
+            }
+            assert!(Instant::now() < deadline, "{}: {:?}", app.snapshot.status, app.snapshot.error);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.recording_plot.is_some());
+        app.clear_analysis_plots();
+        app.sync_snapshot();
+        assert!(app.recording_plot.is_none(), "a snapshot must not undo clearing the plot");
+        let row = analysis_series::rows(&app.snapshot.datasets).remove(0);
+        let first = run(&mut app, vec![]);
+        let position = first.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == row.label =>
+                Some(text.pos + text.galley.size() / 2.),
+            _ => None,
+        }).expect("first recording channel in the data list");
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: position, pressed, button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(&mut app, vec![egui::Event::PointerMoved(position), pointer(true)]);
+        run(&mut app, vec![pointer(false)]);
+        assert_eq!(app.analysis_selection.keys.as_deref(), Some(std::slice::from_ref(&row.key)));
+        assert!(app.recording_plot.as_ref().is_some_and(|plot| plot.matches(
+            &fixture.dir, row.key.dataset, &fixture.channels[..1], Some(1_004_096),
+        )));
+        assert_eq!(app.full_recording_slot(), Some(PlotSlot::Upper));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (overview, center, window_button) = loop {
+            let output = run(&mut app, vec![]);
+            if let Some((texture, center)) = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                    let rect = mesh.calc_bounds().intersect(shape.clip_rect);
+                    Some((mesh.texture_id, egui::pos2(rect.center().x, rect.bottom() - rect.height() * 0.12)))
+                }
+                _ => None,
+            }) {
+                let button = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == "图窗" && text.pos.y < center.y =>
+                        Some(text.pos + text.galley.size() / 2.),
+                    _ => None,
+                }).expect("normal detach button");
+                break (texture, center, button);
+            }
+            assert!(Instant::now() < deadline, "full recording texture was never rendered");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        run(&mut app, vec![egui::Event::PointerMoved(center)]);
+        let zoom = run(&mut app, vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0., 2.), modifiers: egui::Modifiers::NONE,
+        }]);
+        let mut reused_overview = false;
+        for shape in &zoom.shapes {
+            if let egui::Shape::Mesh(mesh) = &shape.shape {
+                if mesh.texture_id == overview {
+                    reused_overview = true;
+                    assert!(shape.clip_rect.expand(0.01).contains_rect(mesh.calc_bounds()));
+                    assert!(mesh.vertices.iter().any(|vertex| vertex.uv.x > 0. && vertex.uv.x < 1.));
+                }
+            }
+        }
+        assert!(reused_overview);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let output = run(&mut app, vec![]);
+            if output.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) =>
+                    mesh.texture_id != overview && mesh.texture_id != egui::TextureId::default(),
+                _ => false,
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "zoom did not render a raw-data detail texture");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for pressed in [true, false] {
+            run(&mut app, vec![egui::Event::PointerButton {
+                pos: center, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            run(&mut app, vec![]);
+            if app.upper.cursor.is_some() { break; }
+            assert!(Instant::now() < deadline, "click did not read the raw sample");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let [left, right] = app.upper.ranges()[0].unwrap();
+        assert!(!app.upper.history.previous.is_empty());
+        assert!(left > 0.);
+        let click = |app: &mut VnaEguiApp, pos, button| {
+            run(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                run(app, vec![egui::Event::PointerButton {
+                    pos, pressed, button, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        };
+        let annotation_point = center + egui::vec2(55., -4.);
+        click(&mut app, annotation_point, egui::PointerButton::Secondary);
+        let menu = run(&mut app, vec![]);
+        let data_tip = menu.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "数据标注" =>
+                Some(text.pos + text.galley.size() / 2.),
+            _ => None,
+        }).expect("shared data tip menu");
+        click(&mut app, data_tip, egui::PointerButton::Primary);
+        assert!(app.upper.data_tips_active());
+        click(&mut app, annotation_point, egui::PointerButton::Primary);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            run(&mut app, vec![]);
+            if let Some(annotation) = app.upper.annotations.first() {
+                assert_eq!(annotation.recording_time,
+                    Some(RecordingTime::Estimated(START_NS + (annotation.x * 1e9).round() as u64)));
+                break;
+            }
+            assert!(Instant::now() < deadline, "raw sample annotation was not created");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for (name, x) in [("Inside zoom", (left + right) / 2.), ("Before zoom", 0.)] {
+            app.upper.annotations.push(vna_formats::project::Annotation {
+                name: name.into(), x, y: 0., ..Default::default()
+            });
+        }
+        for pressed in [true, false] {
+            run(&mut app, vec![egui::Event::PointerMoved(window_button), egui::Event::PointerButton {
+                pos: window_button, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        for size in [egui::vec2(900., 560.), egui::vec2(700., 430.)] {
+            let output = run(&mut app, vec![]);
+            let (id, viewport) = output.viewport_output.iter().find(|(id, window)| {
+                window.viewport_ui_cb.is_some() && app.upper.detached_recording_source(**id).is_some()
+            }).expect("recording uses the ordinary deferred viewport");
+            assert_eq!(viewport.builder.inner_size, Some(egui::vec2(900., 560.)));
+            let mut raw = egui::RawInput {
+                viewport_id: *id,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            raw.viewports.insert(*id, egui::ViewportInfo { parent: Some(egui::ViewportId::ROOT), ..Default::default() });
+            let output = ctx.run(raw, |ctx| viewport.viewport_ui_cb.as_ref().unwrap()(ctx));
+            let has_label = |label| output.shapes.iter().any(|shape|
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == label));
+            assert!(has_label("Inside zoom"));
+            assert!(!has_label("Before zoom"));
+            assert!(output.shapes.iter().any(|shape|
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text.contains("记录时间（估算）"))));
+        }
+        app.analysis_opts.time_window_seconds = Some([Some(1.), Some(2.)]);
+        app.plot_current_analysis();
+        assert!(app.recording_plot.is_none());
+    }
+
+    #[test]
     fn analysis_processing_extensions_stay_off_the_main_panel() {
         let ctx = egui::Context::default();
         let startup = Options {
@@ -7272,6 +7587,11 @@ impl VnaEguiApp {
         self.upper.render_detached(ctx, PlotSlot::Upper, p, &mut self.status_toast);
         self.lower.render_detached(ctx, PlotSlot::Lower, p, &mut self.status_toast);
         self.third.render_detached(ctx, PlotSlot::Third, p, &mut self.status_toast);
+        if let Some(source) = [&self.upper, &self.lower, &self.third].into_iter()
+            .find_map(PlotPanelState::take_detached_recording_export)
+        {
+            self.export_full_recording(&source);
+        }
         self.workspace_state.render_detached(ctx, p, &mut self.status_toast);
         if let Some(trace) = &mut self.trace_state {
             trace.render_detached(ctx, p, &mut self.status_toast);

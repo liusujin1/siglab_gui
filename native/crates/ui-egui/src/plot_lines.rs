@@ -273,10 +273,24 @@ mod tests {
 
 fn cover_segment(
     mask: &mut [bool],
+    size: [usize; 2],
+    a: [f64; 2],
+    b: [f64; 2],
+    radius: f64,
+) {
+    let height = size[1];
+    covered_columns(size, a, b, radius, |column, top, bottom| {
+        let offset = column * height;
+        mask[offset + top..offset + bottom].fill(true);
+    });
+}
+
+pub(crate) fn covered_columns(
     [width, height]: [usize; 2],
     mut a: [f64; 2],
     mut b: [f64; 2],
     radius: f64,
+    mut cover: impl FnMut(usize, usize, usize),
 ) {
     if !a.iter().chain(&b).all(|value| value.is_finite()) {
         return;
@@ -291,10 +305,12 @@ fn cover_segment(
     let end = ((b[0] + radius).floor() + 1.).clamp(0., width as f64) as usize;
     let dx = b[0] - a[0];
     for column in first..end {
-        let [y0, y1] = if dx == 0. {
+        let left = column as f64 - radius;
+        let right = column as f64 + 1. + radius;
+        let [y0, y1] = if dx == 0. || (a[0] >= left && b[0] <= right) {
             [a[1], b[1]]
         } else {
-            [column as f64 - radius, column as f64 + 1. + radius].map(|x| {
+            [left, right].map(|x| {
                 let fraction = ((x - a[0]) / dx).clamp(0., 1.);
                 a[1] * (1. - fraction) + b[1] * fraction
             })
@@ -302,8 +318,7 @@ fn cover_segment(
         let top = (y0.min(y1) - radius).floor().max(0.) as usize;
         let bottom = ((y0.max(y1) + radius).floor() + 1.).clamp(0., height as f64) as usize;
         if top < bottom {
-            let offset = column * height;
-            mask[offset + top..offset + bottom].fill(true);
+            cover(column, top, bottom);
         }
     }
 }
