@@ -3796,8 +3796,8 @@ fn reanalyze_selection(
             entry.frame = frame;
             entry.measurement = measurement;
             entry.options = options;
+            return Ok(());
         }
-        return Ok(());
     }
     let result = analyze_offline(&entry.dataset, &options, state, cancel)?;
     entry.options = result.options.clone();
