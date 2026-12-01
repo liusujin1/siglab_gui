@@ -2031,17 +2031,20 @@ mod tests {
         assert_eq!(subplots.2, "Subplots");
         assert_eq!(subplots.0.len(), 2);
         assert!(subplots.0[0].y.iter().all(|&y| (1. ..=2.).contains(&y)));
-        assert!(subplots.0[1].y.iter().all(|&y| (0. ..=1.).contains(&y)));
+        assert!(subplots.0[1].y.iter().filter(|y| y.is_finite()).all(|&y| (0. ..=1.).contains(&y)));
         let log_view = log_display_snapshot(&remaining, state.log_revision);
         let mut csv = Vec::new();
         state.log_panel.write_csv(&log_view, PlotSlot::Upper, &[], false, &mut csv).unwrap();
         let mut reader = csv::Reader::from_reader(csv.as_slice());
-        for (index, row) in reader.records().enumerate() {
+        let mut valid_pairs: Vec<_> = subplots.0.iter().map(|curve| {
+            curve.x.iter().copied().zip(curve.y.iter().copied()).filter(|(x, y)| x.is_finite() && y.is_finite())
+        }).collect();
+        for row in reader.records() {
             let row = row.unwrap();
-            for (curve_index, curve) in subplots.0.iter().enumerate() {
-                let expected = [curve.x.get(index), curve.y.get(index)];
-                for (offset, value) in expected.into_iter().enumerate() {
-                    assert_eq!(row[2 * curve_index + offset].parse::<f64>().ok(), value.copied());
+            for (curve_index, samples) in valid_pairs.iter_mut().enumerate() {
+                let expected = samples.next();
+                for (offset, value) in [expected.map(|(x, _)| x), expected.map(|(_, y)| y)].into_iter().enumerate() {
+                    assert_eq!(row[2 * curve_index + offset].parse::<f64>().ok(), value);
                 }
             }
         }

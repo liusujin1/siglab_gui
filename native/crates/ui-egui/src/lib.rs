@@ -272,17 +272,15 @@ mod tests {
     }
 
     #[test]
-    fn decimation_preserves_spike_extremes() {
+    fn plot_paths_retain_every_original_sample() {
         let n = 20_000;
         let x: Vec<f64> = (0..n).map(|i| i as f64 / 1000.0).collect();
         let mut y = vec![0.0; n];
         y[7777] = 123.45;
         y[14321] = -98.76;
-        let dec = plot::decimate_preserve_peaks(&x, &y, false, false, 1000);
-        assert!(dec.len() <= 1002);
-        let max_y = dec.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
-        let min_y = dec.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
-        assert!((max_y - 123.45).abs() < 1e-12);
-        assert!((min_y + 98.76).abs() < 1e-12);
+        let paths = plot::draw_segments(&x, &y, [false; 2]);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].len(), n);
+        assert!(paths[0].iter().copied().eq(x.into_iter().zip(y).map(|(x, y)| [x, y])));
     }
 }

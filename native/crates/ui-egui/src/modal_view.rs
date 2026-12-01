@@ -1299,7 +1299,7 @@ fn render_candidate_indicator(
         });
         let points = frf_aggregate::aggregate(curves);
         let (frequency, magnitude): (Vec<_>, Vec<_>) = points.iter().map(|&[x, y]| (x, y)).unzip();
-        let segments = crate::plot::draw_segments(&frequency, &magnitude, [true, false], 3000);
+        let segments = crate::plot::draw_segments(&frequency, &magnitude, [true, false]);
         state.aggregate_frf = Some(AggregateFrfPlot { points, segments, smoothed: None });
     }
     if let Some(aggregate) = state.aggregate_frf.as_mut() {
@@ -1307,7 +1307,7 @@ fn render_candidate_indicator(
             let (frequency, magnitude): (Vec<_>, Vec<_>) = aggregate.points.iter()
                 .map(|&[x, y]| (x, y)).unzip();
             aggregate.smoothed = Some(crate::plot::draw_segments(
-                &frequency, &frf_aggregate::smooth(&magnitude), [true, false], 3000,
+                &frequency, &frf_aggregate::smooth(&magnitude), [true, false],
             ));
         }
     }
@@ -1315,7 +1315,7 @@ fn render_candidate_indicator(
     let fresh = state.visible_candidates(snapshot).filter(|result| !state.candidates_stale && !result.stale);
     let indicator = fresh.map_or_else(Vec::new, |result| {
         let indicator: Vec<_> = result.indicator_db.iter().map(|value| value.unwrap_or(f64::NAN)).collect();
-        crate::plot::draw_segments(&result.frequency_hz, &indicator, [true, false], 3000)
+        crate::plot::draw_segments(&result.frequency_hz, &indicator, [true, false])
     });
     let peaks = merge_frequency_candidates(state.manual_candidates.iter().chain(state.automatic_candidates()).copied(), 48);
     let candidate_points: Vec<_> = peaks.into_iter()
@@ -1395,7 +1395,7 @@ impl ModalViewState {
         }
         let points = current.as_deref().unwrap_or(&self.historical_cmif);
         let (frequency, magnitude): (Vec<_>, Vec<_>) = points.iter().copied().map(|[x, y]| (x, y)).unzip();
-        self.fitted_cmif = crate::plot::draw_segments(&frequency, &magnitude, [true, false], 3000);
+        self.fitted_cmif = crate::plot::draw_segments(&frequency, &magnitude, [true, false]);
         self.fit_stale = result.map_or(!self.historical_cmif.is_empty(), |result| result.is_historical());
     }
 }
@@ -1655,7 +1655,7 @@ fn render_reconstruction_plot(
     let segments = |values: &[Vec<Complex64>]| {
         let y: Vec<_> = res.frequency_hz.iter().zip(values).map(|(&frequency, row)|
             row.get(ch).map_or(f64::NAN, |&value| eval_y(frequency, value))).collect();
-        crate::plot::draw_segments(&res.frequency_hz, &y, [false, !phase_check], 3000)
+        crate::plot::draw_segments(&res.frequency_hz, &y, [false, !phase_check])
     };
     let measured = segments(&res.measured);
     let reconstructed = res.reconstructed.as_ref().map_or_else(Vec::new, |values| segments(values));

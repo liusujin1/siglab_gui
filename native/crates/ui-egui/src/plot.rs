@@ -33,6 +33,8 @@ mod labels;
 mod overlay_paint;
 #[path = "plot_legend.rs"]
 mod legend_placement;
+#[path = "plot_lines.rs"]
+mod plot_lines;
 #[path = "plot_marker.rs"]
 mod marker;
 #[path = "plot_ticks.rs"]
@@ -266,7 +268,7 @@ pub struct PlotPanelState {
     // The stored cursor uses canonical x coordinates, independent of display units and logarithmic axes.
     pub cursor: Option<f64>,
     cursor_sample: Option<(String, usize)>,
-    cursor_y_before_interpolation: Option<f64>,
+    interpolated_cursor_curve: Option<String>,
     // A/B markers stored in displayed linear/physical coordinates (not log10)
     pub marker_a: Option<[f64; 2]>,
     pub marker_b: Option<[f64; 2]>,
@@ -316,7 +318,8 @@ pub struct PlotPanelState {
     foundation_plot: bool,
     cache: Option<(PlotKey, Arc<PlotSeries>)>,
     source_delete_pending_replot: bool,
-    draw_cache: Option<(Arc<PlotSeries>, [bool; 2], usize, DrawPoints)>,
+    draw_cache: Option<(Arc<PlotSeries>, [bool; 2], bool, Arc<DrawPoints>)>,
+    raster_cache: Option<plot_lines::RasterCache>,
     overlay_draw_cache: Option<(OverlayDrawKey, Arc<Vec<Vec<Vec<[f64; 2]>>>>)>,
     series_extents: Option<(Arc<PlotSeries>, [bool; 2], analysis_range::Extent, Vec<[analysis_range::Extent; 2]>)>,
     legend_samples: Option<(Arc<PlotSeries>, [bool; 2], Vec<Vec<[f64; 2]>>)>,
@@ -337,7 +340,6 @@ struct OverlayDrawKey {
     signature: Vec<(String, usize, usize, usize)>,
     axis_unit: XAxisUnit,
     logs: [bool; 2],
-    limit: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -408,7 +410,10 @@ fn render_time_interpolation(ui: &mut egui::Ui, id: egui::Id, grid: PlotGrid) ->
 }
 
 type PlotSeries = (Vec<DisplaySeries>, String, String, Vec<String>);
-type DrawPoints = Arc<Vec<Vec<Vec<[f64; 2]>>>>;
+enum DrawPoints {
+    Vector(Vec<Vec<Vec<[f64; 2]>>>),
+    Raster(Arc<Vec<plot_lines::CurveBounds>>),
+}
 
 #[derive(Clone, PartialEq)]
 struct PlotKey {
@@ -524,7 +529,7 @@ impl PlotPanelState {
             painted_legend: None,
             cursor: None,
             cursor_sample: None,
-            cursor_y_before_interpolation: None,
+            interpolated_cursor_curve: None,
             marker_a: None,
             marker_b: None,
             marker_pick: MarkerPickMode::None,
@@ -572,6 +577,7 @@ impl PlotPanelState {
             cache: None,
             source_delete_pending_replot: false,
             draw_cache: None,
+            raster_cache: None,
             overlay_draw_cache: None,
             series_extents: None,
             legend_samples: None,
@@ -614,7 +620,7 @@ impl PlotPanelState {
     }
 
     pub fn axis_unit(&self) -> XAxisUnit {
-        if self.channel_plane() || traces::is_nyquist(self.trace, self.value_mode) {
+        if self.host_log || self.channel_plane() || traces::is_nyquist(self.trace, self.value_mode) {
             XAxisUnit::Native
         } else {
             self.x_unit.effective(XAxisUnit::choices(self.trace))
@@ -645,6 +651,7 @@ impl PlotPanelState {
 
     fn for_image_export(&self, axis_labels: Option<[String; 2]>) -> Self {
         let mut panel = self.clone();
+        panel.raster_cache = None;
         if let Some(bounds) = self.last_bounds {
             panel.restore_ranges(bounds);
         }
@@ -899,7 +906,7 @@ impl PlotPanelState {
         let unit = self.axis_unit();
         let existing_x = self.cursor.map(|x| unit.display(x));
         let coordinates = if let Some(x) = existing_x {
-            marker::snap_by_x(&curve.x, &curve.y, x).map(|[_, y]| [x, y])
+            marker::snap_by_x(&curve.x, &curve.y, x)
         } else {
             curve.x.first().zip(curve.y.first()).map(|(&x, &y)| [x, y])
         };
@@ -1082,6 +1089,8 @@ impl PlotPanelState {
         self.styles.clear();
         self.removed_curves.clear();
         self.cache = None;
+        self.draw_cache = None;
+        self.raster_cache = None;
         self.reset_curve_view();
     }
 
@@ -1243,16 +1252,20 @@ impl PlotPanelState {
     pub(crate) fn restore_cursor(&mut self, cursor: Option<f64>) {
         self.cursor = cursor;
         self.cursor_sample = None;
-        self.cursor_y_before_interpolation = None;
+        self.interpolated_cursor_curve = None;
     }
 
-    fn cursor_y(&self, series: &[DisplaySeries], canonical_x: f64) -> Option<f64> {
-        self.cursor_y_before_interpolation.or_else(|| {
-            let (key, index) = self.cursor_sample.as_ref()?;
+    fn cursor_y(&self, series: &[DisplaySeries], unit: XAxisUnit, canonical_x: f64) -> Option<f64> {
+        if let Some((key, index)) = &self.cursor_sample {
             let curve = series.iter().find(|curve| curve.key == *key && !self.curve_hidden(curve))?;
-            let x = self.axis_unit().canonical(*curve.x.get(*index)?);
+            let x = unit.canonical(*curve.x.get(*index)?);
             if x != canonical_x { return None; }
-            curve.y.get(*index).copied().filter(|y| y.is_finite())
+            return curve.y.get(*index).copied().filter(|y| y.is_finite());
+        }
+        let key = self.interpolated_cursor_curve.as_deref()?;
+        let curve = series.iter().find(|curve| curve.key == key && !self.curve_hidden(curve))?;
+        curve.x.iter().zip(&curve.y).find_map(|(&x, &y)| {
+            (unit.canonical(x) == canonical_x && y.is_finite()).then_some(y)
         })
     }
 
@@ -1430,8 +1443,9 @@ impl PlotPanelState {
                 grid, log_y, curve_keys: Some(curve_keys), psd_labels,
             });
         }
-        self.cursor_y_before_interpolation = self.cursor.and_then(|x| self.cursor_y(series, x));
-        self.cursor_sample = None;
+        if let Some((key, _)) = self.cursor_sample.take() {
+            self.interpolated_cursor_curve = Some(key);
+        }
         self.annotations.clear();
         self.restore_ranges([None, None]);
         self.held_curves = held;
@@ -1537,15 +1551,28 @@ impl PlotPanelState {
         (accept && !cancel).then_some(grid)
     }
 
-    fn draw_points(&mut self, series: &Arc<PlotSeries>, logs: [bool; 2], limit: usize) -> DrawPoints {
-        if let Some((source, previous_logs, previous_limit, points)) = &self.draw_cache {
-            if Arc::ptr_eq(source, series) && *previous_logs == logs && *previous_limit == limit {
+    fn draw_points(&mut self, series: &Arc<PlotSeries>, logs: [bool; 2]) -> Arc<DrawPoints> {
+        let area_fill = self.show_area_fill && matches!(self.trace, TraceKind::Psd | TraceKind::Autospectrum | TraceKind::Fft)
+            || self.show_area_fill && self.trace == TraceKind::Frf && self.value_mode == ValueMode::Db && !logs[1];
+        let raster = series.0.iter().map(|curve| curve.x.len()).sum::<usize>() > 65_536
+            && !area_fill
+            && !(self.foundation_plot && self.trace == TraceKind::ThirdOctave)
+            && series.0.iter().all(|curve| {
+                self.styles.get(&curve.key).map_or(curve.stroke, |style| style.stroke) == StrokeKind::Solid
+            });
+        if let Some((source, previous_logs, previous_raster, points)) = &self.draw_cache {
+            if Arc::ptr_eq(source, series) && *previous_logs == logs && *previous_raster == raster {
                 return Arc::clone(points);
             }
         }
-        let points = Arc::new(series.0.iter()
-            .map(|item| draw_segments(&item.x, &item.y, logs, limit)).collect());
-        self.draw_cache = Some((Arc::clone(series), logs, limit, Arc::clone(&points)));
+        let points = Arc::new(if raster {
+            DrawPoints::Raster(Arc::new(series.0.iter()
+                .map(|curve| plot_lines::CurveBounds::new(&curve.x, &curve.y, logs)).collect()))
+        } else {
+            self.raster_cache = None;
+            DrawPoints::Vector(series.0.iter().map(|curve| draw_segments(&curve.x, &curve.y, logs)).collect())
+        });
+        self.draw_cache = Some((Arc::clone(series), logs, raster, Arc::clone(&points)));
         points
     }
 
@@ -1800,87 +1827,19 @@ pub fn format_eng(v: f64) -> String {
     }
 }
 
-/// Select the extrema of each bucket while preserving sample order.
-pub fn decimate_preserve_peaks(x: &[f64], y: &[f64], log_x: bool, log_y: bool, max_points: usize) -> Vec<[f64; 2]> {
-    let n = x.len().min(y.len());
-    let mut valid: Vec<[f64; 2]> = Vec::with_capacity(n.min(max_points + 8));
-    let transform = |xv: f64, yv: f64| -> Option<[f64; 2]> {
-        if !xv.is_finite() || !yv.is_finite() {
-            return None;
-        }
-        let tx = if log_x {
-            if xv > 0.0 { xv.log10() } else { return None }
-        } else {
-            xv
-        };
-        let ty = if log_y {
-            if yv > 0.0 { yv.log10() } else { return None }
-        } else {
-            yv
-        };
-        Some([tx, ty])
-    };
-
-    if n <= max_points {
-        for i in 0..n {
-            if let Some(pt) = transform(x[i], y[i]) {
-                valid.push(pt);
-            }
-        }
-        return valid;
-    }
-
-    let buckets = (max_points / 2).max(1);
-    for b in 0..buckets {
-        let start = b * n / buckets;
-        let end = (b + 1) * n / buckets;
-        if start >= end {
-            continue;
-        }
-        let mut min_pt: Option<(usize, [f64; 2])> = None;
-        let mut max_pt: Option<(usize, [f64; 2])> = None;
-        for i in start..end {
-            if let Some(pt) = transform(x[i], y[i]) {
-                if min_pt.map_or(true, |(_, m)| pt[1] < m[1]) {
-                    min_pt = Some((i, pt));
-                }
-                if max_pt.map_or(true, |(_, m)| pt[1] > m[1]) {
-                    max_pt = Some((i, pt));
-                }
-            }
-        }
-        match (min_pt, max_pt) {
-            (Some((i1, p1)), Some((i2, p2))) if i1 != i2 => {
-                if i1 < i2 {
-                    valid.push(p1);
-                    valid.push(p2);
-                } else {
-                    valid.push(p2);
-                    valid.push(p1);
-                }
-            }
-            (Some((_, p1)), _) => valid.push(p1),
-            _ => {}
-        }
-    }
-    valid
-}
-
-pub fn draw_segments(x: &[f64], y: &[f64], [log_x, log_y]: [bool; 2], limit: usize) -> Vec<Vec<[f64; 2]>> {
-    let count = x.len().min(y.len());
-    let valid = |index: usize| x[index].is_finite() && y[index].is_finite()
-        && (!log_x || x[index] > 0.) && (!log_y || y[index] > 0.);
+/// Preserve every valid sample in order and split the line at missing or unplottable values.
+pub fn draw_segments(x: &[f64], y: &[f64], logs: [bool; 2]) -> Vec<Vec<[f64; 2]>> {
     let mut segments = Vec::new();
-    let mut start = 0;
-    while start < count {
-        if !valid(start) {
-            start += 1;
-            continue;
+    let mut run = Vec::new();
+    for (&x, &y) in x.iter().zip(y) {
+        if let Some(point) = plot_lines::project([x, y], logs) {
+            run.push(point);
+        } else if !run.is_empty() {
+            segments.push(std::mem::take(&mut run));
         }
-        let end = (start + 1..count).find(|&index| !valid(index)).unwrap_or(count);
-        let budget = ((end - start) * limit / count).max(2);
-        segments.push(decimate_preserve_peaks(&x[start..end], &y[start..end], log_x, log_y, budget));
-        start = end;
+    }
+    if !run.is_empty() {
+        segments.push(run);
     }
     segments
 }
@@ -2147,9 +2106,8 @@ pub fn collect_series(
                 series.key = index.to_string();
                 series.label.clone_from(&curve.data.name);
                 series.x.clone_from_slice(curve.data.data.axis());
-                crate::log_subplot::retain_finite_pairs(&mut series.x, &mut series.y);
                 series
-            }).filter(|curve| !curve.x.is_empty()).collect();
+            }).filter(|curve| curve.x.iter().zip(&curve.y).any(|(x, y)| x.is_finite() && y.is_finite())).collect();
         let mut label = series.first().map_or_else(|| "数值".into(), |curve| curve.label.clone());
         if panel.log_subplots {
             let count = series.len();
@@ -2917,6 +2875,11 @@ fn host_log_readout((plot, document): HostLogPlot<'_>, key: Option<&str>, x: f64
     label
 }
 
+fn csv_samples<'a>(x: &'a [f64], y: &'a [f64], skip_gaps: bool) -> impl Iterator<Item = (f64, f64)> + 'a {
+    x.iter().copied().zip(y.iter().copied())
+        .filter(move |(x, y)| !skip_gaps || (x.is_finite() && y.is_finite()))
+}
+
 fn write_series_csv(
     output: impl std::io::Write,
     series: &[DisplaySeries],
@@ -2942,6 +2905,7 @@ fn write_series_csv(
     if visible.is_empty() {
         return Err(vna_core::Error::Invalid("当前图窗没有可导出的可见曲线".into()));
     }
+    let skip_gaps = matches!(log, Some(CsvLogTime::PerCurve(..)));
     let mut writer = csv::Writer::from_writer(output);
     let mut header = Vec::new();
     let log = match log {
@@ -2960,19 +2924,24 @@ fn write_series_csv(
     }
     writer.write_record(&header).map_err(format_error)?;
     let max_len = visible.iter().map(|(_, x, y, _)| x.len().min(y.len())).max().unwrap_or(0);
+    let mut samples: Vec<_> = visible.iter().map(|(_, x, y, _)| csv_samples(x, y, skip_gaps).peekable()).collect();
     let mut record = csv::StringRecord::new();
     for row in 0..max_len {
+        if !samples.iter_mut().any(|curve| curve.peek().is_some()) {
+            break;
+        }
         record.clear();
         if let Some((source, options)) = log {
             record.push_field(vna_core::logs::selection_timestamp(source, options, row).unwrap_or_default());
         }
-        for (_, x, y, time) in &visible {
+        for ((_, _, _, time), curve) in visible.iter().zip(&mut samples) {
+            let sample = curve.next();
             if let Some(time) = time {
-                let value = x.get(row).and_then(|x| host_log_timestamp(*time, *x));
+                let value = sample.and_then(|(x, _)| host_log_timestamp(*time, x));
                 record.push_field(value.unwrap_or_default());
             }
-            for values in [x, y] {
-                if let Some(value) = values.get(row).filter(|value| value.is_finite()) {
+            for value in [sample.map(|(x, _)| x), sample.map(|(_, y)| y)] {
+                if let Some(value) = value.filter(|value| value.is_finite()) {
                     record.push_field(&value.to_string());
                 } else {
                     record.push_field("");
@@ -3077,17 +3046,20 @@ impl PlotPanelState {
         &self, output: impl std::io::Write, series: &[DisplaySeries],
     ) -> vna_core::Result<()> {
         let curves: Vec<_> = series.iter().filter(|curve| !self.curve_hidden(curve)).collect();
-        let Some(count) = curves.iter().map(|curve| curve.x.len()).max() else {
+        if curves.is_empty() {
             return Err(vna_core::Error::Invalid("当前图窗没有可导出的可见曲线".into()));
-        };
+        }
         let mut writer = csv::WriterBuilder::new().terminator(csv::Terminator::CRLF).from_writer(output);
         writer.write_record(curves.iter().flat_map(|curve| {
             let label = self.curve_label(curve);
             [format!("{label}_X"), format!("{label}_Y")]
         })).map_err(vna_formats::format_error)?;
-        for index in 0..count {
-            writer.write_record(curves.iter().flat_map(|curve| {
-                if let Some((&x, &y)) = curve.x.get(index).zip(curve.y.get(index)) {
+        // Host log CSVs pack valid X/Y pairs per channel. The plot keeps gaps in their source positions.
+        let mut samples: Vec<_> = curves.iter()
+            .map(|curve| csv_samples(&curve.x, &curve.y, self.host_log).peekable()).collect();
+        while samples.iter_mut().any(|curve| curve.peek().is_some()) {
+            writer.write_record(samples.iter_mut().flat_map(|curve| {
+                if let Some((x, y)) = curve.next() {
                     [x.to_string(), y.to_string()]
                 } else {
                     [String::new(), String::new()]
@@ -3196,6 +3168,11 @@ impl PlotPanelState {
     }
 }
 
+fn curve_drawn(curve: &DisplaySeries, styles: &BTreeMap<String, CurveStyleOverride>, solo: Option<&str>) -> bool {
+    !styles.get(&curve.key).is_some_and(|style| style.hidden)
+        && solo.map_or(true, |key| curve.is_reference || curve.key == key)
+}
+
 fn nearest_point_on_curve<'a>(
     curve: &'a DisplaySeries,
     pointer: egui::Pos2,
@@ -3209,10 +3186,8 @@ fn nearest_point_on_curve<'a>(
     let upper = bounds.max();
     let mut best = None;
     for (index, (&x, &y)) in curve.x.iter().zip(&curve.y).enumerate() {
-        let plotted_x = if log_axes[0] { x.log10() } else { x };
-        let plotted_y = if log_axes[1] { y.log10() } else { y };
-        if !plotted_x.is_finite() || !plotted_y.is_finite()
-            || !(lower[0]..=upper[0]).contains(&plotted_x)
+        let Some([plotted_x, plotted_y]) = plot_lines::project([x, y], log_axes) else { continue };
+        if !(lower[0]..=upper[0]).contains(&plotted_x)
             || !(lower[1]..=upper[1]).contains(&plotted_y)
         {
             continue;
@@ -3230,6 +3205,7 @@ fn nearest_point_on_curve<'a>(
 fn nearest_point_on_series<'a>(
     series: &'a [DisplaySeries],
     styles: &BTreeMap<String, CurveStyleOverride>,
+    solo: Option<&str>,
     pointer: egui::Pos2,
     transform: &PlotTransform,
     log_axes: [bool; 2],
@@ -3241,13 +3217,11 @@ fn nearest_point_on_series<'a>(
     let upper = bounds.max();
     let mut best = None;
     for curve in series {
-        if curve.is_reference || styles.get(&curve.key).is_some_and(|style| style.hidden) {
+        if curve.is_reference || !curve_drawn(curve, styles, solo) {
             continue;
         }
-        // Selection and data tips use original points, including points omitted by display decimation.
         for (index, (&x, &y)) in curve.x.iter().zip(&curve.y).enumerate() {
-            let plotted_x = if log_axes[0] { x.log10() } else { x };
-            let plotted_y = if log_axes[1] { y.log10() } else { y };
+            let Some([plotted_x, plotted_y]) = plot_lines::project([x, y], log_axes) else { continue };
             if !(lower[0]..=upper[0]).contains(&plotted_x)
                 || !(lower[1]..=upper[1]).contains(&plotted_y)
             {
@@ -3267,7 +3241,7 @@ fn nearest_point_on_series<'a>(
 fn analysis_plot_pick<'a>(
     series: &'a [DisplaySeries], styles: &BTreeMap<String, CurveStyleOverride>,
     pointer: egui::Pos2, transform: &PlotTransform, log_axes: [bool; 2],
-    active: Option<&str>, ordered_log: bool,
+    active: Option<&str>, solo: Option<&str>, ordered_log: bool,
 ) -> Option<(&'a DisplaySeries, usize, [f64; 2])> {
     let target = transform.value_from_position(pointer);
     let target = [target.x, target.y];
@@ -3277,13 +3251,13 @@ fn analysis_plot_pick<'a>(
         spans: [bounds.width(), bounds.height()],
         log_axes,
     };
-    let visible = || series.iter().filter(|curve| !styles.get(&curve.key).is_some_and(|style| style.hidden));
+    let visible = || series.iter().filter(|curve| !curve.is_reference && curve_drawn(curve, styles, solo));
     let curve = if let Some(active) = active {
         visible().find(|curve| curve.key == active)?
     } else {
         visible().filter_map(|curve| {
             let score = if ordered_log {
-                search.finite_trace_score(&curve.x, &curve.y)
+                search.ordered_trace_score(&curve.x, &curve.y)
             } else {
                 search.trace_score(&curve.x, &curve.y)
             };
@@ -3291,7 +3265,7 @@ fn analysis_plot_pick<'a>(
         })
             .min_by(|a, b| a.0.total_cmp(&b.0))?.1
     };
-    // Host-log series retain their validated sample order after filtering gaps.
+    // Host-log X coordinates are sample indices in source order, including gaps in Y.
     let (index, point) = if ordered_log {
         search.ordered_finite_point(&curve.x, &curve.y)
     } else {
@@ -3307,6 +3281,11 @@ struct StackedLanes<'a> {
 }
 
 impl<'a> StackedLanes<'a> {
+    fn map_lane_y(&self, position: usize, raw_y: f64) -> f64 {
+        let lane = (self.indices.len() - 1 - position) as f64;
+        lane + 0.5 + raw_y * (0.42 / self.peaks[position])
+    }
+
     fn map_y(&self, series: &[DisplaySeries], curve_key: Option<&str>, raw_y: f64) -> Option<f64> {
         let pos = curve_key
             .and_then(|key| {
@@ -3315,9 +3294,7 @@ impl<'a> StackedLanes<'a> {
                     .position(|&idx| series.get(idx).is_some_and(|c| c.key == key))
             })
             .unwrap_or(0);
-        let peak = *self.peaks.get(pos)?;
-        let lane = (self.indices.len() - 1 - pos) as f64;
-        Some(lane + 0.5 + (raw_y / peak) * 0.42)
+        self.peaks.get(pos).map(|_| self.map_lane_y(pos, raw_y))
     }
 
     fn lane_curve_at(&self, plot_y: f64) -> Option<usize> {
@@ -3331,15 +3308,17 @@ impl<'a> StackedLanes<'a> {
     }
 }
 
-fn nearest_sample_by_x(curve: &DisplaySeries, target_x: f64) -> Option<(usize, [f64; 2])> {
+fn nearest_sample_by_x(curve: &DisplaySeries, target_x: f64, log_x: bool) -> Option<(usize, [f64; 2])> {
     let n = curve.x.len().min(curve.y.len());
-    if n == 0 || !target_x.is_finite() {
+    if n == 0 || !target_x.is_finite() || (log_x && target_x <= 0.) {
         return None;
     }
     let monotonic = n >= 2
         && curve.x[0].is_finite()
         && curve.x[n - 1].is_finite()
         && curve.x[0] <= curve.x[n - 1];
+    let distance = |x: f64| if log_x { (x.log10() - target_x.log10()).abs() } else { (x - target_x).abs() };
+    let valid = |x: f64, y: f64| x.is_finite() && y.is_finite() && (!log_x || x > 0.);
     if monotonic {
         let pos = curve.x[..n].partition_point(|&x| x < target_x);
         let lo = pos.saturating_sub(2);
@@ -3348,8 +3327,8 @@ fn nearest_sample_by_x(curve: &DisplaySeries, target_x: f64) -> Option<(usize, [
         for idx in lo..=hi {
             let x = curve.x[idx];
             let y = curve.y[idx];
-            if x.is_finite() && y.is_finite() {
-                let d = (x - target_x).abs();
+            if valid(x, y) {
+                let d = distance(x);
                 if best.map_or(true, |(bd, _, _)| d < bd) {
                     best = Some((d, idx, [x, y]));
                 }
@@ -3363,8 +3342,8 @@ fn nearest_sample_by_x(curve: &DisplaySeries, target_x: f64) -> Option<(usize, [
     for idx in 0..n {
         let x = curve.x[idx];
         let y = curve.y[idx];
-        if x.is_finite() && y.is_finite() {
-            let d = (x - target_x).abs();
+        if valid(x, y) {
+            let d = distance(x);
             if best.map_or(true, |(bd, _, _)| d < bd) {
                 best = Some((d, idx, [x, y]));
             }
@@ -3384,7 +3363,7 @@ fn stacked_time_pick<'a>(
     let series_idx = stacked.lane_curve_at(target.y)?;
     let curve = series.get(series_idx)?;
     let target_x = if log_x { 10_f64.powf(target.x) } else { target.x };
-    let (idx, pt) = nearest_sample_by_x(curve, target_x)?;
+    let (idx, pt) = nearest_sample_by_x(curve, target_x, log_x)?;
     Some((curve, idx, pt))
 }
 
@@ -3412,13 +3391,13 @@ fn paint_markers(
         (&mut panel.marker_b, "B", b_color, egui::Align2::LEFT_BOTTOM),
     ] {
         let Some(point) = point.as_mut() else { continue; };
+        if follows_cursor {
+            let Some(sample) = selected.and_then(|curve| marker::snap_by_x(&curve.x, &curve.y, point[0]))
+            else { continue; };
+            *point = sample;
+        }
         let Some(x) = marker_x(*point, log_x) else { continue; };
         VLine::new(x).color(color).width(1.2).shapes(ui, transform, &mut lines);
-        if follows_cursor {
-            let Some([_, value]) = selected.and_then(|curve| marker::snap_by_x(&curve.x, &curve.y, point[0]))
-            else { continue; };
-            point[1] = value;
-        }
         let value = point[1];
         let y = if log_y { value.log10() } else { value };
         if !y.is_finite() {
@@ -3439,6 +3418,7 @@ fn paint_markers(
 impl PlotPanelState {
     fn detached_copy(&self, slot: PlotSlot) -> Self {
         let mut panel = self.clone();
+        panel.raster_cache = None;
         panel.id = match slot {
             PlotSlot::Upper => "upper-detached",
             PlotSlot::Lower => "lower-detached",
@@ -5234,8 +5214,7 @@ fn render_plot_with_collapse(
         }
 
         let [log_x, log_y] = if empty_stack { [false; 2] } else { panel.log_axes() };
-        let draw_limit = (plot_width * ui.ctx().pixels_per_point() * 2.).round().clamp(256., 6000.) as usize;
-        let draw = panel.draw_points(&cached, [log_x, log_y], draw_limit);
+        let draw = panel.draw_points(&cached, [log_x, log_y]);
         let mut axis_labels = if acquisition {
             acquisition_axis_titles(snapshot, panel, slot)
         } else {
@@ -5590,6 +5569,14 @@ fn render_plot_with_collapse(
         let mut wheel_axes = [false; 2];
         let grid_layer = ui.painter().add(egui::Shape::Noop);
         let fill_layer = ui.painter().add(egui::Shape::Noop);
+        let solo = panel.hovered_legend_curve.clone();
+        let lane_mapping = |series_idx| {
+            if !time_stacked_active { return None; }
+            visible_time_indices.iter().position(|&idx| idx == series_idx).map(|pos| {
+                let lane = (visible_time_indices.len() - 1 - pos) as f64;
+                (lane + 0.5, 0.42 / time_lane_peaks[pos])
+            })
+        };
         let response = theme::show_plot(ui, plot, |plot_ui| {
             if let Some(count) = subplot_count {
                 for index in 1..count {
@@ -5639,16 +5626,27 @@ fn render_plot_with_collapse(
                 ));
             }
 
-            let hovered_legend = panel.hovered_legend_curve.as_deref();
-            for (series_idx, (s, segments)) in series.iter().zip(draw.iter()).enumerate() {
+            if let DrawPoints::Raster(limits) = draw.as_ref() {
+                let visible = series.iter().enumerate().filter(|(_, curve)| {
+                    curve_drawn(curve, &panel.styles, solo.as_deref())
+                }).map(|(index, curve)| {
+                    let mut stroke = trace_stroke(panel, curve, p.dark);
+                    stroke.width *= curve_width_scale;
+                    plot_lines::RasterTrace { index, stroke, lane: lane_mapping(index) }
+                }).collect();
+                let cache = panel.raster_cache.get_or_insert_with(Default::default).clone();
+                plot_ui.add(plot_lines::RasterPlot {
+                    curves: cached.clone(), limits: limits.clone(), visible, logs: [log_x, log_y], cache,
+                });
+            }
+            let vector_segments = match draw.as_ref() {
+                DrawPoints::Vector(segments) => segments.as_slice(),
+                DrawPoints::Raster(_) => &[],
+            };
+            for (series_idx, (s, segments)) in series.iter().zip(vector_segments).enumerate() {
                 let style_override = panel.styles.get(&s.key);
-                if style_override.map_or(false, |st| st.hidden) {
+                if !curve_drawn(s, &panel.styles, solo.as_deref()) {
                     continue;
-                }
-                if let Some(hovered_key) = hovered_legend {
-                    if !s.is_reference && s.key != hovered_key {
-                        continue;
-                    }
                 }
                 let name = style_override
                     .filter(|st| !st.alias.trim().is_empty())
@@ -5657,17 +5655,8 @@ fn render_plot_with_collapse(
                 pen.width *= curve_width_scale;
                 let stroke = style_override.map_or(s.stroke, |st| st.stroke);
 
-                let lane_mapping = if time_stacked_active {
-                    visible_time_indices.iter().position(|&idx| idx == series_idx).map(|pos| {
-                        let lane = (visible_time_indices.len() - 1 - pos) as f64;
-                        (lane + 0.5, 0.42 / time_lane_peaks[pos])
-                    })
-                } else {
-                    None
-                };
-
                 for segment in segments {
-                    let mapped: Vec<[f64; 2]> = if let Some((center, scale)) = lane_mapping {
+                    let mapped: Vec<[f64; 2]> = if let Some((center, scale)) = lane_mapping(series_idx) {
                         segment.iter().map(|&[x, y]| [x, center + y * scale]).collect()
                     } else {
                         segment.clone()
@@ -5675,15 +5664,16 @@ fn render_plot_with_collapse(
                     if mapped.len() == 1 {
                         plot_ui.points(Points::new(mapped).name(name).color(pen.color).radius(pen.width));
                     } else {
-                        let line = Line::new(PlotPoints::new(mapped.clone())).name(name).stroke(pen);
+                        let octave_points = (panel.foundation_plot && panel.trace == TraceKind::ThirdOctave
+                            && !s.is_reference).then(|| mapped.clone());
+                        let line = Line::new(PlotPoints::new(mapped)).name(name).stroke(pen);
                         plot_ui.line(match stroke {
                             StrokeKind::Solid => line,
                             StrokeKind::Dashed => line.style(LineStyle::Dashed { length: 8.0 }),
                             StrokeKind::Dotted => line.style(LineStyle::Dotted { spacing: 5.0 }),
                         });
-                        if panel.foundation_plot && panel.trace == TraceKind::ThirdOctave && !s.is_reference
-                        {
-                            plot_ui.points(Points::new(mapped).color(pen.color).radius(2.5));
+                        if let Some(points) = octave_points {
+                            plot_ui.points(Points::new(points).color(pen.color).radius(2.5));
                         }
                     }
                 }
@@ -5699,7 +5689,6 @@ fn render_plot_with_collapse(
                     signature: overlay_meta.clone(),
                     axis_unit: unit,
                     logs: [log_x, log_y],
-                    limit: draw_limit,
                 };
                 let hit = panel.overlay_draw_cache.as_ref().and_then(|(prev_key, prev_segs)| {
                     (*prev_key == key).then(|| Arc::clone(prev_segs))
@@ -5712,7 +5701,7 @@ fn render_plot_with_collapse(
                         .map(|overlay| {
                             let mut curve = overlay.curve();
                             curve.x.iter_mut().for_each(|x| *x = unit.display(*x));
-                            draw_segments(&curve.x, &curve.y, [log_x, log_y], draw_limit)
+                            draw_segments(&curve.x, &curve.y, [log_x, log_y])
                         })
                         .collect();
                     let arc = Arc::new(built);
@@ -5751,7 +5740,10 @@ fn render_plot_with_collapse(
             &response.transform,
             panel,
             series,
-            &draw,
+            match draw.as_ref() {
+                DrawPoints::Vector(points) => points,
+                DrawPoints::Raster(_) => &[],
+            },
             log_y,
             p,
         );
@@ -6000,6 +5992,7 @@ fn render_plot_with_collapse(
             .and_then(|pointer| {
                 if let Some(stacked) = stacked_lanes {
                     stacked_time_pick(series, stacked, pointer, &response.transform, log_x)
+                        .filter(|(curve, _, _)| curve_drawn(curve, &panel.styles, solo.as_deref()))
                 } else if analysis_snap || host_log.is_some() {
                     let active = cursor_drag.then(|| {
                         if host_log.is_some() && panel.selected_curve.is_none() {
@@ -6009,9 +6002,9 @@ fn render_plot_with_collapse(
                         }
                     }).flatten();
                     analysis_plot_pick(series, &panel.styles, pointer, &response.transform, [log_x, log_y],
-                        active, host_log.is_some())
+                        active, solo.as_deref(), host_log.is_some())
                 } else {
-                    nearest_point_on_series(series, &panel.styles, pointer, &response.transform, [log_x, log_y])
+                    nearest_point_on_series(series, &panel.styles, solo.as_deref(), pointer, &response.transform, [log_x, log_y])
                 }
             });
         if let Some((curve, index, snapped)) = clicked_point {
@@ -6024,7 +6017,7 @@ fn render_plot_with_collapse(
                 if tracking || ((panel.analysis_interaction.is_some() || host_log.is_some()) && panel.tracking) {
                     panel.cursor = Some(axis_unit.canonical(snapped[0]));
                     panel.cursor_sample = Some((curve.key.clone(), index));
-                    panel.cursor_y_before_interpolation = None;
+                    panel.interpolated_cursor_curve = None;
                     if panel.marker_follows_cursor {
                         panel.marker_b = Some(snapped);
                     }
@@ -6134,8 +6127,7 @@ fn render_plot_with_collapse(
                 base_line.r(), base_line.g(), base_line.b(), 180,
             );
             let x = axis_unit.display(canonical);
-            let coordinate = if analysis { analysis_snap::Search::coordinate(x, log_x) }
-                else if log_x { x.log10() } else { x };
+            let coordinate = if log_x { x.log10() } else { x };
             let pixel_x = response.transform.position_from_point_x(coordinate);
             if (frame.left()..=frame.right()).contains(&pixel_x) {
                 let painter = ui.painter().with_clip_rect(frame);
@@ -6144,35 +6136,41 @@ fn render_plot_with_collapse(
                     egui::Stroke::new(1.2, cursor_line_color),
                 );
                 if let Some(stacked) = stacked_lanes {
-                    let mut rows: Vec<(Color32, String, f64)> = Vec::with_capacity(stacked.indices.len());
+                    let mut rows = Vec::with_capacity(stacked.indices.len());
                     for (pos, &idx) in stacked.indices.iter().enumerate() {
                         let Some(curve) = series.get(idx) else { continue };
-                        let Some((_, [_, sy])) = nearest_sample_by_x(curve, x) else { continue };
-                        let lane = (stacked.indices.len() - 1 - pos) as f64;
-                        let peak = stacked.peaks[pos];
-                        let mapped_y = lane + 0.5 + (sy / peak) * 0.42;
-                        let pt = response.transform.position_from_point(&PlotPoint::new(coordinate, mapped_y));
+                        if !curve_drawn(curve, &panel.styles, solo.as_deref()) { continue; }
+                        let picked = panel.cursor_sample.as_ref().filter(|(key, _)| *key == curve.key)
+                            .and_then(|(_, index)| {
+                                let sx = *curve.x.get(*index)?;
+                                let sy = *curve.y.get(*index)?;
+                                (axis_unit.canonical(sx) == canonical && sy.is_finite()).then_some([sx, sy])
+                            });
+                        let Some([sx, sy]) = picked.or_else(|| nearest_sample_by_x(curve, x, log_x).map(|(_, point)| point))
+                        else { continue };
+                        let mapped_y = stacked.map_lane_y(pos, sy);
+                        let px = if log_x { sx.log10() } else { sx };
+                        let pt = response.transform.position_from_point(&PlotPoint::new(px, mapped_y));
                         let col = trace_stroke(panel, curve, p.dark).color;
                         if frame.contains(pt) {
                             draw_target_pin(&painter, pt, col);
+                            rows.push((col, panel.legend_display_label(snapshot, curve, acquisition), sx, sy));
                         }
-                        rows.push((col, panel.legend_display_label(snapshot, curve, acquisition), sy));
                     }
                     if !rows.is_empty() {
                         draw_stacked_cursor_hud(&painter, frame, pixel_x, x, &rows, &colors);
                     }
                 } else {
-                    let y = panel.cursor_y(series, canonical).filter(|y| analysis || !log_y || *y > 0.);
-                    if let Some(y) = y {
-                        let plotted_y = if analysis { analysis_snap::Search::coordinate(y, log_y) }
-                            else if log_y { y.log10() } else { y };
+                    let cursor_key = panel.cursor_sample.as_ref().map(|(key, _)| key.as_str())
+                        .or(panel.interpolated_cursor_curve.as_deref());
+                    let cursor_curve = cursor_key.and_then(|key| series.iter().find(|curve| curve.key == key));
+                    let y = panel.cursor_y(series, axis_unit, canonical).filter(|_| {
+                        cursor_curve.is_some_and(|curve| curve_drawn(curve, &panel.styles, solo.as_deref()))
+                    });
+                    if let Some((y, [_, plotted_y])) = y.and_then(|y| plot_lines::project([x, y], [log_x, log_y]).map(|point| (y, point))) {
                         let point = response.transform.position_from_point(&PlotPoint::new(coordinate, plotted_y));
                         if frame.contains(point) {
-                            let accent_color = panel
-                                .cursor_sample
-                                .as_ref()
-                                .and_then(|(key, _)| series.iter().find(|c| c.key == *key))
-                                .or_else(|| panel.selected_curve(series))
+                            let accent_color = cursor_curve
                                 .map(|c| trace_stroke(panel, c, p.dark).color)
                                 .unwrap_or(base_line);
                             draw_target_pin(&painter, point, accent_color);
@@ -6201,6 +6199,7 @@ fn render_plot_with_collapse(
         }
         render_annotations(
             ui, panel, snapshot, acquisition, series, &response.transform, axis_unit, [log_x, log_y], p, host_log, stacked_lanes,
+            solo.as_deref(),
         );
         if panel.pending_image.is_some() {
             export_axes = Some(axis_labels);
@@ -7569,7 +7568,7 @@ fn draw_stacked_cursor_hud(
     frame: egui::Rect,
     pixel_x: f32,
     x_val: f64,
-    rows: &[(Color32, String, f64)],
+    rows: &[(Color32, String, f64, f64)],
     colors: &analysis_readout::Colors,
 ) {
     use vna_core::units::format_significant;
@@ -7586,7 +7585,7 @@ fn draw_stacked_cursor_hud(
     let mut name_w = 0.0_f32;
     let mut val_w = 0.0_f32;
     let mut row_galleys = Vec::with_capacity(rows.len());
-    for (col, label, y_val) in rows {
+    for (col, label, sample_x, y_val) in rows {
         let short: String = if label.chars().count() > 14 {
             let mut s: String = label.chars().take(13).collect();
             s.push('…');
@@ -7595,7 +7594,12 @@ fn draw_stacked_cursor_hud(
             label.clone()
         };
         let lg = painter.layout_no_wrap(short, label_font.clone(), text_col);
-        let vg = painter.layout_no_wrap(format_significant(*y_val, 5), font.clone(), text_col);
+        let value = if *sample_x == x_val {
+            format_significant(*y_val, 5)
+        } else {
+            format!("{}  X {}", format_significant(*y_val, 5), format_significant(*sample_x, 6))
+        };
+        let vg = painter.layout_no_wrap(value, font.clone(), text_col);
         name_w = name_w.max(lg.size().x);
         val_w = val_w.max(vg.size().x);
         row_galleys.push((*col, lg, vg));
@@ -7676,6 +7680,7 @@ fn render_annotations(
     series: &[DisplaySeries], transform: &PlotTransform,
     axis_unit: XAxisUnit, log_axes: [bool; 2], p: Palette, host_log: Option<HostLogPlot<'_>>,
     stacked: Option<StackedLanes<'_>>,
+    solo: Option<&str>,
 ) {
     let frame = *transform.frame();
     let clipped = frame.intersect(ui.clip_rect());
@@ -7685,17 +7690,21 @@ fn render_annotations(
     let primary = egui::PointerButton::Primary;
     let anchored_readout = panel.analysis_interaction.is_some() || host_log.is_some();
     for (index, annotation) in panel.annotations.iter_mut().enumerate() {
+        let own_curve = annotation.curve_key.as_deref().and_then(|key| {
+            series.iter().find(|curve| curve.key == key && !curve.is_reference)
+        });
+        if own_curve.is_some_and(|curve| !curve_drawn(curve, &panel.styles, solo)) {
+            continue;
+        }
         let values = [axis_unit.display(annotation.x), annotation.y];
-        let x = if log_axes[0] { values[0].log10() } else { values[0] };
-        let y = if let Some(stacked) = stacked {
+        let mapped_y = if let Some(stacked) = stacked {
             stacked
                 .map_y(series, annotation.curve_key.as_deref(), values[1])
                 .unwrap_or(values[1])
-        } else if log_axes[1] {
-            values[1].log10()
         } else {
             values[1]
         };
+        let Some([x, y]) = plot_lines::project([values[0], mapped_y], log_axes) else { continue };
         let mut anchor = transform.position_from_point(&PlotPoint::new(x, y));
         if !frame.contains(anchor) { continue; }
         let id = ui.id().with((panel.id, "annotation", index));
@@ -7706,55 +7715,33 @@ fn render_annotations(
             let pointer = point_response
                 .interact_pointer_pos()
                 .or_else(|| ui.input(|input| input.pointer.latest_pos()));
-            let own_curve = annotation.curve_key.as_deref().and_then(|key| {
-                series.iter().find(|c| {
-                    c.key == key && !c.is_reference && !panel.styles.get(&c.key).is_some_and(|s| s.hidden)
-                })
-            });
-            if let Some((curve, _, [nx, ny])) = pointer.and_then(|pointer| {
+            if let Some((curve, [nx, ny], [px, py])) = pointer.and_then(|pointer| {
                 let pointer = frame.clamp(pointer);
-                if host_log.is_some() {
-                    let active = panel.selected_curve.as_deref().or(annotation.curve_key.as_deref());
-                    analysis_plot_pick(series, &panel.styles, pointer, transform, log_axes, active, true)
-                        .or_else(|| analysis_plot_pick(series, &panel.styles, pointer, transform, log_axes, None, true))
-                } else if let Some(stacked) = stacked {
+                let (curve, _, [nx, ny]) = if let Some(stacked) = stacked {
                     if let Some(own) = own_curve {
                         let target = transform.value_from_position(pointer);
                         let target_x = if log_axes[0] { 10_f64.powf(target.x) } else { target.x };
-                        nearest_sample_by_x(own, target_x).map(|(idx, pt)| (own, idx, pt))
+                        nearest_sample_by_x(own, target_x, log_axes[0]).map(|(idx, pt)| (own, idx, pt))
                     } else {
                         stacked_time_pick(series, stacked, pointer, transform, log_axes[0])
+                            .filter(|(curve, _, _)| curve_drawn(curve, &panel.styles, solo))
                     }
                 } else if anchored_readout {
                     let active = own_curve.map(|c| c.key.as_str()).or(panel.selected_curve.as_deref());
-                    analysis_plot_pick(series, &panel.styles, pointer, transform, log_axes, active, false)
-                        .or_else(|| analysis_plot_pick(series, &panel.styles, pointer, transform, log_axes, None, false))
+                    analysis_plot_pick(series, &panel.styles, pointer, transform, log_axes, active, solo, host_log.is_some())
+                        .or_else(|| analysis_plot_pick(series, &panel.styles, pointer, transform, log_axes, None, solo, host_log.is_some()))
                 } else if let Some(own) = own_curve {
                     nearest_point_on_curve(own, pointer, transform, log_axes)
-                        .or_else(|| nearest_point_on_series(series, &panel.styles, pointer, transform, log_axes))
                 } else {
-                    nearest_point_on_series(series, &panel.styles, pointer, transform, log_axes)
-                }
+                    nearest_point_on_series(series, &panel.styles, solo, pointer, transform, log_axes)
+                }?;
+                let py = stacked.and_then(|lanes| lanes.map_y(series, Some(&curve.key), ny)).unwrap_or(ny);
+                let position = plot_lines::project([nx, py], log_axes)?;
+                Some((curve, [nx, ny], position))
             }) {
                 annotation.x = axis_unit.canonical(nx);
                 annotation.y = ny;
                 annotation.curve_key = Some(curve.key.clone());
-                let px = if anchored_readout {
-                    analysis_snap::Search::coordinate(nx, log_axes[0])
-                } else if log_axes[0] {
-                    nx.log10()
-                } else {
-                    nx
-                };
-                let py = if let Some(stacked) = stacked {
-                    stacked.map_y(series, Some(curve.key.as_str()), ny).unwrap_or(ny)
-                } else if anchored_readout {
-                    analysis_snap::Search::coordinate(ny, log_axes[1])
-                } else if log_axes[1] {
-                    ny.log10()
-                } else {
-                    ny
-                };
                 anchor = transform.position_from_point(&PlotPoint::new(px, py));
                 if !anchored_readout {
                     panel.selected_curve = Some(curve.key.clone());
@@ -9158,12 +9145,17 @@ pub(crate) mod tests {
 
     #[test]
     fn stacked_time_cursor_and_annotations_work_across_all_lanes() {
-        let snapshot = interaction_snapshot();
+        let mut snapshot = interaction_snapshot();
+        Arc::make_mut(&mut snapshot.workspace).curves[1].data = CurveData::Real {
+            x: vec![0.25, 1.25, 2.25],
+            y: vec![Some(2.), Some(3.), Some(2.)],
+        };
         let palette = Palette::of(false);
         let ctx = egui::Context::default();
         let mut panel = PlotPanelState::new("stacked_multi", "Time", TraceKind::Time);
         panel.time_stacked = true;
         panel.share_analysis_interaction(&AnalysisPlotMode::default());
+        panel.restore_ranges([Some([-1., 3.]), None]);
         let time = std::cell::Cell::new(0.0_f64);
         let paint = |panel: &mut PlotPanelState, events| {
             time.set(time.get() + 0.05);
@@ -9190,7 +9182,15 @@ pub(crate) mod tests {
         paint(&mut panel, vec![egui::Event::PointerMoved(lane_bottom_pt), pointer_button(lane_bottom_pt, true, primary)]);
         paint(&mut panel, vec![pointer_button(lane_bottom_pt, false, primary)]);
         let shapes = paint(&mut panel, vec![]);
-        assert!(panel.cursor.is_some());
+        assert_eq!(panel.cursor, Some(1.25));
+        let pin_positions: Vec<_> = shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Circle(circle) if circle.radius == 3.0 && circle.stroke.width == 1.7 => Some(circle.center.x),
+            _ => None,
+        }).collect();
+        for sample_x in [1., 1.25] {
+            let expected = frame.left() + frame.width() * ((sample_x + 1.) / 4.);
+            assert!(pin_positions.iter().any(|x| (*x - expected).abs() < 1.), "missing pin at the original X {sample_x}");
+        }
         let has_x_hdr = shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().starts_with("X  ")));
         assert!(has_x_hdr, "stacked cursor HUD should show X header");
 
@@ -9968,6 +9968,9 @@ pub(crate) mod tests {
             let locate = |x, y| {
                 transform.get().expect("rendered plot transform").position_from_point(&PlotPoint::new(x, y))
             };
+            let visible_y = |curve: usize, index| {
+                series[curve].y.iter().copied().filter(|y| y.is_finite()).nth(index).unwrap()
+            };
             paint(&mut panel, vec![]);
             assert!(readout(&paint(&mut panel, vec![])).is_none());
             let (curve, x, index) = match step {
@@ -9976,7 +9979,7 @@ pub(crate) mod tests {
                 _ => (0, 2., 0),
             };
             let primary = egui::PointerButton::Primary;
-            let click = locate(x, series[curve].y[index]);
+            let click = locate(x, visible_y(curve, index));
             let hover = paint(&mut panel, vec![egui::Event::PointerMoved(click)]);
             assert!(readout(&hover).is_none());
             paint(&mut panel, vec![pointer_button(click, true, primary)]);
@@ -10002,14 +10005,14 @@ pub(crate) mod tests {
                 paint(&mut panel, vec![]);
                 let origin = if cursor {
                     let x = panel.cursor.unwrap();
-                    locate(x, panel.cursor_y(&series, x).unwrap())
+                    locate(x, panel.cursor_y(&series, XAxisUnit::Native, x).unwrap())
                 } else {
                     let tip = &panel.annotations[0];
                     locate(tip.x, tip.y)
                 };
                 let target = match step {
-                    1 => locate(5., series[1].y[3]),
-                    _ => locate(4., series[0].y[1]),
+                    1 => locate(5., visible_y(1, 3)),
+                    _ => locate(4., visible_y(0, 1)),
                 };
                 paint(&mut panel, vec![egui::Event::PointerMoved(origin), pointer_button(origin, true, primary)]);
                 let during_drag = paint(&mut panel, vec![egui::Event::PointerMoved(target)]);
@@ -10040,6 +10043,77 @@ pub(crate) mod tests {
             let result = serde_json::to_string(&labels).unwrap();
             println!("{key}={result}");
             assert_eq!(result, record["ok"].as_str().unwrap(), "{key}");
+        }
+    }
+
+    #[test]
+    fn dense_host_log_cursor_and_annotation_use_the_same_original_sample_in_both_windows() {
+        let mut y = vec![Some(0.); 70_000];
+        y[34_999] = None;
+        y[35_001..35_004].copy_from_slice(&[Some(4.), Some(-1.), Some(-4.)]);
+        let mut snapshot = Snapshot::default();
+        snapshot.log_page = Some(Arc::new(vna_ui::host_logs::Plot {
+            curves: vec![vna_ui::host_logs::Curve {
+                data: Arc::new(WorkspaceCurve {
+                    id: 1, name: "sensor".into(), trace: TraceKind::Time, unit: "V".into(),
+                    data: CurveData::Real { x: (0..70_000).map(f64::from).collect(), y },
+                    provenance: Default::default(), nonpositive_clipped: false,
+                }),
+                selection: Arc::new(("sensor".into(), Default::default())),
+            }],
+            files: vec![],
+        }));
+        for (chrome, width) in [(PlotChrome::Diagnostic, 960.), (PlotChrome::DetachedDiagnostic, 740.)] {
+            let mut panel = PlotPanelState::host_log();
+            panel.x_unit = XAxisUnit::Milliseconds;
+            panel.appearance.legend_size = LegendSize::Hidden;
+            panel.styles.entry("0".into()).or_default().color = Some(Color32::BLUE);
+            panel.restore_ranges([Some([35_000., 35_008.]), Some([-5., 5.])]);
+            let ctx = egui::Context::default();
+            let time = std::cell::Cell::new(0.0);
+            let transform = std::cell::Cell::new(None);
+            let paint = |panel: &mut PlotPanelState, events| {
+                time.set(time.get() + 0.5);
+                ctx.run(egui::RawInput {
+                    events,
+                    time: Some(time.get()),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.))),
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let id = ui.id().with("child").with(egui::Id::new(panel.id));
+                        render_plot(ui, panel, &snapshot, PlotSlot::Upper, &[], Palette::of(false),
+                            520., None, &mut None, false, chrome);
+                        transform.set(egui_plot::PlotMemory::load(ctx, id).map(|memory| memory.transform()));
+                    });
+                }).shapes
+            };
+            paint(&mut panel, vec![]);
+            paint(&mut panel, vec![]);
+            assert!(panel.raster_cache.is_some());
+            let sample = transform.get().unwrap().position_from_point(&PlotPoint::new(35_002., -1.));
+            let primary = egui::PointerButton::Primary;
+            for data_tip in [false, true] {
+                panel.toggle_data_tips(data_tip);
+                paint(&mut panel, vec![egui::Event::PointerMoved(sample), pointer_button(sample, true, primary)]);
+                let shapes = paint(&mut panel, vec![pointer_button(sample, false, primary)]);
+                assert!(shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(pin)
+                    if pin.radius == 3. && pin.stroke.width == 1.7 && pin.center.distance(sample) < 0.1)));
+                if data_tip {
+                    assert_eq!((panel.annotations[0].x, panel.annotations[0].y), (35_002., -1.));
+                } else {
+                    assert_eq!(panel.cursor, Some(35_002.));
+                    assert_eq!(panel.cursor_sample, Some(("0".into(), 35_002)));
+                }
+            }
+            if chrome == PlotChrome::Diagnostic {
+                let mut export = panel.for_image_export(None);
+                let (_, pixels) = image::render_high_res(egui::vec2(width, 600.), false, |ui| {
+                    render_plot(ui, &mut export, &snapshot, PlotSlot::Upper, &[], Palette::of(false),
+                        520., None, &mut None, false, chrome);
+                }).unwrap();
+                assert!(pixels.chunks_exact(4).filter(|pixel| pixel[0].saturating_sub(pixel[2]) > 100).count() > 1_000);
+            }
         }
     }
 
@@ -10075,7 +10149,7 @@ pub(crate) mod tests {
                 ..Default::default()
             }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    render_annotations(ui, panel, &snapshot, false, &series.0, &transform, XAxisUnit::Milliseconds, [false, false], Palette::of(false), None, None);
+                    render_annotations(ui, panel, &snapshot, false, &series.0, &transform, XAxisUnit::Milliseconds, [false, false], Palette::of(false), None, None, None);
                 });
             }).shapes
         };
@@ -10124,7 +10198,7 @@ pub(crate) mod tests {
                 ..Default::default()
             }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    render_annotations(ui, panel, &snapshot, false, &series.0, &transform, XAxisUnit::Native, [false; 2], Palette::of(false), None, None);
+                    render_annotations(ui, panel, &snapshot, false, &series.0, &transform, XAxisUnit::Native, [false; 2], Palette::of(false), None, None, None);
                 });
             }).shapes
         };
@@ -10474,13 +10548,13 @@ pub(crate) mod tests {
             panel.selected_curve = Some("ws#2".into());
             panel.annotations.push(Annotation { x: 1., y: 3., ..Default::default() });
             let original = panel.series(&snapshot, PlotSlot::Upper, &[], false);
-            assert_eq!(panel.cursor_y(&original.0, 1.), Some(3.));
+            assert_eq!(panel.cursor_y(&original.0, panel.axis_unit(), 1.), Some(3.));
 
             let invalid = PlotGrid::TimeStep { step_s: 8., duration_s: 1. };
             assert!(panel.apply_interpolation(&original.0, invalid).is_err());
             assert_eq!(panel.ranges(), second_zoom);
             assert_eq!(panel.annotations.len(), 1);
-            assert_eq!(panel.cursor_y(&original.0, 1.), Some(3.));
+            assert_eq!(panel.cursor_y(&original.0, panel.axis_unit(), 1.), Some(3.));
 
             let grid = PlotGrid::TimePoints { count: 2, duration_s: 2. };
             assert_eq!(panel.apply_interpolation(&original.0, grid).unwrap(), 2);
@@ -10488,13 +10562,13 @@ pub(crate) mod tests {
             assert_eq!(panel.selected_curve(&resampled.0).unwrap().key, "ws#2");
             assert_eq!(resampled.0[1].x, [0., 2.]);
             assert_eq!(panel.cursor, Some(1.));
-            assert_eq!(panel.cursor_y(&resampled.0, 1.), Some(3.));
+            assert!(panel.cursor_y(&resampled.0, panel.axis_unit(), 1.).is_none());
             assert!(panel.annotations.is_empty());
             assert_eq!(panel.ranges(), [None; 2]);
             panel.restore_zoom();
             assert_eq!(panel.ranges(), first_zoom);
             panel.restore_cursor(None);
-            assert!(panel.cursor_y(&resampled.0, 1.).is_none());
+            assert!(panel.cursor_y(&resampled.0, panel.axis_unit(), 1.).is_none());
         }
     }
 
@@ -10987,11 +11061,11 @@ pub(crate) mod tests {
         );
         let pointer = transform.position_from_point(&PlotPoint::new(105_f64.log10(), 0.011_f64.log10()));
         assert_eq!(
-            nearest_point_on_series(&input, &styles, pointer, &transform, [true, true])
+            nearest_point_on_series(&input, &styles, None, pointer, &transform, [true, true])
                 .map(|(curve, _, point)| (curve.key.as_str(), point)),
             Some(("xy", [100., 0.01])),
         );
-        assert!(nearest_point_on_series(&input[1..], &styles, pointer, &transform, [true, true]).is_none());
+        assert!(nearest_point_on_series(&input[1..], &styles, None, pointer, &transform, [true, true]).is_none());
     }
 
     #[test]
@@ -11165,9 +11239,9 @@ pub(crate) mod tests {
     fn gaps_are_not_connected_and_source_values_are_kept() {
         let x = [0., 1., 2., 3., 4.];
         let y = [10., 50., f64::NAN, -1., 25.];
-        let segments = draw_segments(&x, &y, [false, false], 6000);
+        let segments = draw_segments(&x, &y, [false, false]);
         assert_eq!(segments, vec![vec![[0., 10.], [1., 50.]], vec![[3., -1.], [4., 25.]]]);
-        let log_segments = draw_segments(&x, &y, [true, true], 6000);
+        let log_segments = draw_segments(&x, &y, [true, true]);
         assert_eq!(log_segments, vec![vec![[0., 50_f64.log10()]], vec![[4_f64.log10(), 25_f64.log10()]]]);
         assert!(y[2].is_nan());
     }
@@ -11768,7 +11842,7 @@ pub(crate) mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     render_annotations(
                         ui, panel, &snapshot, true, &series.0, &transform,
-                        XAxisUnit::Native, [false, false], palette, None, None,
+                        XAxisUnit::Native, [false, false], palette, None, None, None,
                     );
                 });
             });

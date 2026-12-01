@@ -1424,7 +1424,6 @@ pub struct WorkspaceViewState {
     editor_generation: u64,
     committed_points: Option<Vec<[f64; 2]>>,
     original_editor_curve: RealCurve,
-    editor_frequencies: Vec<f64>,
     editor_workspace: std::sync::Weak<vna_core::workspace::Document>,
     recipe: Option<Arc<DerivationRecipe>>,
     recipe_options: Option<(u64, DeriveDir, DerivationOptions)>,
@@ -1544,7 +1543,6 @@ impl Default for WorkspaceViewState {
             editor_generation: 0,
             committed_points: None,
             original_editor_curve: RealCurve { x: vec![], y: vec![] },
-            editor_frequencies: Vec::new(),
             editor_workspace: Default::default(),
             recipe: None,
             recipe_options: None,
@@ -2112,7 +2110,6 @@ impl WorkspaceViewState {
             };
             self.draft = CurveDraft { points, ..Default::default() };
         }
-        self.editor_frequencies = source.x.iter().step_by((source.x.len() / 1600).max(1)).copied().collect();
         self.original_editor_curve = source;
         self.committed_points = committed;
         self.edit_curve_id = Some(curve.id);
@@ -2123,7 +2120,6 @@ impl WorkspaceViewState {
     fn reset_curve_editor(&mut self) {
         self.edit_curve_id = None;
         self.draft = CurveDraft::default();
-        self.editor_frequencies.clear();
         self.cleared_editor = None;
         self.edit_history = CurveEditHistory::default();
         self.pending_edit = None;
@@ -3155,7 +3151,7 @@ pub fn render_workspace_page(
         state.transfer_plot.render_workspace_plot(ui, p, height, status_toast, true);
         if state.right_tab == WsRightTab::DbEditor && state.right_id == state.edit_curve_id {
             if let Some(transform) = state.transfer_plot.workspace_transform() {
-                render_editor_points(ui, transform, false, &state.editor_frequencies, &mut state.draft,
+                render_editor_points(ui, transform, false, &state.original_editor_curve.x, &mut state.draft,
                     !snapshot.busy && state.pending_edit.is_none(), p);
             }
         }
@@ -3239,7 +3235,7 @@ pub fn render_workspace_page(
             && editing_visible
         {
             if let Some(transform) = state.conversion_plot.workspace_transform() {
-                render_editor_points(ui, transform, true, &state.editor_frequencies, &mut state.draft,
+                render_editor_points(ui, transform, true, &state.original_editor_curve.x, &mut state.draft,
                     !snapshot.busy && state.pending_edit.is_none(), p);
             }
         }
@@ -3774,14 +3770,7 @@ fn render_editor_points(
         transform.position_from_point(&PlotPoint::new(frequency.log10(), db / scale))
     };
     let painter = ui.painter().with_clip_rect(clip);
-    if let Ok(profile) = curves::db_profile(&point_curve(&draft.points), frequencies) {
-        let path: Vec<_> = profile.x.iter().zip(&profile.y)
-            .map(|(&frequency, &db)| to_screen(frequency, db))
-            .filter(|point| point.x.is_finite() && point.y.is_finite()).collect();
-        if path.len() >= 2 {
-            painter.add(egui::Shape::line(path, egui::Stroke::new(1.5, p.accent)));
-        }
-    }
+    let profile_layer = painter.add(egui::Shape::Noop);
     for index in 0..draft.points.len() {
         let [frequency, db] = draft.points[index];
         let mut center = to_screen(frequency, db);
@@ -3805,6 +3794,17 @@ fn render_editor_points(
         }
         let border = if draft.selected == Some(index) { p.accent } else { p.danger };
         painter.circle(center, 4.5, p.control_bg, egui::Stroke::new(1.4, border));
+    }
+    let mut targets: Vec<_> = frequencies.iter().copied().chain(draft.points.iter().map(|point| point[0]))
+        .filter(|frequency| frequency.is_finite() && *frequency > 0.).collect();
+    targets.sort_unstable_by(f64::total_cmp);
+    targets.dedup();
+    if let Ok(profile) = curves::db_profile(&point_curve(&draft.points), &targets) {
+        let path: Vec<_> = profile.x.iter().zip(&profile.y)
+            .map(|(&frequency, &db)| to_screen(frequency, db)).collect();
+        if path.len() >= 2 {
+            painter.set(profile_layer, egui::Shape::line(path, egui::Stroke::new(1.5, p.accent)));
+        }
     }
 }
 
