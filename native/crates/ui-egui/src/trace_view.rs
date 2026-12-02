@@ -270,7 +270,7 @@ impl TabView {
 pub(crate) struct View {
     sources: Vec<Source>,
     selection: TargetSelection<Key>,
-    pending: Option<mpsc::Receiver<Loaded>>,
+    pending: Option<mpsc::Receiver<(Loaded, Vec<PathBuf>)>>,
     load_failure: Option<(String, String)>,
     rename: String,
     tab: Tab,
@@ -465,14 +465,17 @@ impl View {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let cancel = AtomicBool::new(false);
-            let loaded = paths
-                .into_iter()
-                .map(|path| {
-                    let result = trace_data::load(&path, &cancel);
-                    (path, result)
-                })
-                .collect();
-            let _ = send.send(loaded);
+            let mut paths = paths.into_iter();
+            let mut loaded = Vec::new();
+            while let Some(path) = paths.next() {
+                let result = trace_data::load(&path, &cancel);
+                let failed = result.is_err();
+                loaded.push((path, result));
+                if failed {
+                    break;
+                }
+            }
+            let _ = send.send((loaded, paths.collect()));
             ctx.request_repaint();
         });
     }
@@ -482,9 +485,9 @@ impl View {
             return;
         };
         match pending.try_recv() {
-            Ok(loaded) => {
+            Ok((loaded, skipped)) => {
                 self.pending = None;
-                self.install(loaded, p, status);
+                self.install(loaded, &skipped, p, status);
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.pending = None;
@@ -494,7 +497,7 @@ impl View {
         }
     }
 
-    fn install(&mut self, loaded: Loaded, p: Palette, status: &mut Option<String>) {
+    fn install(&mut self, loaded: Loaded, skipped: &[PathBuf], p: Palette, status: &mut Option<String>) {
         if let Some(directory) = loaded.last().and_then(|(path, _)| path.parent()) {
             self.last_directory = Some(directory.to_owned());
         }
@@ -553,6 +556,15 @@ impl View {
             format!("已读取 {count} 个测试文件")
         } else {
             let summary = format!("读取测试文件 · 成功 {count} · 失败 {}", failures.len());
+            let summary = if skipped.is_empty() {
+                summary
+            } else {
+                failures.extend(skipped.iter().map(|path| {
+                    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                    format!("[跳过] {name}: 上一文件加载失败，未读取")
+                }));
+                format!("{summary} · 跳过 {}", skipped.len())
+            };
             self.load_failure = Some((summary.clone(), failures.join("\n")));
             summary
         };
@@ -1790,6 +1802,7 @@ mod tests {
         let mut page = View::default();
         page.install(
             vec![load_text("ide.txt", &ide), load_text("hac.csv", hac)],
+            &[],
             p,
             &mut None,
         );
@@ -1864,6 +1877,7 @@ mod tests {
                     load_text(name, &text)
                 })
                 .collect(),
+            &[],
             p,
             &mut status,
         );
@@ -1939,10 +1953,10 @@ mod tests {
         assert_eq!(page.current_index(), Some(1));
         assert_eq!(page.selection.selected(), &page.source_keys()[..2]);
         assert_eq!(csv(&mut page).lines().next().unwrap().split(',').count(), 4);
-        load.send(vec![(
+        load.send((vec![(
             page.sources[1].path.clone(),
             Err(vna_core::Error::Invalid("坏文件".into())),
-        )]).unwrap();
+        )], Vec::new())).unwrap();
         let frame = run(&mut page, &mut status, Vec::new());
         assert!(page.load_failure_details(status.as_deref().unwrap()).unwrap().contains("坏文件"));
         assert_eq!(csv(&mut page).lines().next().unwrap().split(',').count(), 4);
@@ -1980,6 +1994,7 @@ mod tests {
             let mut status = None;
             page.install(
                 vec![load_text("ide.txt", "Time\tACC_1\n0\t1\n0.01\t2\n")],
+                &[],
                 p,
                 &mut status,
             );
@@ -2119,7 +2134,7 @@ mod tests {
             "hac.csv",
             "Period(ms),10\ntime,位移1,速度1\n0,1,2\n0.01,3,4\n0.02,5,6\n0.03,7,8\n",
         );
-        page.install(vec![first, hac], p, &mut None);
+        page.install(vec![first, hac], &[], p, &mut None);
         page.rebuild(p).unwrap();
         page.tabs[Tab::Ide as usize].panels[TIME].open_diagnostic_window(false);
         page.selection.click(&page.source_keys(), 1, false, false);
@@ -2145,7 +2160,7 @@ mod tests {
         let old_hac = csv(&mut page, Tab::Hac);
         assert_eq!(windows(&mut page), 2);
         let mut status = None;
-        page.install(vec![(path.clone(), Err(vna_core::Error::Invalid("坏文件".into())))], p, &mut status);
+        page.install(vec![(path.clone(), Err(vna_core::Error::Invalid("坏文件".into())))], &[], p, &mut status);
         assert_eq!(windows(&mut page), 2);
         assert_eq!(csv(&mut page, Tab::Ide), old_ide);
         assert_eq!(csv(&mut page, Tab::Hac), old_hac);
@@ -2157,12 +2172,41 @@ mod tests {
         assert!(details.contains("坏文件"));
         assert!(page.load_failure_details("已绘制").is_none());
 
-        page.install(vec![(path, ide(4).1)], p, &mut None);
+        page.install(vec![(path, ide(4).1)], &[], p, &mut None);
         assert!(page.load_failure_details(failure).is_none());
         assert_eq!(windows(&mut page), 0);
         assert!(page.hold);
         assert_eq!(csv(&mut page, Tab::Ide).lines().last(), Some("32,124"));
         assert_eq!(csv(&mut page, Tab::Hac), old_hac);
+    }
+
+    #[test]
+    fn trace_batch_stops_on_the_first_failed_file() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("vna-trace-batch-{stamp}"));
+        std::fs::create_dir(&root).unwrap();
+        let first = root.join("first.txt");
+        let bad = root.join("bad.txt");
+        let last = root.join("last.txt");
+        for path in [&first, &last] {
+            std::fs::write(path, "Time\tACC_1\n0\t1\n0.01\t2\n").unwrap();
+        }
+        let mut view = View::default();
+        view.start_load(vec![first.clone(), bad, last.clone()], &egui::Context::default());
+        let (loaded, skipped) = view.pending.take().unwrap()
+            .recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        std::fs::remove_file(&first).unwrap();
+        std::fs::remove_file(last).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        let mut status = None;
+        view.install(loaded, &skipped, Palette::of(false), &mut status);
+        assert_eq!(view.sources.len(), 1);
+        assert_eq!(view.sources[0].path, first);
+        let status = status.unwrap();
+        assert_eq!(status, "读取测试文件 · 成功 1 · 失败 1 · 跳过 1");
+        let details = view.load_failure_details(&status).unwrap();
+        assert!(details.contains("bad.txt"));
+        assert!(details.contains("[跳过] last.txt: 上一文件加载失败，未读取"));
     }
 
     #[test]
@@ -2194,7 +2238,7 @@ mod tests {
             2,4,5,6,-90,0.9\n\
             3,6,10,6,270,0.95\n";
         let mut page = View::default();
-        page.install(vec![load_text("transfer.csv", transfer)], p, &mut None);
+        page.install(vec![load_text("transfer.csv", transfer)], &[], p, &mut None);
         assert_eq!(page.tab, Tab::HacTrans);
         assert_eq!(page.sources[0].transfer_context(), "采样率：100 Hz | Δf：5 Hz | 频率范围：5-10 Hz");
         page.rebuild(p).unwrap();
@@ -2235,7 +2279,7 @@ mod tests {
         let mut page = View::default();
         let files = vec![load_text("transfer.csv", transfer), load_text("Pos_1.dat", cangfu)];
         let directory = files[1].0.parent().unwrap().to_owned();
-        page.install(files, p, &mut None);
+        page.install(files, &[], p, &mut None);
         assert_eq!(page.last_directory, Some(directory));
         page.rebuild(p).unwrap();
 
@@ -2323,7 +2367,7 @@ mod tests {
             20240429_142011\nPos( LS_X = 0.132, LS_Y = 0.106)\n2\n4\nLS_X\n[um]\nLS_Y\n[um]\n\
             0\t1.0\t2.0\n1\t1.5\t2.5\n2\t2.0\t3.0\n3\t2.5\t3.5\n";
         let mut page = View::default();
-        page.install(vec![load_text("Pos_1.dat", text)], p, &mut None);
+        page.install(vec![load_text("Pos_1.dat", text)], &[], p, &mut None);
         assert_eq!(page.tab, Tab::Cangfu);
         page.sources[0].range = [3, 1];
         page.rebuild(p).unwrap();
@@ -2350,6 +2394,7 @@ mod tests {
                 load_text("second.txt", ide),
                 load_text("third.txt", ide),
             ],
+            &[],
             p,
             &mut None,
         );
@@ -2405,7 +2450,7 @@ mod tests {
         let ide = "Sample frequency: 100\nUndersample: 1\nSignal num: 1\nBuffer length: 4\n\
             InpZ1Prox\n7.5\n15\n22.5\n30\n";
         let mut page = View::default();
-        page.install(vec![load_text("input.txt", ide)], p, &mut None);
+        page.install(vec![load_text("input.txt", ide)], &[], p, &mut None);
         let mut status = None;
         let ctx = egui::Context::default();
         let paint = |page: &mut View, status: &mut Option<String>, events| {
@@ -2574,7 +2619,7 @@ mod tests {
                         let path = directory.join(name);
                         let loaded = trace_data::load(&path, &AtomicBool::new(false));
                         assert!(loaded.is_ok(), "{path:?}: {:?}", loaded.err());
-                        view.install(vec![(path, loaded)], Palette::of(false), &mut None);
+                        view.install(vec![(path, loaded)], &[], Palette::of(false), &mut None);
                         let index = view.sources.iter().position(|source| source.tab == tab)
                             .unwrap_or_else(|| panic!("expected {tab:?} from {name}"));
                         view.selection.click(&view.source_keys(), index, false, false);

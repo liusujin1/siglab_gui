@@ -1476,16 +1476,18 @@ fn channel_alias_and_absolute_factor_follow_dataset_across_refresh_and_project_r
 }
 
 #[test]
-fn data_folder_loads_measurements_and_grouped_dasp_with_report_and_preserves_workspace_on_close() {
+fn data_folder_loads_measurements_and_grouped_dasp_with_report_and_releases_sources_on_close() {
     let folder = tempfile::tempdir().unwrap();
     let directory = folder.path().join("混合数据");
     std::fs::create_dir(&directory).unwrap();
     let time = directory.join("101.csv");
     source(&time, 1.0);
-    let bad = directory.join("102.csv");
+    let bad = directory.join("103.csv");
     std::fs::write(&bad, "time_s,AI\n0,1\n1,2\n2,\n").unwrap();
-    let spectrum = directory.join("103.csv");
+    let spectrum = directory.join("102.csv");
     std::fs::write(&spectrum, "frequency_hz,PSD[V²/Hz]\n1,2\n2,4\n3,8\n").unwrap();
+    let skipped = directory.join("104.csv");
+    source(&skipped, 2.0);
     std::fs::write(directory.join("readme.txt"), "101: 文件夹工况\n").unwrap();
     std::fs::write(directory.join("保留.vnaproject"), "ignored").unwrap();
     for channel in [1, 4] {
@@ -1499,9 +1501,11 @@ fn data_folder_loads_measurements_and_grouped_dasp_with_report_and_preserves_wor
     run.request(Request::Load { path: directory.clone() });
     let loaded = wait(&run, |view| !view.busy && view.load_report.as_ref().is_some_and(|report| report.finished));
     let report = loaded.load_report.as_ref().unwrap();
-    assert_eq!(report.total, 4);
+    assert_eq!(report.total, 5);
     assert_eq!(report.outcomes.iter().map(|entry| (&entry.path, entry.result.is_ok())).collect::<Vec<_>>(),
-        [(&directory, true), (&time, true), (&bad, false), (&spectrum, true)]);
+        [(&directory, true), (&time, true), (&spectrum, true), (&bad, false)]);
+    assert!(report.stopped_on_error);
+    assert_eq!(report.skipped, [skipped]);
     assert_eq!(loaded.datasets.len(), 2);
     assert_eq!(loaded.datasets[0].dataset.channel_names, ["ai0", "ai3"]);
     assert_eq!(loaded.datasets[0].dataset.values[0].len(), 64);
@@ -1513,7 +1517,148 @@ fn data_folder_loads_measurements_and_grouped_dasp_with_report_and_preserves_wor
     assert!(closed.datasets.is_empty() && closed.tables.is_empty());
     assert!(closed.active_dataset.is_none() && closed.active_table.is_none());
     assert!(closed.workspace_upper.is_empty() && closed.workspace_lower.is_empty());
-    assert_eq!(closed.workspace.curves[0].id, loaded.workspace.curves[0].id);
+    assert!(closed.workspace.curves.is_empty());
+}
+
+#[test]
+fn analysis_source_deletion_and_clear_all_free_curve_capacity_for_reimport() {
+    let folder = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (0..16).map(|file| {
+        let path = folder.path().join(format!("spectrum-{file}.csv"));
+        let columns = if file == 15 { 63 } else { 64 };
+        let mut text = String::from("# plot_kind=psd\nfrequency_hz");
+        for column in 0..columns {
+            text.push_str(&format!(",PSD_{column}[V²/Hz]"));
+        }
+        for frequency in 1..=3 {
+            text.push_str(&format!("\n{frequency}"));
+            for column in 0..columns {
+                text.push_str(&format!(",{}", frequency + column));
+            }
+        }
+        std::fs::write(&path, text).unwrap();
+        path
+    }).collect();
+    for host in [false, true] {
+        let runtime = Runtime::start(vna_ui::Product::Analysis);
+        let request = |request| {
+            let revision = runtime.snapshot().revision;
+            runtime.request(request);
+            idle_after(&runtime, revision)
+        };
+        let added = request(Request::Workspace(WorkspaceRequest::Execute(Command::Add {
+            curve: WorkspaceCurve {
+                id: 0, name: "独立保存的曲线".into(), trace: TraceKind::Psd, unit: "V^2/Hz".into(),
+                data: CurveData::Real { x: vec![1., 2.], y: vec![Some(1.), Some(2.)] },
+                provenance: Provenance::default(), nonpositive_clipped: false,
+            },
+        })));
+        let independent_id = added.workspace.curves[0].id;
+        let load = |paths| if host { Request::LoadHostFiles { paths } } else { Request::LoadMany { paths } };
+        let full = request(load(paths.clone()));
+        assert_eq!(full.tables.len(), 16, "host={host}: {} {:?}\n{}", full.status, full.error,
+            full.load_report.as_ref().unwrap().detail_text());
+        assert_eq!(full.workspace.curves.len(), 1024);
+        let failed = request(load(vec![paths[0].clone()]));
+        let report = failed.load_report.as_ref().unwrap();
+        assert!(report.outcomes[0].result.as_ref().unwrap_err().contains("1024"));
+        assert_eq!(failed.workspace.curves.len(), 1024);
+
+        let first = vec![full.tables[0].id];
+        let removed = request(if host {
+            Request::CloseHostFiles { tables: first, datasets: vec![], clear_plot: false }
+        } else {
+            Request::DeleteAnalysisSources { datasets: vec![], tables: first }
+        });
+        assert_eq!(removed.workspace.curves.len(), 960);
+        assert_eq!(removed.tables.len(), 15);
+        assert_eq!(request(load(vec![paths[0].clone()])).workspace.curves.len(), 1024);
+
+        let cleared = request(if host {
+            Request::CloseHostFiles {
+                tables: runtime.snapshot().tables.iter().map(|entry| entry.id).collect(),
+                datasets: vec![], clear_plot: true,
+            }
+        } else {
+            Request::CloseDataSources
+        });
+        assert!(cleared.tables.is_empty() && cleared.error.is_none() && cleared.load_report.is_none());
+        assert_eq!(cleared.workspace.curves.iter().map(|curve| curve.id).collect::<Vec<_>>(), [independent_id]);
+        for command in [Command::Undo, Command::Redo] {
+            let history = request(Request::Workspace(WorkspaceRequest::Execute(command)));
+            assert!(history.error.is_none(), "{:?}", history.error);
+            assert_eq!(history.workspace.curves.iter().map(|curve| curve.id).collect::<Vec<_>>(), [independent_id]);
+        }
+
+        let reloaded = request(load(paths.clone()));
+        assert_eq!(reloaded.tables.len(), 16);
+        assert_eq!(reloaded.workspace.curves.len(), 1024);
+    }
+}
+
+#[test]
+fn analysis_import_accepts_128_sources_and_reopens_them_from_a_project() {
+    let folder = tempfile::tempdir().unwrap();
+    for time_series in [false, true] {
+        let directory = folder.path().join(if time_series { "time" } else { "spectra" });
+        std::fs::create_dir(&directory).unwrap();
+        let text = if time_series {
+            let mut text = String::from("time_s,AI[V]\n");
+            for index in 0..256 {
+                text.push_str(&format!("{},{}\n", index as f64 / 1024., (index as f64 * 0.13).sin()));
+            }
+            text
+        } else {
+            "# plot_kind=psd\nfrequency_hz,PSD[V²/Hz]\n1,2\n2,4\n3,8\n".into()
+        };
+        let mut paths: Vec<_> = (0..128).map(|index| {
+            let path = directory.join(format!("{index:03}.csv"));
+            std::fs::write(&path, &text).unwrap();
+            path
+        }).collect();
+        let runtime = Runtime::start(vna_ui::Product::Analysis);
+        let request = |request| {
+            let revision = runtime.snapshot().revision;
+            runtime.request(request);
+            idle_after(&runtime, revision)
+        };
+        let counts = |view: &Snapshot| (view.datasets.len(), view.tables.len());
+        let expected = if time_series { (128, 0) } else { (0, 128) };
+        let loaded = request(Request::LoadMany { paths: paths.clone() });
+        assert_eq!(counts(&loaded), expected, "{} {:?}", loaded.status, loaded.error);
+        let project = folder.path().join(if time_series { "time.vnaproject" } else { "spectra.vnaproject" });
+        let saved = request(Request::SaveProject { path: project.clone(), display: Default::default(), modal_draft: None });
+        assert!(saved.error.is_none() && project.is_file(), "{:?}", saved.error);
+        request(Request::CloseDataSources);
+        let reopened = request(Request::Load { path: project });
+        assert_eq!(counts(&reopened), expected, "{:?}", reopened.error);
+
+        request(Request::CloseDataSources);
+        if !time_series {
+            let loaded = request(Request::LoadHostFiles { paths: paths.clone() });
+            assert_eq!(counts(&loaded), expected, "{} {:?}", loaded.status, loaded.error);
+            request(Request::CloseHostFiles {
+                tables: loaded.tables.iter().map(|entry| entry.id).collect(),
+                datasets: vec![], clear_plot: true,
+            });
+        }
+        let loaded = request(Request::Load { path: directory.clone() });
+        assert_eq!(counts(&loaded), expected, "{} {:?}", loaded.status, loaded.error);
+        let extra = directory.join("128.csv");
+        std::fs::write(&extra, &text).unwrap();
+        let full = request(Request::Load { path: extra.clone() });
+        assert!(full.error.as_deref().is_some_and(|error| error.contains("128")));
+        assert_eq!(counts(&full), expected);
+
+        request(Request::CloseDataSources);
+        paths.push(extra);
+        for request_to_reject in [Request::LoadMany { paths }, Request::Load { path: directory }] {
+            let rejected = request(request_to_reject);
+            assert!(rejected.error.as_deref().is_some_and(|error| error.contains("128")));
+            assert_eq!(counts(&rejected), (0, 0));
+            assert!(rejected.workspace.curves.is_empty());
+        }
+    }
 }
 
 #[test]
@@ -2577,7 +2722,7 @@ fn project_with_only_frequency_tables_keeps_exportable_raw_table_and_notes(){
 }
 
 #[test]
-fn selected_workbook_sheets_keep_raw_data_notes_and_curves_after_source_removal() {
+fn selected_workbook_sheets_keep_raw_data_notes_and_curves_for_open_sources() {
     use vna_formats::{external_import::{FrfEncoding, Kind, Options}, tables::{self, Cell, Table}};
 
     let folder = tempfile::tempdir().unwrap();
@@ -2671,7 +2816,8 @@ fn selected_workbook_sheets_keep_raw_data_notes_and_curves_after_source_removal(
     restored.request(Request::RemoveTable { id: transfer_id });
     let closed = idle_after(&restored, revision);
     assert_eq!(closed.active_table, Some(power_id));
-    assert_eq!(closed.workspace.curves.len(), 2);
+    assert_eq!(closed.workspace.curves.len(), 1);
+    assert_eq!(closed.workspace_lower, open.tables[0].plot[1]);
 }
 
 #[test]

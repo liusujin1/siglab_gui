@@ -101,16 +101,19 @@ fn same_curve(a: &WorkspaceCurve, b: &WorkspaceCurve) -> bool {
     }
 }
 
+pub(super) fn original_id(source: &WorkspaceCurve, workspace: &Document) -> Option<u64> {
+    if source.id != 0 { return Some(source.id); }
+    let mut matches = workspace.curves.iter().filter(|curve| same_curve(source, curve)
+        && source.provenance.source_files == curve.provenance.source_files);
+    match (matches.next(), matches.next()) {
+        (Some(curve), None) => Some(curve.id),
+        _ => None,
+    }
+}
+
 pub(crate) fn original_ids(curves: &[WorkspaceCurve], workspace: &Document) -> Result<Vec<u64>> {
-    curves.iter().map(|source| {
-        if source.id != 0 { return Ok(source.id); }
-        let mut matches = workspace.curves.iter().filter(|curve| same_curve(source, curve)
-            && source.provenance.source_files == curve.provenance.source_files);
-        match (matches.next(), matches.next()) {
-            (Some(curve), None) => Ok(curve.id),
-            _ => Err(Error::Invalid("无法唯一匹配旧工程的原始曲线，请重新导入该数据源".into())),
-        }
-    }).collect()
+    curves.iter().map(|source| original_id(source, workspace).ok_or_else(||
+        Error::Invalid("无法唯一匹配旧工程的原始曲线，请重新导入该数据源".into()))).collect()
 }
 
 fn refresh_dataset(mut entry: DatasetEntry, state: &Arc<Mutex<Snapshot>>, workspace: &Arc<Mutex<Workspace>>,

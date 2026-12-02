@@ -7,7 +7,7 @@ use vna_core::{analysis::AnalysisOptions, coupling::{Evaluation, Model}, logs, t
 
 const MAX_EXPANDED: u64 = 2 * 1024 * 1024 * 1024;
 const ENTRY: &str = "project.json";
-pub const MAX_STANDALONE_TABLES: usize = 64;
+pub const MAX_DATA_SOURCES: usize = 128;
 pub const MAX_STANDALONE_TABLE_CELLS: usize = 32_000_000;
 
 /// Embed an imported table and its provenance without serializing its shared raw
@@ -394,7 +394,7 @@ impl Display {
         }
         for selection in [&self.analysis_selection, &self.analysis_plotted_channels].into_iter().flatten() {
             let mut distinct = HashSet::new();
-            if selection.len() > 64 * 256 || selection.iter().any(|key| {
+            if selection.len() > MAX_DATA_SOURCES * 256 || selection.iter().any(|key| {
                 key.dataset == 0 || !valid_curve_label(&key.channel) || !distinct.insert(key)
             }) {
                 return Err(Error::Invalid("工程的分析通道选择无效".into()));
@@ -747,8 +747,8 @@ impl ModalResults {
 }
 impl Document {
     pub fn validate(&self) -> Result<()> {
-        if self.format != "pythonvna-native-project" || self.version != 1 || self.datasets.len() > 64
-            || self.tables.len() > MAX_STANDALONE_TABLES
+        if self.format != "pythonvna-native-project" || self.version != 1 || self.datasets.len() > MAX_DATA_SOURCES
+            || self.tables.len() > MAX_DATA_SOURCES
             || self.title.len() > 4096 || self.notes.len() > 1024 * 1024 {
             return Err(Error::Invalid("Unsupported or oversized native project".into()));
         }

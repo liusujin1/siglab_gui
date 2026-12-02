@@ -302,8 +302,8 @@ mod tests {
         let without_table = wait(1, 0);
         assert!(without_table.active_table.is_none());
         assert_eq!(without_table.datasets[0].source, paths[0]);
-        assert_eq!(without_table.workspace_lower, imported.workspace_lower);
-        assert!(Arc::ptr_eq(&without_table.workspace, &imported.workspace));
+        assert!(without_table.workspace_lower.is_empty());
+        assert!(without_table.workspace.curves.is_empty());
         let closed = paint(vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
         assert!(!closed.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.job.text == "删除选中数据")));

@@ -14,6 +14,8 @@ const SETTLE_SAMPLES: f64 = 128.0;
 const SETTLE_MARGIN_SECONDS: f64 = 0.005;
 const ADC_MIN: i32 = -8388608;
 const ADC_MAX: i32 = 8388607;
+const WIRE_CHANNELS: usize = 4;
+const SCAN_BYTES: usize = WIRE_CHANNELS * std::mem::size_of::<i32>();
 
 #[path = "usb_dasp.rs"]
 pub mod dasp;
@@ -22,6 +24,42 @@ pub mod dasp;
 struct StartupZeros {
     samples: u64,
     complete: bool,
+}
+
+#[derive(Default)]
+struct SampleStream {
+    bytes: VecDeque<u8>,
+    received: u64,
+    last_short: Option<(u64, usize, usize)>,
+}
+
+impl SampleStream {
+    fn append(&mut self, bytes: &[u8], requested: usize) {
+        if bytes.len() < requested {
+            self.last_short = Some((self.received, bytes.len(), requested));
+        }
+        self.received += bytes.len() as u64;
+        self.bytes.extend(bytes.iter().copied());
+    }
+
+    fn read_scan(&mut self, sample: u64) -> Result<[i32; WIRE_CHANNELS]> {
+        let mut scan = [0; WIRE_CHANNELS];
+        for (channel, count) in scan.iter_mut().enumerate() {
+            let mut bytes = [0; 4];
+            for byte in &mut bytes { *byte = self.bytes.pop_front().unwrap(); }
+            *count = i32::from_le_bytes(bytes);
+            if !(ADC_MIN..=ADC_MAX).contains(count) {
+                let offset = sample * SCAN_BYTES as u64 + channel as u64 * 4;
+                let short = self.last_short.map_or_else(|| "无".into(), |(start, length, requested)| {
+                    format!("偏移 {start}，实际 {length}/{requested} 字节")
+                });
+                return Err(Error::Backend(format!(
+                    "USB 样本不符合有符号 24 位格式（样本序号 {sample}，物理通道 ai{channel}，字节偏移 {offset}，\
+                    原始字节 {}，最近一次短传输：{short}）", hex(&bytes))));
+            }
+        }
+        Ok(scan)
+    }
 }
 
 impl StartupZeros {
@@ -194,8 +232,8 @@ pub fn divisor(descriptor: &[u8], requested: f64) -> Result<(u32, f64)> {
 pub struct Usb {
     api: ManuallyDrop<Api>, buffer: ManuallyDrop<Vec<u8>>, handle: Handle,
     context: Handle, pending: bool, running: bool, uncertain: bool, claimed: bool,
-    profile: serde_json::Value, session: SessionConfig, stream_channels: usize,
-    rate: f64, fifo: VecDeque<u8>, index: u64, samples: u64, started_ns: u64,
+    profile: serde_json::Value, session: SessionConfig,
+    rate: f64, stream: SampleStream, index: u64, samples: u64, started_ns: u64,
     lease: isize, selected: Vec<Input>,
     profile_digest: String, device_identity: String,
     startup_zeros: Option<StartupZeros>, settled_seconds: f64,
@@ -286,8 +324,8 @@ impl Usb {
     fn open_driver(profile: serde_json::Value, profile_digest: String) -> Result<Self> {
         Ok(Self { api: ManuallyDrop::new(Api::load()?), buffer: ManuallyDrop::new(vec![0;512]),
             handle: std::ptr::null_mut(), context: std::ptr::null_mut(), pending: false, running: false,
-            uncertain: false, claimed: false, profile, session: SessionConfig::default(), stream_channels: 4,
-            rate: 0.0, fifo: VecDeque::new(), index: 0, samples: 0, started_ns: 0, lease: 0, selected: vec![],
+            uncertain: false, claimed: false, profile, session: SessionConfig::default(),
+            rate: 0.0, stream: SampleStream::default(), index: 0, samples: 0, started_ns: 0, lease: 0, selected: vec![],
             profile_digest, device_identity: String::new(),
             startup_zeros: None, settled_seconds: 0.0 })
     }
@@ -387,8 +425,7 @@ impl Backend for Usb {
         let (_, rate) = divisor(&descriptor, session.acquisition.sample_rate)?;
         self.rate = rate; self.session = session.clone(); self.session.acquisition.sample_rate = rate;
         let channels = self.profile["channels"].as_array().ok_or_else(|| Error::Invalid("Profile has no channels".into()))?;
-        self.stream_channels = channels.len();
-        if self.stream_channels != 4 { return Err(Error::Invalid("USB2404 profile must describe all four streams".into())); }
+        if channels.len() != WIRE_CHANNELS { return Err(Error::Invalid("USB2404 profile must describe all four streams".into())); }
         for channel in session.ai_channels.iter().filter(|c| c.enabled) {
             let physical = channel.physical_name.rsplit('/').next().unwrap_or(&channel.name);
             let index: usize = physical.trim_start_matches("ai").parse().map_err(|_| Error::Invalid("Invalid USB physical channel".into()))?;
@@ -445,7 +482,7 @@ impl Backend for Usb {
         if stop.load(Ordering::Acquire) { return Ok(false); }
         self.exchange(0x49, &payload, true)?;
         let initialized = Instant::now();
-        let size = ((self.rate * self.stream_channels as f64 * 4.0 * 0.1) as usize / 512 * 512).clamp(512,16384);
+        let size = ((self.rate * SCAN_BYTES as f64 * 0.1) as usize / 512 * 512).clamp(512,16384);
         *self.buffer = vec![0; size];
         checked(unsafe { (self.api.clear_halt)(self.handle, 0x82) }, "clear stream endpoint")?;
         if !settle(initialized, Duration::from_secs_f64(SETTLE_SAMPLES / self.rate + SETTLE_MARGIN_SECONDS), stop) {
@@ -455,15 +492,15 @@ impl Backend for Usb {
         self.startup_zeros = self.selected.iter().all(|input| input.zero_count == 0.0).then(StartupZeros::default);
         self.exchange(0x53, &[], true)?;
         self.running = true; self.uncertain = false; self.started_ns = vna_formats::recording::unix_ns();
-        self.samples = 0; self.index = 0; self.fifo.clear(); self.submit()?;
+        self.samples = 0; self.index = 0; self.stream = SampleStream::default(); self.submit()?;
         Ok(true)
     }
     fn read(&mut self, stop: &AtomicBool) -> Result<Option<Frame>> {
         if !self.running || stop.load(Ordering::Acquire) { return Ok(None); }
         let deadline = Instant::now() + Duration::from_secs(5);
         let scans = (self.rate * 0.025).round().max(1.0) as usize;
-        let needed = scans * self.stream_channels * 4;
-        while self.fifo.len() < needed {
+        let needed = scans * SCAN_BYTES;
+        while self.stream.bytes.len() < needed {
             if stop.load(Ordering::Acquire) { return Ok(None); }
             if Instant::now() >= deadline { return Err(Error::Backend("USB stream timed out".into())); }
             if !self.pending { self.submit()?; }
@@ -472,20 +509,12 @@ impl Backend for Usb {
             self.pending = false;
             let n = checked(n, "sample read")? as usize;
             if n == 0 || n > self.buffer.len() { return Err(Error::Backend("Invalid USB sample block length".into())); }
-            self.fifo.extend(self.buffer[..n].iter().copied());
+            self.stream.append(&self.buffer[..n], self.buffer.len());
             if !stop.load(Ordering::Acquire) { self.submit()?; }
         }
         let mut volts = vec![Vec::with_capacity(scans); self.selected.len()];
-        for _ in 0..scans {
-            let mut raw = [0i32; 4];
-            for value in &mut raw {
-                let mut bytes = [0u8;4];
-                for b in &mut bytes { *b = self.fifo.pop_front().unwrap(); }
-                *value = i32::from_le_bytes(bytes);
-                if !(ADC_MIN..=ADC_MAX).contains(value) {
-                    return Err(Error::Backend("USB sample is not a sign-extended 24-bit count".into()));
-                }
-            }
+        for offset in 0..scans {
+            let raw = self.stream.read_scan(self.samples + offset as u64)?;
             if let Some(zeros) = &mut self.startup_zeros { zeros.observe(&raw); }
             for (i, input) in self.selected.iter().enumerate() { volts[i].push(input.volts(raw[input.index])); }
         }
@@ -646,6 +675,21 @@ mod tests {
         assert_eq!(divisor(&descriptor, 1000.0).unwrap(), (64,1000.0));
         assert!(divisor(&descriptor, f64::NAN).is_err());
         assert!(reply(&[0x21,b'S',b'O',b'K',0,13], b'S', true).is_err());
+    }
+    #[test]
+    fn sample_stream_preserves_split_scans_and_reports_invalid_word_location() {
+        let good = [ADC_MIN, ADC_MAX, -1, 17];
+        let bad = [0, 17, 0x0080_0000, 0];
+        let wire: Vec<u8> = good.into_iter().chain(bad).flat_map(i32::to_le_bytes).collect();
+        let mut stream = SampleStream::default();
+        stream.append(&wire[..13], 16);
+        stream.append(&wire[13..29], 16);
+        stream.append(&wire[29..], 3);
+        assert_eq!(stream.read_scan(0).unwrap(), good);
+        let error = stream.read_scan(1).unwrap_err().to_string();
+        for detail in ["样本序号 1", "物理通道 ai2", "字节偏移 24", "00008000", "偏移 0，实际 13/16 字节"] {
+            assert!(error.contains(detail), "{error}");
+        }
     }
     #[test]
     fn usb_probe_reads_descriptor_firmware_and_selected_channels_only() {

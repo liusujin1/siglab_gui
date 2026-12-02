@@ -367,29 +367,38 @@ fn modal_folder_loads_vna_and_mat_through_the_shared_dataset_store() {
     for name in ["测量 A.vna", "测量 B.mat", "忽略.txt"] {
         std::fs::copy(&sample, directory.path().join(name)).unwrap();
     }
-    let runtime = Runtime::start_three_plot_analysis();
-    runtime.request(Request::LoadModalFiles {
-        files: FilesToLoad::Folder(directory.path().into()),
-    });
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let snapshot = loop {
-        let snapshot = runtime.snapshot();
-        assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
-        if !snapshot.busy
-            && snapshot
-                .load_report
-                .as_ref()
-                .is_some_and(|report| report.finished)
-        {
-            break snapshot;
+    let open_folder = || {
+        let runtime = Runtime::start_three_plot_analysis();
+        runtime.request(Request::LoadModalFiles {
+            files: FilesToLoad::Folder(directory.path().into()),
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let snapshot = runtime.snapshot();
+            assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+            if !snapshot.busy && snapshot.load_report.as_ref().is_some_and(|report| report.finished) {
+                break snapshot;
+            }
+            assert!(Instant::now() < deadline, "{}", snapshot.status);
+            std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(Instant::now() < deadline, "{}", snapshot.status);
-        std::thread::sleep(Duration::from_millis(10));
     };
+    let snapshot = open_folder();
     assert_eq!(snapshot.datasets.len(), 2, "{}", snapshot.status);
     for (entry, name) in snapshot.datasets.iter().zip(["测量 A.vna", "测量 B.mat"]) {
         assert_eq!(entry.source.file_name().unwrap(), name);
         assert!(is_modal_file(&snapshot, entry));
         assert!(file_measurements(&snapshot, entry).len() >= 3);
     }
+
+    let bad = directory.path().join("测量 Z.vna");
+    std::fs::write(&bad, b"broken").unwrap();
+    let stopped = open_folder();
+    assert_eq!(stopped.datasets.len(), 1);
+    let report = stopped.load_report.as_ref().unwrap();
+    assert!(report.stopped_on_error);
+    assert_eq!(report.outcomes.len(), 2);
+    assert_eq!(report.outcomes[1].path, bad);
+    assert!(report.outcomes[1].result.is_err());
+    assert_eq!(report.skipped, [directory.path().join("测量 B.mat")]);
 }

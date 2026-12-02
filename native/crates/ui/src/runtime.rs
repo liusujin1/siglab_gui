@@ -6,7 +6,7 @@ use vna_core::{dsp::Processor, protocol::{self, Command, Device, Event},
     analysis::{self, AnalysisOptions, AnalysisResult},
     workspace::batch::BatchStep,
     trigger::TriggerBuffer, Dataset, Error, Frame, Measurement, Result, SessionConfig};
-use vna_formats::{project::{ProjectImport, TableEntry, MAX_STANDALONE_TABLE_CELLS, MAX_STANDALONE_TABLES}, recording::RecordingWriter};
+use vna_formats::{project::{ProjectImport, TableEntry, MAX_DATA_SOURCES, MAX_STANDALONE_TABLE_CELLS}, recording::RecordingWriter};
 #[path = "project_runtime.rs"]
 mod project;
 #[path = "analysis_transfer.rs"]
@@ -1318,9 +1318,10 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                     }
                     Request::RemoveDataset{id}=>{
                         if host.is_some()||offline.is_some(){return Err(Error::Invalid("请先停止当前任务".into()));}
+                        let mut workspace = workspace.lock().unwrap_or_else(|error| error.into_inner());
                         update(&state,|view|{
                             let index=view.datasets.iter().position(|v|v.id==id).unwrap_or(0);
-                            view.datasets.retain(|v|v.id!=id);
+                            release_data_sources(view, &mut workspace, |entry| entry.id == id, |_| false);
                             if view.active_dataset==Some(id){
                                 if let Some(entry)=view.datasets.get(index.min(view.datasets.len().saturating_sub(1))).cloned(){
                                     activate_dataset(view,&entry);
@@ -1337,11 +1338,11 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                         if host.is_some() || offline.is_some() {
                             return Err(Error::Invalid("请先停止当前任务".into()));
                         }
+                        let mut workspace = workspace.lock().unwrap_or_else(|error| error.into_inner());
                         update(&state, |view| {
-                            let before = view.datasets.len() + view.tables.len();
-                            view.datasets.retain(|entry| !datasets.contains(&entry.id));
-                            view.tables.retain(|entry| !tables.contains(&entry.id));
-                            let deleted = before - view.datasets.len() - view.tables.len();
+                            let (datasets_removed, tables_removed) = release_data_sources(view, &mut workspace,
+                                |entry| datasets.contains(&entry.id), |entry| tables.contains(&entry.id));
+                            let deleted = datasets_removed + tables_removed;
                             if deleted > 0 {
                                 view.selected_transfer = None;
                                 view.analysis_delete_revision = view.revision + 1;
@@ -1370,8 +1371,9 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                     }
                     Request::RemoveTable { id } => {
                         if host.is_some() || offline.is_some() { return Err(Error::Invalid("请先停止当前任务".into())); }
+                        let mut workspace = workspace.lock().unwrap_or_else(|error| error.into_inner());
                         update(&state, |view| {
-                            view.tables.retain(|entry| entry.id != id);
+                            release_data_sources(view, &mut workspace, |_| false, |entry| entry.id == id);
                             if view.active_table == Some(id) {
                                 if let Some(entry) = view.tables.last().cloned() {
                                     activate_table(view, &entry);
@@ -1388,11 +1390,13 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                         if host.is_some() || offline.is_some() {
                             return Err(Error::Invalid("请先停止当前任务".into()));
                         }
+                        let mut workspace = workspace.lock().unwrap_or_else(|error| error.into_inner());
                         update(&state, |view| {
-                            view.datasets.clear();
-                            view.tables.clear();
+                            release_data_sources(view, &mut workspace, |_| true, |_| true);
                             view.log_page = None;
                             clear_data_selection(view);
+                            view.selected_transfer = None;
+                            view.load_report = None;
                             view.project_display = None;
                             view.status = "已关闭全部数据源".into();
                         });
@@ -3262,8 +3266,8 @@ fn load_many(
     workspace: &Arc<Mutex<vna_core::workspace::Workspace>>, cancel: &Arc<AtomicBool>,
     host_files: bool,
 ) -> Result<()> {
-    if !(1..=64).contains(&paths.len()) {
-        return Err(Error::Invalid("每批支持 1 到 64 个数据源".into()));
+    if !(1..=MAX_DATA_SOURCES).contains(&paths.len()) {
+        return Err(Error::Invalid(format!("每批支持 1 到 {MAX_DATA_SOURCES} 个数据源")));
     }
     let mut report = LoadReport { total: paths.len(), ..Default::default() };
     update(state, |view| {
@@ -3277,13 +3281,11 @@ fn load_many(
             report.skipped.extend(paths);
             break;
         }
-        let previous_ids = if host_files {
-            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-            update(state, |view| view.status = format!("{} · {name} · 已成功 {} 个", report.summary(), report.outcomes.len()));
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        update(state, |view| view.status = format!("{} · {name} · 已成功 {} 个", report.summary(), report.outcomes.len()));
+        let previous_ids = {
             let view = state.lock().unwrap_or_else(|error| error.into_inner());
-            Some((view.next_table_id, view.next_dataset_id))
-        } else {
-            None
+            (view.next_table_id, view.next_dataset_id)
         };
         let is_session = path.extension().is_some_and(|extension| {
             ["vnaproject", "vnamodal", "vnamimo"].iter().any(|value| extension.eq_ignore_ascii_case(value))
@@ -3297,10 +3299,10 @@ fn load_many(
             load(&path, state, workspace, cancel)
         };
         if cancel.load(Ordering::Relaxed) {
-            let committed = previous_ids.is_some_and(|ids| {
+            let committed = {
                 let view = state.lock().unwrap_or_else(|error| error.into_inner());
-                ids != (view.next_table_id, view.next_dataset_id)
-            });
+                previous_ids != (view.next_table_id, view.next_dataset_id)
+            };
             if !committed {
                 report.skipped.push(path);
                 report.skipped.extend(paths);
@@ -3309,7 +3311,7 @@ fn load_many(
         }
         let failed = result.is_err();
         report.outcomes.push(LoadOutcome { path, result: result.map_err(|error| error.to_string()) });
-        if host_files && failed {
+        if failed {
             report.skipped.extend(paths);
             report.stopped_on_error = !report.skipped.is_empty();
             break;
@@ -3364,23 +3366,19 @@ fn load_folder(
         let source = entry.path();
         if vna_formats::dasp::is_recording_parameter(&source) {
             has_dasp = true;
-            if inputs.len() == 64 {
-                return Err(Error::Invalid("目录含有超过 64 个数据源，请分批选择文件".into()));
+        } else if source.file_name().is_some_and(|name| name.eq_ignore_ascii_case("readme.txt")) {
+            continue;
+        } else {
+            let extension = source.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
+            if matches!(extension.as_str(), "vna" | "mat" | "h5" | "hdf5" | "npz" | "csv" | "txt"
+                | "dat" | "sdm" | "xlsx" | "xls" | "xlsb" | "ods" | "rpt" | "para" | "json")
+                || matches!(extension.as_str(), "zip" | "gz") && vna_formats::recording::is_standalone(&source).unwrap_or(false)
+            {
+                inputs.push(source);
             }
-            continue;
         }
-        if source.file_name().is_some_and(|name| name.eq_ignore_ascii_case("readme.txt")) {
-            continue;
-        }
-        let extension = source.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
-        if matches!(extension.as_str(), "vna" | "mat" | "h5" | "hdf5" | "npz" | "csv" | "txt"
-            | "dat" | "sdm" | "xlsx" | "xls" | "xlsb" | "ods" | "rpt" | "para" | "json")
-            || matches!(extension.as_str(), "zip" | "gz") && vna_formats::recording::is_standalone(&source).unwrap_or(false)
-        {
-            inputs.push(source);
-        }
-        if inputs.len() + usize::from(has_dasp) > 64 {
-            return Err(Error::Invalid("目录含有超过 64 个数据源，请分批选择文件".into()));
+        if inputs.len() + usize::from(has_dasp) > MAX_DATA_SOURCES {
+            return Err(Error::Invalid(format!("目录含有超过 {MAX_DATA_SOURCES} 个数据源，请分批选择文件")));
         }
     }
     if has_dasp { inputs.push(path.into()); }
@@ -3563,8 +3561,8 @@ fn publish_import(path: &Path, imported: vna_formats::external_import::Imported,
         let view = state.lock().unwrap_or_else(|e| e.into_inner());
         let cells = view.tables.iter().map(TableEntry::cell_count)
             .fold(entry.cell_count(), usize::saturating_add);
-        if view.tables.len() >= MAX_STANDALONE_TABLES || view.next_table_id == u64::MAX {
-            return Err(Error::Invalid("已达到工程原始表格数量上限，请关闭不使用的数据源".into()));
+        if view.tables.len() >= MAX_DATA_SOURCES || view.next_table_id == u64::MAX {
+            return Err(Error::Invalid(format!("最多打开 {MAX_DATA_SOURCES} 个原始表格，请关闭不使用的数据源")));
         }
         if cells > MAX_STANDALONE_TABLE_CELLS {
             return Err(Error::Invalid(format!(
@@ -3610,82 +3608,93 @@ fn close_host_files(
     state: &Arc<Mutex<Snapshot>>, workspace: &Arc<Mutex<vna_core::workspace::Workspace>>,
     tables: &[u64], datasets: &[u64], clear_plot: bool,
 ) {
-    let (tables, datasets) = {
-        let view = state.lock().unwrap_or_else(|error| error.into_inner());
-        let is_host = |imported: &vna_formats::external_import::Imported| {
-            imported.options.as_ref().is_some_and(|options| options.host_analysis)
-        };
-        let tables = view.tables.iter().filter(|entry| tables.contains(&entry.id) && is_host(&entry.imported.0))
-            .cloned().collect::<Vec<_>>();
-        let datasets = view.datasets.iter().filter(|entry| datasets.contains(&entry.id)
-            && entry.imported.as_deref().is_some_and(is_host)).cloned().collect::<Vec<_>>();
-        (tables, datasets)
+    let is_host = |imported: &vna_formats::external_import::Imported| {
+        imported.options.as_ref().is_some_and(|options| options.host_analysis)
     };
-    if tables.is_empty() && datasets.is_empty() {
-        if clear_plot {
-            update(state, |view| { view.log_page = None; view.error = None; view.load_report = None; });
-        }
-        return;
-    }
-
     let mut workspace = workspace.lock().unwrap_or_else(|error| error.into_inner());
-    let imported = tables.iter().map(|entry| entry.imported.0.as_ref())
-        .chain(datasets.iter().filter_map(|entry| entry.imported.as_deref()));
-    let mut ids: HashSet<_> = datasets.iter().flat_map(|entry| entry.source_curve_ids.iter().copied()).collect();
-    let mut log_keys = HashSet::new();
-    for source in imported {
-        for curve in &source.curves {
-            if curve.id != 0 {
-                ids.insert(curve.id);
-            } else if let Ok(found) = source_refresh::original_ids(std::slice::from_ref(curve), &workspace.document) {
-                ids.extend(found);
-            }
-            if let Some(key) = curve.provenance.metadata.get("log_source").and_then(serde_json::Value::as_str) {
-                log_keys.insert(key.to_owned());
-            }
-        }
-    }
-    workspace.close_source_curves(&ids, &log_keys);
-    let document = Arc::clone(&workspace.document);
-    let (undo, redo) = (workspace.can_undo(), workspace.can_redo());
-    drop(workspace);
-
-    let table_ids: HashSet<_> = tables.iter().map(|entry| entry.id).collect();
-    let dataset_ids: HashSet<_> = datasets.iter().map(|entry| entry.id).collect();
     update(state, |view| {
-        view.tables.retain(|entry| !table_ids.contains(&entry.id));
-        view.datasets.retain(|entry| !dataset_ids.contains(&entry.id));
-        view.workspace = document;
-        view.workspace_can_undo = undo;
-        view.workspace_can_redo = redo;
-        if view.active_table.is_some_and(|id| table_ids.contains(&id))
-            || view.active_dataset.is_some_and(|id| dataset_ids.contains(&id))
+        let (datasets_removed, tables_removed) = release_data_sources(view, &mut workspace,
+            |entry| datasets.contains(&entry.id) && entry.imported.as_deref().is_some_and(is_host),
+            |entry| tables.contains(&entry.id) && is_host(&entry.imported.0));
+        let deleted = datasets_removed + tables_removed;
+        if view.active_dataset.is_some_and(|id| !view.datasets.iter().any(|entry| entry.id == id))
+            || view.active_table.is_some_and(|id| !view.tables.iter().any(|entry| entry.id == id))
         {
             let plots = view.take_plot_assignments();
             clear_data_selection(view);
             view.restore_plot_assignments(plots);
         }
-        for plot in [&mut view.workspace_upper, &mut view.workspace_lower, &mut view.workspace_third] {
-            plot.retain(|id| !ids.contains(id));
+        if clear_plot { view.log_page = None; }
+        if datasets_removed != 0 { view.selected_transfer = None; }
+        if clear_plot || deleted != 0 {
+            view.error = None;
+            view.load_report = None;
         }
-        for log in [&mut view.log_upper, &mut view.log_lower, &mut view.log_third] {
-            if log.as_ref().is_some_and(|plot| plot.curves.iter().any(|curve| ids.contains(&curve.id))) {
-                *log = None;
+        if deleted != 0 { view.status = format!("已关闭 {deleted} 个上位机数据源"); }
+    });
+}
+
+fn release_data_sources(
+    view: &mut Snapshot, workspace: &mut vna_core::workspace::Workspace,
+    remove_dataset: impl Fn(&DatasetEntry) -> bool, remove_table: impl Fn(&TableEntry) -> bool,
+) -> (usize, usize) {
+    fn dataset_curves(entry: &DatasetEntry) -> impl Iterator<Item = u64> + '_ {
+        entry.source_curve_ids.iter().chain(&entry.vna_curves).chain(&entry.archived_spectra)
+            .chain(&entry.attached_lower).copied()
+    }
+
+    let mut ids = HashSet::new();
+    let mut log_keys = HashSet::new();
+    let original_id = |curve: &vna_core::workspace::WorkspaceCurve| {
+        source_refresh::original_id(curve, &workspace.document)
+    };
+    let mut collect_import = |source: &vna_formats::external_import::Imported, ids: &mut HashSet<u64>| {
+        for curve in &source.curves {
+            ids.extend(original_id(curve));
+            if let Some(key) = curve.provenance.metadata.get("log_source").and_then(serde_json::Value::as_str) {
+                log_keys.insert(key.to_owned());
             }
         }
-        if clear_plot || view.log_page.as_ref().is_some_and(|plot| plot.curves.iter()
-            .any(|curve| ids.contains(&curve.data.id) || !view.workspace.log_sources.contains_key(&curve.selection.0)))
-        {
-            view.log_page = None;
-        }
-        view.workspace_result_plot = None;
-        if !dataset_ids.is_empty() {
-            view.selected_transfer = None;
-        }
-        view.error = None;
-        view.load_report = None;
-        view.status = format!("已关闭 {} 个上位机数据源", table_ids.len() + dataset_ids.len());
+    };
+    let before = (view.datasets.len(), view.tables.len());
+    view.datasets.retain(|entry| {
+        if !remove_dataset(entry) { return true; }
+        ids.extend(dataset_curves(entry));
+        if let Some(source) = &entry.imported { collect_import(source, &mut ids); }
+        false
     });
+    view.tables.retain(|entry| {
+        if !remove_table(entry) { return true; }
+        collect_import(&entry.imported.0, &mut ids);
+        false
+    });
+    let removed = (before.0 - view.datasets.len(), before.1 - view.tables.len());
+    if ids.is_empty() && log_keys.is_empty() { return removed; }
+    for id in view.datasets.iter().flat_map(|entry| dataset_curves(entry)
+        .chain(entry.imported.iter().flat_map(|source| source.curves.iter().filter_map(original_id))))
+        .chain(view.tables.iter().flat_map(|entry| entry.imported.0.curves.iter().filter_map(original_id)))
+    {
+        ids.remove(&id);
+    }
+    workspace.close_source_curves(&ids, &log_keys);
+    view.workspace = Arc::clone(&workspace.document);
+    view.workspace_can_undo = workspace.can_undo();
+    view.workspace_can_redo = workspace.can_redo();
+    view.workspace_result_plot = None;
+    for plot in [&mut view.workspace_upper, &mut view.workspace_lower, &mut view.workspace_third] {
+        plot.retain(|id| !ids.contains(id));
+    }
+    for log in [&mut view.log_upper, &mut view.log_lower, &mut view.log_third] {
+        if log.as_ref().is_some_and(|plot| plot.curves.iter().any(|curve| ids.contains(&curve.id))) {
+            *log = None;
+        }
+    }
+    if view.log_page.as_ref().is_some_and(|plot| plot.curves.iter()
+        .any(|curve| ids.contains(&curve.data.id) || !view.workspace.log_sources.contains_key(&curve.selection.0)))
+    {
+        view.log_page = None;
+    }
+    removed
 }
 
 fn clear_data_selection(view: &mut Snapshot) {
@@ -3879,7 +3888,10 @@ fn publish_dataset(dataset:Arc<Dataset>,path:&Path,state:&Arc<Mutex<Snapshot>>,c
     let cached=current.datasets.iter().map(|entry|entry.dataset.values.iter().map(Vec::len).sum::<usize>()).sum::<usize>();
     let archived = current.datasets.iter().filter_map(|entry| entry.recorded_vna.as_ref())
         .chain(recorded_vna.as_ref()).map(|entry| entry.bin_values()).fold(0, usize::saturating_add);
-    if current.datasets.len()>=64||cached.saturating_add(size)>16_000_000||archived>16_000_000 {
+    if current.datasets.len() >= MAX_DATA_SOURCES {
+        return Err(Error::Invalid(format!("最多打开 {MAX_DATA_SOURCES} 个数据集，请关闭不使用的数据源")));
+    }
+    if cached.saturating_add(size)>16_000_000||archived>16_000_000 {
         return Err(Error::Invalid("已载入的数据量较大，请先关闭不使用的数据集后再导入".into()));
     }
     drop(current);

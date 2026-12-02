@@ -2378,9 +2378,9 @@ impl VnaEguiApp {
                             .clamp_range(analysis_main_controls::FFT_RANGE)
                             .update_while_editing(false));
                         let size = egui::vec2(cols[2].available_width(), control_height);
-                        if theme::centered_button(&mut cols[2], size, count > 0,
+                        if theme::centered_button(&mut cols[2], size, count > 0 && !self.snapshot.busy,
                             egui::Button::new(egui::RichText::new("清空全部").color(Color32::WHITE).strong()).fill(p.danger))
-                            .on_hover_text("关闭数据集和原始表格，保留曲线工作区").clicked()
+                            .on_hover_text("关闭数据集和原始表格，释放随数据源导入的曲线").clicked()
                         {
                             self.runtime.request(Request::CloseDataSources);
                             self.analysis_selection.restore(None);

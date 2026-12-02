@@ -232,7 +232,7 @@ fn acquisition_window_restores_user_defaults_without_opening_a_device() {
 }
 
 #[test]
-fn multi_file_import_keeps_successes_while_reporting_invalid_files() {
+fn multi_file_import_preserves_successes_and_stops_at_first_failure() {
     use vna_ui::runtime::{Request, Runtime};
     let directory = tempfile::tempdir().unwrap();
     let first = directory.path().join("第一组.csv");
@@ -242,7 +242,7 @@ fn multi_file_import_keeps_successes_while_reporting_invalid_files() {
     std::fs::write(&first, "time_s,ai0\n0,2\n0.01,1\n0.02,4\n0.03,3\n").unwrap();
     std::fs::write(&bad, "time_s,ai0\n0,1\n0.01,2\n0.02,\n").unwrap();
     std::fs::write(&last, "time_s,ai1\n0,6\n0.02,5\n0.04,8\n0.06,9\n").unwrap();
-    let paths = vec![first.clone(), bad, project, last.clone()];
+    let paths = vec![first.clone(), bad.clone(), project.clone(), last.clone()];
     let runtime = Runtime::start(vna_ui::Product::Analysis);
     runtime.request(Request::LoadMany { paths: paths.clone() });
     let started = Instant::now();
@@ -253,17 +253,17 @@ fn multi_file_import_keeps_successes_while_reporting_invalid_files() {
         std::thread::sleep(Duration::from_millis(5));
     };
     assert!(snapshot.error.is_none());
-    assert_eq!(snapshot.datasets.len(), 2);
+    assert_eq!(snapshot.datasets.len(), 1);
     assert_eq!(snapshot.datasets[0].source, first);
-    assert_eq!(snapshot.datasets[1].source, last);
-    assert_eq!(snapshot.active_dataset, Some(snapshot.datasets[1].id));
+    assert_eq!(snapshot.active_dataset, Some(snapshot.datasets[0].id));
     let report = snapshot.load_report.unwrap();
     assert_eq!(report.total, 4);
-    assert!(report.outcomes.iter().zip(paths).all(|(item, path)| item.path == path));
+    assert!(report.stopped_on_error);
+    assert_eq!(report.outcomes.iter().map(|item| &item.path).collect::<Vec<_>>(), [&first, &bad]);
+    assert_eq!(report.skipped, [project, last]);
     assert!(report.outcomes[0].result.is_ok());
     assert!(report.outcomes[1].result.is_err());
-    assert!(report.outcomes[2].result.as_ref().unwrap_err().contains("单独打开"));
-    assert!(report.outcomes[3].result.is_ok());
+    assert!(report.detail_text().contains("上一文件加载失败，未读取"));
 }
 
 #[test]
