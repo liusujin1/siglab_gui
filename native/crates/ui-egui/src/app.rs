@@ -1227,12 +1227,12 @@ impl VnaEguiApp {
         }
         let Some(path) = paths.pop() else { return; };
         let project = path.extension().is_some_and(|value| value.eq_ignore_ascii_case("vnaproject"));
-        let (mut request, destination) = open_path(self.product, path);
-        if let Request::LoadModalSession { previous_dataset_ids, .. } = &mut request {
-            let Some(ids) = self.modal_state.confirm_session_import(&self.snapshot) else {
-                return;
-            };
-            *previous_dataset_ids = ids;
+        let (request, destination) = open_path(self.product, path);
+        if let Request::LoadModalSession { path, .. } = request {
+            if self.modal_state.begin_session_import(path, &self.snapshot, &self.runtime) {
+                self.page = destination;
+            }
+            return;
         }
         if destination == NavPage::Workspace {
             self.mimo_state.open_imported_model();
@@ -1709,8 +1709,9 @@ impl VnaEguiApp {
         if !self.show_third_party_notices { return; }
         static LINES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
         let lines = LINES.get_or_init(|| THIRD_PARTY_NOTICES.lines().collect());
-        egui::Window::new("第三方声明")
+        theme::dialog_window(ctx, "第三方声明")
             .open(&mut self.show_third_party_notices)
+            .collapsible(true)
             .default_size([650., 400.])
             .show(ctx, |ui| {
                 let line_height = ui.text_style_height(&egui::TextStyle::Monospace);
@@ -2796,7 +2797,8 @@ impl VnaEguiApp {
     fn render_analysis_advanced(&mut self, ctx: &egui::Context, p: Palette) {
         if !self.show_analysis_advanced { return; }
         let mut open = self.show_analysis_advanced;
-        egui::Window::new("更多参数与 IDE 标定").open(&mut open)
+        theme::dialog_window(ctx, "更多参数与 IDE 标定").open(&mut open)
+            .collapsible(true)
             .default_width(410.).vscroll(true).show(ctx, |ui| self.render_processing_controls(ui, p));
         self.show_analysis_advanced = open;
     }
@@ -4179,10 +4181,10 @@ fn close_dialog(ctx: &egui::Context, p: Palette, opened: bool) -> Option<CloseAc
     egui::Area::new(egui::Id::new("close_confirmation")).order(egui::Order::Foreground)
         .fixed_pos(screen.min).show(ctx, |ui| {
             let (backdrop, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
-            ui.painter().rect_filled(backdrop, 0., Color32::from_black_alpha(90));
+            ui.painter().rect_filled(backdrop, 0., theme::DIALOG_BACKDROP);
             let rect = egui::Rect::from_center_size(screen.center(), egui::vec2(370., 130.));
             ui.allocate_ui_at_rect(rect, |ui| {
-                egui::Frame::popup(ui.style()).inner_margin(Margin::same(14.)).show(ui, |ui| {
+                theme::dialog_frame(ui.style()).inner_margin(Margin::same(14.)).show(ui, |ui| {
                     ui.set_min_width(rect.width() - 28.);
                     ui.label(egui::RichText::new("关闭 Python VNA").color(p.text).strong());
                     ui.label("要关闭主界面吗？");
@@ -7609,6 +7611,9 @@ impl VnaEguiApp {
         self.foundation_state.render_detached(ctx, p, &mut self.status_toast);
         self.mimo_state.render_detached(ctx, p, &mut self.status_toast);
         if self.device_dialog.is_none() { self.handle_dropped_files(ctx); }
+        if self.modal_state.render_session_import_confirmation(ctx, &self.snapshot, &self.runtime) {
+            self.page = NavPage::Modal;
+        }
         self.render_device_dialog(ctx);
         self.render_acquisition_setup(ctx, p);
         if let Some((session, path)) = self.acq_state.render_dasp_dialog(ctx, &self.session_draft, !working, p, &mut self.status_toast) {

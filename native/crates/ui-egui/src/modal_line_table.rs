@@ -142,9 +142,10 @@ impl LineTable {
                 action = Action::Changed;
                 *status = Some("已新增连线行".into());
             }
-            ui.label("行号");
+            ui.add(egui::Label::new("行号").wrap(false));
             ui.add(
                 egui::TextEdit::singleline(&mut self.delete_row)
+                    .vertical_align(egui::Align::Center)
                     .desired_width(43.0)
                     .hint_text("行号"),
             );
@@ -201,6 +202,7 @@ impl LineTable {
                                     let edit = ui.add_sized(
                                         [headers[2 + column].1, height],
                                         egui::TextEdit::singleline(endpoint)
+                                            .vertical_align(egui::Align::Center)
                                             .desired_width(0.)
                                             .id_source(("modal_line_endpoint", index, column)),
                                     );
@@ -215,6 +217,7 @@ impl LineTable {
                                 response |= ui.add_sized(
                                     [headers[4].1, height],
                                     egui::TextEdit::singleline(&mut row.source)
+                                        .vertical_align(egui::Align::Center)
                                         .desired_width(0.)
                                         .id_source(("modal_line_source", index)),
                                 );
@@ -289,6 +292,40 @@ mod tests {
 
     fn line(left: &str, right: &str, source: &str) -> LineRow {
         LineRow::new([left.into(), right.into()], source)
+    }
+
+    #[test]
+    fn line_table_centers_labels_and_editors_in_their_rows() {
+        for scale in [1., 1.5, 2.] {
+            let ctx = egui::Context::default();
+            crate::theme::install_cjk_fonts(&ctx);
+            crate::theme::apply_theme(&ctx, false);
+            let mut table = LineTable {
+                rows: vec![line("P01", "P02", "manual")],
+                delete_row: "999".into(),
+                ..Default::default()
+            };
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480., 280.))),
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+            let mut render = |ctx: &egui::Context| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    table.render(ui, &["P01", "P02"], &["P01", "P02"], Palette::of(false), &mut None);
+                });
+            };
+            let _ = ctx.run(input.clone(), &mut render);
+            let output = ctx.run(input, render);
+            let text_y = |label: &str| {
+                crate::plot::tests::shape_label(&output.shapes, label)
+                    .unwrap_or_else(|| panic!("missing {label} at {scale}x")).y
+            };
+            for (first, second) in [("1", "P01"), ("1", "P02"), ("1", "manual"), ("行号", "999")] {
+                let delta = (text_y(first) - text_y(second)).abs();
+                assert!(delta <= 1., "{first} and {second} differ by {delta} pt at {scale}x");
+            }
+        }
     }
 
     #[test]

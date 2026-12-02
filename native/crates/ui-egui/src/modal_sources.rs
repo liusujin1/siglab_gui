@@ -3,7 +3,7 @@ use crate::{batch_targets::Selection, dialogs, theme};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Weak},
 };
 use num_complex::Complex64;
@@ -203,12 +203,53 @@ impl ModalViewState {
         ids
     }
 
-    pub(crate) fn confirm_session_import(&mut self, snapshot: &Snapshot) -> Option<Vec<u64>> {
+    pub(crate) fn begin_session_import(&mut self, path: PathBuf, snapshot: &Snapshot, runtime: &Runtime) -> bool {
         self.sync_modal_sources(snapshot);
-        super::session_import::allow_modal_session_import(!self.file_paths().is_empty(), || {
-            dialogs::confirm("导入模态会话", "将替换当前模态数据、测点表及结果，并同步对应的共享数据。是否继续？")
-        })
-        .then(|| self.previous_session_dataset_ids())
+        if self.file_paths().is_empty() {
+            runtime.request(Request::LoadModalSession { path, previous_dataset_ids: self.previous_session_dataset_ids() });
+            true
+        } else {
+            self.pending_session_import = Some((path, true));
+            false
+        }
+    }
+
+    pub(crate) fn render_session_import_confirmation(
+        &mut self, ctx: &egui::Context, snapshot: &Snapshot, runtime: &Runtime,
+    ) -> bool {
+        let Some((_, first_frame)) = &mut self.pending_session_import else { return false };
+        let focus_cancel = std::mem::take(first_frame);
+        let id = egui::Id::new("modal_session_import_confirmation");
+        let p = theme::Palette::of(ctx.style().visuals.dark_mode);
+        let mut open = true;
+        let mut accepted = false;
+        let mut cancelled = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        theme::modal_backdrop(ctx, id);
+        theme::dialog_window(ctx, "导入模态会话")
+            .id(id)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_width(350.)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.add(egui::Label::new("将替换当前模态数据、测点表及结果，并同步对应的共享数据。是否继续？").wrap(true));
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cancel = ui.button("取消");
+                    if focus_cancel { cancel.request_focus(); }
+                    cancelled |= cancel.clicked();
+                    accepted = ui.add_enabled(!snapshot.busy, theme::primary_action("导入", p)).clicked();
+                });
+            });
+        if cancelled || !open {
+            self.pending_session_import = None;
+            return false;
+        }
+        if !accepted { return false; }
+        let Some((path, _)) = self.pending_session_import.take() else { return false };
+        self.sync_modal_sources(snapshot);
+        runtime.request(Request::LoadModalSession { path, previous_dataset_ids: self.previous_session_dataset_ids() });
+        true
     }
 
     fn file_keys(&self) -> Vec<String> {
@@ -653,9 +694,7 @@ impl ModalViewState {
         ui.columns(2, |columns| {
             if button(&mut columns[0], "导入模态会话").clicked() {
                 if let Some(path) = dialogs::open_file("打开模态会话", dialogs::MODAL_FILTERS) {
-                    if let Some(previous_dataset_ids) = self.confirm_session_import(snapshot) {
-                        runtime.request(Request::LoadModalSession { path, previous_dataset_ids });
-                    }
+                    self.begin_session_import(path, snapshot, runtime);
                 }
             }
             columns[1].add_enabled_ui(
@@ -822,6 +861,57 @@ mod tests {
     }
 
     #[test]
+    fn modal_session_replace_dialog_waits_for_confirmation_and_escape_keeps_input() {
+        let (runtime, snapshot, _) = sample_snapshot();
+        let mut state = ModalViewState::default();
+        state.sync_modal_sources(&snapshot);
+        let previous = state.previous_session_dataset_ids();
+        assert_eq!(previous.len(), 1);
+        let path = std::env::temp_dir().join(format!("vna-modal-replace-{}.vnamodal", std::process::id()));
+        runtime.request(Request::SaveModalSession {
+            path: path.clone(), draft: state.for_project().unwrap(), lines: Vec::new(), source_paths: state.file_paths(),
+        });
+        let snapshot = wait(&runtime, snapshot.revision);
+        let ctx = egui::Context::default();
+        theme::install_cjk_fonts(&ctx);
+        theme::apply_theme(&ctx, false);
+        let paint = |state: &mut ModalViewState, events| {
+            let mut accepted = false;
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640., 380.))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                accepted = state.render_session_import_confirmation(ctx, &snapshot, &runtime);
+            });
+            (accepted, output.shapes)
+        };
+        assert!(!state.begin_session_import(path.clone(), &snapshot, &runtime));
+        paint(&mut state, vec![]);
+        assert!(!paint(&mut state, vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]).0);
+        assert!(state.pending_session_import.is_none());
+        assert_eq!(runtime.snapshot().revision, snapshot.revision);
+
+        assert!(!state.begin_session_import(path.clone(), &snapshot, &runtime));
+        paint(&mut state, vec![]);
+        let (_, shapes) = paint(&mut state, vec![]);
+        let import = crate::plot::tests::shape_label(&shapes, "导入").expect("import button");
+        let mouse = |pressed| egui::Event::PointerButton {
+            pos: import, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        assert!(!paint(&mut state, vec![egui::Event::PointerMoved(import), mouse(true)]).0);
+        assert!(paint(&mut state, vec![mouse(false)]).0);
+        let replaced = wait(&runtime, snapshot.revision);
+        assert!(replaced.modal_document.is_some());
+        assert_eq!(replaced.datasets.len(), 1);
+        assert!(!previous.contains(&replaced.datasets[0].id));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn modal_autospectrum_vna_can_preview_again_after_source_free_session_and_project() {
         let folder = std::env::temp_dir();
         let name = format!("vna-modal-autospectrum-{}", std::process::id());
@@ -961,7 +1051,7 @@ mod tests {
         let context = egui::Context::default();
         let _ = context.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                super::super::render_candidate_indicator(ui, &mut state, &snapshot, theme::Palette::of(false), 200.);
+                super::super::render_candidate_indicator(ui, &mut state, &snapshot, theme::Palette::of(false), 200., &mut None);
             });
         });
         let aggregate = state.aggregate_frf.as_ref().unwrap();
@@ -1285,6 +1375,7 @@ mod tests {
                         &searched,
                         theme::Palette::of(false),
                         240.,
+                        &mut None,
                     );
                 });
             },

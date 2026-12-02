@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use vna_core::{Error, Result};
 use vna_ui::runtime::{Request, Runtime, Snapshot};
 
-use crate::{acquisition_setup::file_menu_window, acquisition_view, dialogs, theme::Palette};
+use crate::{acquisition_setup::file_menu_window, acquisition_view, dialogs};
 
 const JSON: &[(&str, &str)] = &[("设备配置 (*.json)", "*.json")];
 
@@ -285,9 +285,8 @@ impl Draft {
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let mut confirm = false;
         let mut open = true;
-        let p = Palette::of(ctx.style().visuals.dark_mode);
         let (window, body) = file_menu_window(ctx, egui::Id::new("device_connection"), "设备连接",
-            egui::vec2(550., 530.), p, &mut open);
+            egui::vec2(550., 530.), &mut open);
         window.show(ctx, |ui| {
             ui.set_width(body.x);
             let idle = !snapshot.busy && !snapshot.running && self.probe.is_none();

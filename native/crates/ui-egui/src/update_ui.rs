@@ -232,19 +232,11 @@ impl UpdateUi {
             (screen.center().y - 72.0).max(screen.top() + 28.0),
         );
         let mut open = true;
-        let mut window = egui::Window::new(title)
+        let mut window = crate::theme::dialog_window(ctx, title)
             .id(egui::Id::new("update_modal_window"))
-            .collapsible(false)
             .auto_sized()
             .movable(true)
-            .default_pos(default_pos)
-            .frame(
-                egui::Frame::window(ctx.style().as_ref())
-                    .fill(p.card_bg)
-                    .stroke(egui::Stroke::new(1.0, p.border))
-                    .rounding(egui::Rounding::same(8.0))
-                    .inner_margin(Margin::symmetric(12.0, 8.0)),
-            );
+            .default_pos(default_pos);
         if can_dismiss {
             window = window.open(&mut open);
         }

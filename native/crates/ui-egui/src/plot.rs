@@ -316,6 +316,8 @@ pub struct PlotPanelState {
     workspace_reference_display: Option<MimoDisplay>,
     workspace_axis_mixed: bool,
     frozen_series: Option<Arc<PlotSeries>>,
+    diagnostic_points: Option<&'static str>,
+    diagnostic_frequency: Option<f64>,
     foundation_plot: bool,
     cache: Option<(PlotKey, Arc<PlotSeries>)>,
     source_delete_pending_replot: bool,
@@ -576,6 +578,8 @@ impl PlotPanelState {
             workspace_reference_display: None,
             workspace_axis_mixed: false,
             frozen_series: None,
+            diagnostic_points: None,
+            diagnostic_frequency: None,
             foundation_plot: false,
             cache: None,
             source_delete_pending_replot: false,
@@ -1524,14 +1528,14 @@ impl PlotPanelState {
         let (enter, escape) = ctx.input(|input| (
             input.key_pressed(egui::Key::Enter), input.key_pressed(egui::Key::Escape),
         ));
-        crate::acquisition_setup::modal_backdrop(ctx, id);
+        theme::modal_backdrop(ctx, id);
         let center = ctx.screen_rect().center();
-        egui::Window::new(if time { "时域曲线插值" } else { "曲线插值" })
+        theme::dialog_window(ctx, if time { "时域曲线插值" } else { "曲线插值" })
             .id(id)
             .default_pos(center - egui::vec2(150., 60.))
             .max_width(340.)
             .movable(true)
-            .open(&mut open).collapsible(false).resizable(false)
+            .open(&mut open).resizable(false)
             .show(ctx, |ui| {
                 egui::Grid::new(id.with("fields")).show(ui, |ui| {
                     if let PlotGrid::Frequency { step_hz } = &mut grid {
@@ -1928,6 +1932,22 @@ impl PlotPanelState {
         let mut panel = Self::new("host-frequency", "频率响应", TraceKind::Frf);
         panel.labels.title = Some(panel.title.to_owned());
         panel
+    }
+
+    pub(crate) fn update_diagnostic_curves(
+        &mut self, curves: Vec<DisplaySeries>, axes: [&str; 2], point_series: &'static str,
+    ) {
+        let [x, y] = axes;
+        self.frozen_series = Some(Arc::new((curves, x.into(), y.into(), Vec::new())));
+        self.diagnostic_points = Some(point_series);
+        self.cache = None;
+        self.draw_cache = None;
+        self.legend_samples = None;
+        self.series_extents = None;
+    }
+
+    pub(crate) fn set_diagnostic_frequency(&mut self, frequency: Option<f64>) {
+        self.diagnostic_frequency = frequency.filter(|x| x.is_finite() && *x > 0.);
     }
 
     pub(crate) fn set_host_frequency_series(
@@ -5529,6 +5549,12 @@ fn render_plot_with_collapse(
         if let Some(count) = subplot_count.filter(|&count| count > 0) {
             plot = plot.include_y(0.).include_y(count as f64);
         }
+        let diagnostic_frequency = panel.diagnostic_frequency
+            .and_then(|x| plot_lines::project([axis_unit.display(x), 0.], [log_x, false]))
+            .map(|point| point[0]);
+        if let Some(x) = diagnostic_frequency {
+            plot = plot.include_x(x);
+        }
         let analysis_auto_bounded = chrome.context() == Some(context::ContextKind::Analysis)
             || (matches!(chrome, PlotChrome::Diagnostic | PlotChrome::DetachedDiagnostic)
                 && !panel.log_subplots);
@@ -5742,7 +5768,8 @@ fn render_plot_with_collapse(
 
             if let DrawPoints::Raster(limits) = draw.as_ref() {
                 let visible = series.iter().enumerate().filter(|(_, curve)| {
-                    curve_drawn(curve, &panel.styles, solo.as_deref())
+                    panel.diagnostic_points != Some(curve.key.as_str())
+                        && curve_drawn(curve, &panel.styles, solo.as_deref())
                 }).map(|(index, curve)| {
                     let mut stroke = trace_stroke(panel, curve, p.dark);
                     stroke.width *= curve_width_scale;
@@ -5757,7 +5784,7 @@ fn render_plot_with_collapse(
                 DrawPoints::Vector(segments) => segments.as_slice(),
                 DrawPoints::Raster(_) => &[],
             };
-            for (series_idx, (s, segments)) in series.iter().zip(vector_segments).enumerate() {
+            for (series_idx, s) in series.iter().enumerate() {
                 let style_override = panel.styles.get(&s.key);
                 if !curve_drawn(s, &panel.styles, solo.as_deref()) {
                     continue;
@@ -5769,6 +5796,14 @@ fn render_plot_with_collapse(
                 pen.width *= curve_width_scale;
                 let stroke = style_override.map_or(s.stroke, |st| st.stroke);
 
+                if panel.diagnostic_points == Some(s.key.as_str()) {
+                    let points: Vec<_> = s.x.iter().zip(&s.y)
+                        .filter_map(|(&x, &y)| plot_lines::project([x, y], [log_x, log_y]))
+                        .collect();
+                    plot_ui.points(Points::new(points).name(name).color(pen.color).radius(4.).filled(false));
+                    continue;
+                }
+                let Some(segments) = vector_segments.get(series_idx) else { continue };
                 for segment in segments {
                     let mapped: Vec<[f64; 2]> = if let Some((center, scale)) = lane_mapping(series_idx) {
                         segment.iter().map(|&[x, y]| [x, center + y * scale]).collect()
@@ -5791,6 +5826,9 @@ fn render_plot_with_collapse(
                         }
                     }
                 }
+            }
+            if let Some(x) = diagnostic_frequency {
+                plot_ui.vline(VLine::new(x).color(p.danger).name("当前频率"));
             }
 
             let unit = panel.axis_unit();
@@ -6904,10 +6942,10 @@ fn render_analysis_curve_manager(
             selection.focus_row(key(item));
         }
     }
-    crate::acquisition_setup::modal_backdrop(ctx, id);
+    theme::modal_backdrop(ctx, id);
     let mut open = true;
     let mut table_enabled = false;
-    let close = egui::Window::new(context::Command::Legend.label()).id(id).open(&mut open).collapsible(false)
+    let close = theme::dialog_window(ctx, context::Command::Legend.label()).id(id).open(&mut open)
         .default_width(590.).show(ctx, |ui| {
             table_enabled = ui.is_enabled();
             if just_opened && table_enabled {
@@ -7115,8 +7153,8 @@ fn render_curve_dialogs(
     } else if panel.curve_manager_open {
         let id = ui.id().with((panel.id, "curve-manager"));
         let mut open = true;
-        crate::acquisition_setup::modal_backdrop(ui.ctx(), id);
-        let close = egui::Window::new(context::Command::Legend.label()).id(id).open(&mut open).collapsible(false)
+        theme::modal_backdrop(ui.ctx(), id);
+        let close = theme::dialog_window(ui.ctx(), context::Command::Legend.label()).id(id).open(&mut open)
             .default_width(430.).show(ui.ctx(), |ui| {
                 render_legend_controls(ui, panel, series);
                 let mut close = ui.input(|input| input.key_pressed(egui::Key::Escape));
@@ -7188,10 +7226,9 @@ fn render_curve_dialogs(
         let mut open = true;
         let mut finished = false;
         let center = ui.ctx().screen_rect().center();
-        egui::Window::new("重命名图例")
+        theme::dialog_window(ui.ctx(), "重命名图例")
             .id(ui.id().with((panel.id, "curve-rename")))
             .open(&mut open)
-            .collapsible(false)
             .resizable(false)
             .movable(true)
             .default_pos(center - egui::vec2(145., 55.))
@@ -7249,7 +7286,11 @@ fn render_plot_legend(
         let color = theme::trace_color(overlay.color, p.dark).gamma_multiply(0.65);
         (None, format!("[叠加] {}", overlay.name), egui::Stroke::new(1.35, color), StrokeKind::Dashed)
     });
-    let markers = [(panel.marker_a, "标记 A", Color32::from_rgb(201, 133, 31)), (panel.marker_b, "标记 B", p.accent)]
+    let markers = [
+        (panel.marker_a.map(|point| point[0]), "标记 A", Color32::from_rgb(201, 133, 31)),
+        (panel.marker_b.map(|point| point[0]), "标记 B", p.accent),
+        (panel.diagnostic_frequency, "当前频率", p.danger),
+    ]
         .into_iter().filter(|_| !acquisition)
         .filter_map(|(value, label, color)| value.map(|_| (None, label.to_owned(), egui::Stroke::new(2., color), StrokeKind::Solid)));
     let rows: Vec<_> = data.chain(overlays).chain(markers).collect();

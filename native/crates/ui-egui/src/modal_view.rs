@@ -1,16 +1,16 @@
 use crate::{
     dialogs,
     modal_line_table::{self, LineTable},
-    plot::format_eng,
+    plot::{format_eng, DisplaySeries, PlotPanelState, StrokeKind},
     theme::{self, Palette},
 };
 use egui::{Color32, Pos2, Sense, Stroke, Vec2};
 use egui_plot::{Corner, Legend, Line, LineStyle, MarkerShape, Plot, PlotPoints, Points};
 use num_complex::Complex64;
-use std::{collections::BTreeSet, f64::consts::TAU, path::Path, sync::{Arc, Weak}};
+use std::{collections::BTreeSet, f64::consts::TAU, path::{Path, PathBuf}, sync::{Arc, Weak}};
 use vna_core::{
     modal::{
-        candidates::{Request as CandidateRequest, Settings as CandidateSettings},
+        candidates::{Request as CandidateRequest, SearchResult, Settings as CandidateSettings},
         shape::{self, Camera, Shape},
         Measurement, Request as ModalRequest, Settings as ModalSettings,
     },
@@ -43,8 +43,6 @@ mod frequency_range;
 mod peak_rules;
 #[path = "modal_peak_list.rs"]
 mod peak_list;
-#[path = "modal_session_import.rs"]
-mod session_import;
 #[path = "modal_camera.rs"]
 mod camera;
 #[path = "modal_camera_motion.rs"]
@@ -103,6 +101,7 @@ pub struct ModalViewState {
     line_table: LineTable,
     point_table: point_table::PointTable,
     sources: sources::ModalSources,
+    pending_session_import: Option<(PathBuf, bool)>,
     file_options: FileOptionsMap,
     identification: IdentificationControls,
     identify_panel: identify_controls::Panel,
@@ -133,8 +132,10 @@ pub struct ModalViewState {
     local_stale: bool,
     last_candidates: Option<Weak<vna_core::modal::candidates::SearchResult>>,
     aggregate_frf: Option<AggregateFrfPlot>,
+    candidate_plot: PlotPanelState,
+    candidate_plot_data: Option<CandidatePlotData>,
     show_smoothed_frf: bool,
-    fitted_cmif: Vec<Vec<[f64; 2]>>,
+    fitted_cmif: Vec<[f64; 2]>,
     historical_cmif: Vec<[f64; 2]>,
     pub playing: bool,
     next_animation_tick: Option<f64>,
@@ -150,6 +151,10 @@ pub struct ModalViewState {
 
 impl Default for ModalViewState {
     fn default() -> Self {
+        let mut candidate_plot = PlotPanelState::new(
+            "modal_candidate_indicator", "模态 FRF 候选图", vna_core::traces::TraceKind::Frf,
+        );
+        candidate_plot.log_x = true;
         Self {
             rows: Vec::new(),
             driving_index: 0,
@@ -164,6 +169,7 @@ impl Default for ModalViewState {
             line_table: LineTable::default(),
             point_table: point_table::PointTable::default(),
             sources: sources::ModalSources::default(),
+            pending_session_import: None,
             file_options: FileOptionsMap::default(),
             identification: IdentificationControls::default(),
             identify_panel: identify_controls::Panel::default(),
@@ -203,6 +209,8 @@ impl Default for ModalViewState {
             local_stale: false,
             last_candidates: None,
             aggregate_frf: None,
+            candidate_plot,
+            candidate_plot_data: None,
             show_smoothed_frf: false,
             fitted_cmif: Vec::new(),
             historical_cmif: Vec::new(),
@@ -334,6 +342,7 @@ impl ModalViewState {
     fn mark_input_changed(&mut self) {
         self.update_configured_force_axes();
         self.aggregate_frf = None;
+        self.candidate_plot_data = None;
         self.candidates_stale = true;
         self.mark_fit_changed();
         self.drop_preview();
@@ -1288,6 +1297,7 @@ fn render_candidate_indicator(
     snapshot: &Snapshot,
     p: Palette,
     height: f32,
+    status: &mut Option<String>,
 ) {
     if state.aggregate_frf.is_none() {
         let rows = state.preview_rows(snapshot);
@@ -1298,28 +1308,51 @@ fn render_candidate_indicator(
             }).collect()
         });
         let points = frf_aggregate::aggregate(curves);
-        let (frequency, magnitude): (Vec<_>, Vec<_>) = points.iter().map(|&[x, y]| (x, y)).unzip();
-        let segments = crate::plot::draw_segments(&frequency, &magnitude, [true, false]);
-        state.aggregate_frf = Some(AggregateFrfPlot { points, segments, smoothed: None });
+        state.aggregate_frf = Some(AggregateFrfPlot { points, smoothed: None });
     }
-    if let Some(aggregate) = state.aggregate_frf.as_mut() {
-        if state.show_smoothed_frf && aggregate.smoothed.is_none() {
-            let (frequency, magnitude): (Vec<_>, Vec<_>) = aggregate.points.iter()
-                .map(|&[x, y]| (x, y)).unzip();
-            aggregate.smoothed = Some(crate::plot::draw_segments(
-                &frequency, &frf_aggregate::smooth(&magnitude), [true, false],
-            ));
-        }
-    }
-    let Some(aggregate) = state.aggregate_frf.as_ref() else { return };
-    let fresh = state.visible_candidates(snapshot).filter(|result| !state.candidates_stale && !result.stale);
-    let indicator = fresh.map_or_else(Vec::new, |result| {
-        let indicator: Vec<_> = result.indicator_db.iter().map(|value| value.unwrap_or(f64::NAN)).collect();
-        crate::plot::draw_segments(&result.frequency_hz, &indicator, [true, false])
+    let fresh = snapshot.modal_candidates.as_ref().filter(|result| {
+        !state.sources.hide_candidates && !state.candidates_stale && !result.stale
     });
     let peaks = merge_frequency_candidates(state.manual_candidates.iter().chain(state.automatic_candidates()).copied(), 48);
-    let candidate_points: Vec<_> = peaks.into_iter()
-        .filter_map(|frequency| {
+    let plot_data_current = state.candidate_plot_data.as_ref().is_some_and(|previous| {
+        let same_search = match (&previous.search, fresh) {
+            (None, None) => true,
+            (Some(previous), Some(next)) => previous.ptr_eq(&Arc::downgrade(next)),
+            _ => false,
+        };
+        same_search && previous.smoothed == state.show_smoothed_frf
+            && previous.peaks == peaks && previous.dark == p.dark
+    });
+    if !plot_data_current {
+        let aggregate = state.aggregate_frf.as_mut().unwrap();
+        let mut curves = Vec::new();
+        let mut add_curve = |key: &str, label: &str, (x, y): (Vec<f64>, Vec<f64>), color, width| {
+            if !x.is_empty() {
+                curves.push(DisplaySeries {
+                    key: key.into(), label: label.into(), x, y, color, width,
+                    palette_slot: None, stroke: StrokeKind::Solid, is_reference: false,
+                });
+            }
+        };
+        let (frequency, magnitude): (Vec<_>, Vec<_>) = aggregate.points.iter().map(|&[x, y]| (x, y)).unzip();
+        let smoothed = if state.show_smoothed_frf {
+            let smoothed = aggregate.smoothed.get_or_insert_with(|| frf_aggregate::smooth(&magnitude));
+            Some((frequency.clone(), smoothed.clone()))
+        } else {
+            None
+        };
+        add_curve("aggregate", "综合 FRF", (frequency, magnitude), p.accent, 1.5);
+        if let Some(smoothed) = smoothed {
+            add_curve("smoothed", "平滑", smoothed, p.success, 1.5);
+        }
+        add_curve("fitted-cmif", "CMIF（单输入）", state.fitted_cmif.iter().map(|&[x, y]| (x, y)).unzip(),
+            if p.dark { p.warning } else { Color32::from_rgb(0xcf, 0x7d, 0x1c) }, 1.5);
+        if let Some(result) = fresh {
+            let values = result.indicator_db.iter().map(|value| value.unwrap_or(f64::NAN)).collect();
+            add_curve("candidate-indicator", "CMIF 候选指标（归一化）",
+                (result.frequency_hz.clone(), values), p.warning, 1.5);
+        }
+        let candidate_points = peaks.iter().filter_map(|&frequency| {
             let i = aggregate.points.partition_point(|p| p[0] < frequency);
             let value = match (i.checked_sub(1).and_then(|i| aggregate.points.get(i)), aggregate.points.get(i)) {
                 (Some(&[x0, y0]), Some(&[x1, y1])) if x1 > x0 =>
@@ -1327,63 +1360,23 @@ fn render_candidate_indicator(
                 (Some(&[_, value]), _) | (_, Some(&[_, value])) => value,
                 _ => return None,
             };
-            Some([frequency.log10(), value])
-        }).collect();
-    let top = ui.next_widget_position().y;
-    let title = if !state.fitted_cmif.is_empty() && state.fit_stale {
+            Some((frequency, value))
+        });
+        add_curve("candidate-peaks", "峰值候选", candidate_points.unzip(), p.danger, 1.5);
+        state.candidate_plot.update_diagnostic_curves(curves, ["频率 (Hz)", "幅值 (dB)"], "candidate-peaks");
+        state.candidate_plot_data = Some(CandidatePlotData {
+            search: fresh.map(Arc::downgrade), smoothed: state.show_smoothed_frf, peaks, dark: p.dark,
+        });
+    }
+    state.candidate_plot.title = if !state.fitted_cmif.is_empty() && state.fit_stale {
         "模态 FRF / CMIF · 结果待更新"
     } else if !state.fitted_cmif.is_empty() {
         "模态 FRF / CMIF"
     } else {
         "模态 FRF 候选图"
     };
-    let title_font = theme::plot_font(ui.ctx(), 11);
-    ui.vertical_centered(|ui| ui.label(egui::RichText::new(title).font(title_font)));
-    let title_height = ui.next_widget_position().y - top;
-    let id = egui::Id::new("modal_candidate_indicator");
-    let axis = crate::plot::grid_view::NumericAxis::new(ui, id, id, "幅值 (dB)");
-    let plot = Plot::new(id)
-        .height((height - title_height - 10.).max(1.))
-        .show_background(false)
-        .show_grid(false)
-        .x_axis_label("频率 (Hz)")
-        .custom_y_axes(vec![axis.hints(ui, |mark| crate::plot::ticks::y_tick(mark.value))])
-        .x_axis_formatter(|mark, _, _| crate::plot::ticks::log_tick(mark.value))
-        .label_formatter(|name, point| format!("{name}\n频率：{} Hz\n幅值：{} dB",
-            format_eng(10_f64.powf(point.x)), format_eng(point.y)))
-        .legend(Legend::default().position(Corner::LeftTop));
-    let cmif_width = 1.5 / ui.ctx().pixels_per_point();
-    theme::plot_paper_frame(p).show(ui, |ui| {
-        let grid_layer = ui.painter().add(egui::Shape::Noop);
-        let response = theme::show_plot(ui, plot, |plot| {
-            for points in &aggregate.segments {
-                plot.line(Line::new(PlotPoints::new(points.clone())).color(p.accent).name("综合 FRF"));
-            }
-            if state.show_smoothed_frf {
-                for points in aggregate.smoothed.iter().flatten() {
-                    plot.line(Line::new(PlotPoints::new(points.clone())).color(p.success).name("平滑"));
-                }
-            }
-            for points in &state.fitted_cmif {
-                plot.line(Line::new(PlotPoints::new(points.clone()))
-                    .color(if p.dark { p.warning } else { Color32::from_rgb(0xcf, 0x7d, 0x1c) })
-                    .width(cmif_width).name("CMIF（单输入）"));
-            }
-            for points in indicator {
-                plot.line(Line::new(PlotPoints::new(points)).color(p.warning).name("CMIF 候选指标（归一化）"));
-            }
-            if !candidate_points.is_empty() {
-                plot.points(Points::new(candidate_points).name("峰值候选").radius(4.).filled(false).color(p.danger));
-            }
-            if state.frequency_applied && state.target_freq_hz.is_finite() && state.target_freq_hz > 0. {
-                plot.vline(egui_plot::VLine::new(state.target_freq_hz.log10()).color(p.danger).name("当前频率"));
-            }
-        });
-        let frame = *response.transform.frame();
-        crate::plot::grid_view::paint(ui.painter(), grid_layer, &response.transform, [true, false], [true, true], p);
-        crate::plot::grid_view::paint_axis_lines(ui.painter(), frame, p.axis);
-        axis.finish(ui, frame, p.axis);
-    });
+    state.candidate_plot.set_diagnostic_frequency(state.frequency_applied.then_some(state.target_freq_hz));
+    state.candidate_plot.render_diagnostic_plot(ui, p, height, status);
 }
 
 impl ModalViewState {
@@ -1393,17 +1386,22 @@ impl ModalViewState {
         if current.is_some() {
             self.historical_cmif.clear();
         }
-        let points = current.as_deref().unwrap_or(&self.historical_cmif);
-        let (frequency, magnitude): (Vec<_>, Vec<_>) = points.iter().copied().map(|[x, y]| (x, y)).unzip();
-        self.fitted_cmif = crate::plot::draw_segments(&frequency, &magnitude, [true, false]);
+        self.fitted_cmif = current.unwrap_or_else(|| self.historical_cmif.clone());
+        self.candidate_plot_data = None;
         self.fit_stale = result.map_or(!self.historical_cmif.is_empty(), |result| result.is_historical());
     }
 }
 
 struct AggregateFrfPlot {
     points: Vec<[f64; 2]>,
-    segments: Vec<Vec<[f64; 2]>>,
-    smoothed: Option<Vec<Vec<[f64; 2]>>>,
+    smoothed: Option<Vec<f64>>,
+}
+
+struct CandidatePlotData {
+    search: Option<Weak<SearchResult>>,
+    smoothed: bool,
+    peaks: Vec<f64>,
+    dark: bool,
 }
 
 fn render_stability_diagram(
@@ -2009,11 +2007,13 @@ pub fn render_modal_page(
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), plot_h),
                     egui::Layout::top_down(egui::Align::Min), |ui| {
                     #[cfg(test)]
-                    crate::app::tests::record_plot_bounds(ui, egui::Rect::from_min_size(
-                        ui.next_widget_position(), egui::vec2(ui.available_width(), plot_h),
-                    ));
+                    if state.right_top_tab != ModalVisualTab::Candidates {
+                        crate::app::tests::record_plot_bounds(ui, egui::Rect::from_min_size(
+                            ui.next_widget_position(), egui::vec2(ui.available_width(), plot_h),
+                        ));
+                    }
                     match state.right_top_tab {
-                        ModalVisualTab::Candidates => render_candidate_indicator(ui, state, snapshot, p, plot_h),
+                        ModalVisualTab::Candidates => render_candidate_indicator(ui, state, snapshot, p, plot_h, status_toast),
                         ModalVisualTab::Stability => render_stability_diagram(ui, state, snapshot, runtime, p, plot_h, status_toast),
                         ModalVisualTab::Reconstruction => render_reconstruction_plot(ui, state, snapshot, runtime, p, plot_h),
                     }
@@ -2059,6 +2059,100 @@ fn render_preview_box(ui: &mut egui::Ui, state: &mut ModalViewState, p: Palette,
 mod tests {
     use super::*;
     use egui::Rect;
+
+    #[test]
+    fn modal_visual_tabs_align_visible_text_at_normal_and_high_dpi() {
+        let runtime = Runtime::start_three_plot_analysis();
+        for scale in [1., 1.5, 2.] {
+            let ctx = egui::Context::default();
+            theme::install_cjk_fonts(&ctx);
+            theme::apply_theme(&ctx, false);
+            let mut state = ModalViewState::default();
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(960., 600.))),
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_modal_page(ui, &mut state, &Snapshot::default(), &runtime, Palette::of(false), &mut None);
+                });
+            });
+            let centers = ["FRF / CMIF", "稳定图", "拟合校核"].map(|label| {
+                output.shapes.iter().find_map(|entry| match &entry.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label =>
+                        Some(text.pos.y + text.galley.mesh_bounds.center().y),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("missing tab {label} at {scale}x"))
+            });
+            assert!(centers.into_iter().all(|y| (y - centers[0]).abs() <= 1. / scale), "{centers:?}");
+        }
+    }
+
+    #[test]
+    fn modal_frf_uses_shared_zoom_menu_and_sample_annotations() {
+        use crate::{app::tests::plot_bounds_id, plot::tests::shape_label};
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        theme::install_cjk_fonts(&ctx);
+        theme::apply_theme(&ctx, false);
+        let mut state = ModalViewState {
+            aggregate_frf: Some(AggregateFrfPlot {
+                points: vec![[1., -10.], [10., 0.], [100., 10.]],
+                smoothed: None,
+            }),
+            ..Default::default()
+        };
+        let bounds_id = plot_bounds_id().with("data");
+        let paint = |state: &mut ModalViewState, events| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(760., 430.))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                ctx.data_mut(|data| data.insert_temp(bounds_id, Some(Vec::<Rect>::new())));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_candidate_indicator(ui, state, &Snapshot::default(), Palette::of(false), 300., &mut None);
+                });
+            })
+        };
+        let mouse = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+        paint(&mut state, vec![]);
+        let frame = ctx.data(|data| data.get_temp::<Option<Vec<Rect>>>(bounds_id).flatten().unwrap()[0]);
+        let center = frame.center();
+        let before = state.candidate_plot.drawn_bounds();
+        paint(&mut state, vec![Event::PointerMoved(center)]);
+        paint(&mut state, vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0., 1.), modifiers: Modifiers::NONE,
+        }]);
+        let zoomed = state.candidate_plot.ranges();
+        for (after, before) in zoomed.into_iter().zip(before) {
+            let [low, high] = after.unwrap();
+            let [lo, hi] = before.unwrap();
+            assert!(low > lo && high < hi, "{after:?} vs {before:?}");
+        }
+        assert_eq!(state.candidate_plot.history.previous.len(), 1);
+        paint(&mut state, vec![mouse(center, PointerButton::Secondary, true)]);
+        paint(&mut state, vec![mouse(center, PointerButton::Secondary, false)]);
+        let menu = paint(&mut state, vec![]);
+        for label in ["返回上一缩放", "自动缩放", "读数游标", "数据标注", "管理当前图例"] {
+            assert!(shape_label(&menu.shapes, label).is_some(), "FRF menu missing {label}");
+        }
+        let tip = shape_label(&menu.shapes, "数据标注").unwrap();
+        paint(&mut state, vec![Event::PointerMoved(tip), mouse(tip, PointerButton::Primary, true)]);
+        paint(&mut state, vec![mouse(tip, PointerButton::Primary, false)]);
+        assert!(state.candidate_plot.data_tips_active());
+        paint(&mut state, vec![Event::PointerMoved(center)]);
+        paint(&mut state, vec![mouse(center, PointerButton::Primary, true)]);
+        paint(&mut state, vec![mouse(center, PointerButton::Primary, false)]);
+        assert_eq!(state.candidate_plot.annotations.len(), 1, "data tip did not reach the FRF plot");
+        let annotation = &state.candidate_plot.annotations[0];
+        assert_eq!((annotation.x, annotation.y), (10., 0.));
+        state.show_smoothed_frf = true;
+        paint(&mut state, vec![]);
+        assert_eq!(state.candidate_plot.ranges(), zoomed);
+        assert_eq!(state.candidate_plot.annotations.len(), 1);
+    }
 
     #[test]
     fn modal_frequency_controls_keep_their_position_across_work_tabs() {
@@ -2708,7 +2802,7 @@ mod tests {
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(960., 600.))), ..Default::default() };
         let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                render_candidate_indicator(ui, &mut state, &snapshot, Palette::of(false), 220.);
+                render_candidate_indicator(ui, &mut state, &snapshot, Palette::of(false), 220., &mut None);
             });
         });
         assert!(output.shapes.iter().any(|entry| matches!(
@@ -2738,7 +2832,7 @@ mod tests {
         };
         let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                render_candidate_indicator(ui, &mut state, &snapshot, Palette::of(false), 220.);
+                render_candidate_indicator(ui, &mut state, &snapshot, Palette::of(false), 220., &mut None);
             });
         });
         assert!(crate::plot::tests::shape_label(&output.shapes, "模态 FRF / CMIF · 结果待更新").is_some());
@@ -2754,7 +2848,7 @@ mod tests {
         state.sync_from_snapshot(&snapshot);
         assert!(state.historical_cmif.is_empty());
         assert!(!state.fit_stale);
-        assert_eq!(state.fitted_cmif[0][0][0], 20_f64.log10());
+        assert_eq!(state.fitted_cmif[0][0], 20.);
     }
 
     #[test]

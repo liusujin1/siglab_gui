@@ -758,10 +758,9 @@ pub(crate) fn render_dialog(
     let screen = ctx.screen_rect();
     let width = (screen.width() - 36.).clamp(300., 900.);
     let height = (screen.height() - 100.).clamp(140., 560.);
-    egui::Window::new("三轴耦合计算")
+    theme::dialog_window(ctx, "三轴耦合计算")
         .id(egui::Id::new("mimo-configuration"))
         .open(&mut open)
-        .collapsible(false)
         .default_width(width)
         .max_width(width)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)

@@ -1877,7 +1877,7 @@ impl WorkspaceViewState {
         let mut open = true;
         let mut confirm = false;
         let mut cancel = false;
-        egui::Window::new("确认批量导出").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        theme::dialog_window(ctx, "确认批量导出").open(&mut open).resizable(false).show(ctx, |ui| {
             ui.label(format!("将导出 {count} 条曲线及同名 JSON 元数据"));
             for name in names.take(5) {
                 ui.label(format!("{name}.csv"));
@@ -1885,9 +1885,11 @@ impl WorkspaceViewState {
             if count > 5 {
                 ui.label(format!("… 共 {count} 条"));
             }
-            ui.horizontal(|ui| {
-                confirm = ui.add_enabled(!snapshot.busy, egui::Button::new("导出")).clicked();
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 cancel = ui.button("取消").clicked();
+                let p = Palette::of(ui.visuals().dark_mode);
+                confirm = ui.add_enabled(!snapshot.busy, theme::primary_action("导出", p)).clicked();
             });
         });
         if confirm {
@@ -1971,9 +1973,8 @@ impl WorkspaceViewState {
         let size = ctx.screen_rect().size();
         let mut open = true;
         let mut close = false;
-        egui::Window::new("数据加载报告")
+        theme::dialog_window(ctx, "数据加载报告")
             .open(&mut open)
-            .collapsible(false)
             .default_size(egui::vec2((size.x - 28.).clamp(0., 680.), (size.y - 44.).clamp(0., 360.)))
             .show(ctx, |ui| {
                 ui.label(report.detail_summary());
@@ -2647,11 +2648,11 @@ pub(crate) fn batch_progress_dialog(ctx: &egui::Context, report: &BatchReport, p
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (backdrop, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
-            ui.painter().rect_filled(backdrop, 0., egui::Color32::from_black_alpha(90));
+            ui.painter().rect_filled(backdrop, 0., theme::DIALOG_BACKDROP);
             let width = (screen.width() - 24.).clamp(0., 360.);
             let rect = egui::Rect::from_center_size(screen.center(), egui::vec2(width, 120.));
             ui.allocate_ui_at_rect(rect, |ui| {
-                egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(14.)).show(ui, |ui| {
+                theme::dialog_frame(ui.style()).inner_margin(egui::Margin::same(14.)).show(ui, |ui| {
                     ui.set_width((width - 28.).max(0.));
                     ui.label(egui::RichText::new("正在批量换算…").color(p.text).strong());
                     ui.label(label);

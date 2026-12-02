@@ -2,7 +2,7 @@ use super::{
     frequency_range::{toggle_frequency_range, MAX_FREQUENCY},
     ModalViewState,
 };
-use crate::{acquisition_setup, dialogs, theme::{self, Palette}};
+use crate::{dialogs, theme::{self, Palette}};
 use egui::{Color32, RichText, Vec2};
 use std::collections::BTreeSet;
 use vna_core::modal::candidates::Method as CandidateMethod;
@@ -188,7 +188,7 @@ impl ModalViewState {
         let old_axis = self.identification_axis();
         let mut axis = old_axis;
         ui.horizontal_wrapped(|ui| {
-            ui.label("驱动点");
+            ui.add(egui::Label::new("驱动点").wrap(false));
             egui::ComboBox::from_id_source("modal_driver_point")
                 .width(94.)
                 .selected_text(selected.as_deref().unwrap_or("请选择"))
@@ -198,7 +198,7 @@ impl ModalViewState {
                         ui.selectable_value(&mut selected, Some(point.clone()), point);
                     }
                 });
-            ui.label("力参考");
+            ui.add(egui::Label::new("力参考").wrap(false));
             egui::ComboBox::from_id_source("modal_reference_direction")
                 .width(45.)
                 .selected_text(AXES[axis])
@@ -236,22 +236,17 @@ impl ModalViewState {
         let screen = ctx.screen_rect();
         let size = size.min(screen.size() - Vec2::splat(24.));
         let id = egui::Id::new(("modal_identification", title));
-        let p = Palette::of(ctx.style().visuals.dark_mode);
         let mut open = true;
         let mut done = false;
-        acquisition_setup::modal_backdrop(ctx, id);
-        egui::Window::new(title)
+        theme::modal_backdrop(ctx, id);
+        theme::dialog_window(ctx, title)
             .id(id)
             .open(&mut open)
             .default_pos(screen.center() - size * 0.5)
             .movable(true)
-            .collapsible(false)
             .resizable(true)
             .default_size(size - Vec2::new(20., 38.))
             .max_size(screen.size() - Vec2::new(28., 52.))
-            .frame(egui::Frame::window(&ctx.style()).fill(p.panel_bg)
-                .stroke(egui::Stroke::new(1., p.border))
-                .rounding(egui::Rounding::same(6.)))
             .show(ctx, |ui| {
                 ui.spacing_mut().interact_size.y = 24.;
                 ui.spacing_mut().item_spacing = Vec2::new(8., 6.);
@@ -317,7 +312,7 @@ impl ModalViewState {
             let before_edit = self.frequency_band();
             ui.horizontal_wrapped(|ui| {
                 ui.add(frequency_editor(&mut self.settings.minimum_hz));
-                ui.label("至");
+                ui.add(egui::Label::new("至").wrap(false));
                 ui.add(frequency_editor(&mut self.settings.maximum_hz));
             });
             if before_edit != self.frequency_band() {
@@ -551,6 +546,36 @@ fn render_diagnostics(ui: &mut egui::Ui, snapshot: &Snapshot, validation_error: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn driver_controls_center_labels_with_dropdown_text() {
+        for scale in [1., 1.5, 2.] {
+            let ctx = egui::Context::default();
+            theme::install_cjk_fonts(&ctx);
+            theme::apply_theme(&ctx, false);
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360., 160.))),
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ModalViewState::default().render_driver_controls(ui);
+                });
+            });
+            let text_y = |label: &str| {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label =>
+                        Some(text.pos.y + text.galley.rect.center().y),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("missing {label} at {scale}x"))
+            };
+            for (label, value) in [("驱动点", "请选择"), ("力参考", "X")] {
+                let delta = (text_y(label) - text_y(value)).abs();
+                assert!(delta <= 1., "{label} and {value} differ by {delta} pt at {scale}x");
+            }
+        }
+    }
 
     #[test]
     fn modal_identification_dialogs_do_not_stretch_across_frames() {

@@ -1,5 +1,5 @@
 use crate::{acquisition_view, channel_hardware::{self, HardwareControls}, theme::{self, Palette}};
-use egui::{Align, Button, Color32, Context, DragValue, Id, Layout, ScrollArea, Ui, Vec2};
+use egui::{Align, Button, Context, DragValue, Id, Layout, ScrollArea, Ui, Vec2};
 use vna_core::{ChannelConfig, Error, Result, SessionConfig};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,15 +120,13 @@ impl SetupDialog {
         let dialog_id = Id::new(("acquisition_setup", title));
         let compact_form = self.kind != SetupKind::DcRemoval;
         let (window, dialog_body) = if compact_form {
-            modal_backdrop(ctx, dialog_id);
+            theme::modal_backdrop(ctx, dialog_id);
             let window = egui::Window::new(title).id(dialog_id).open(&mut open)
                 .collapsible(false).default_width(body_width)
                 .default_pos(screen.center() - Vec2::new(body_width + 20., height) * 0.5)
                 .constrain_to(screen)
                 .movable(true).resizable(false)
-                .frame(egui::Frame::window(&ctx.style())
-                    .fill(p.panel_bg).stroke(egui::Stroke::new(1., p.border))
-                    .rounding(egui::Rounding::same(6.)).inner_margin(egui::Margin::symmetric(9., 5.)));
+                .frame(theme::dialog_frame(&ctx.style()).inner_margin(egui::Margin::symmetric(9., 5.)));
             let max_content_height = (screen.height() - 120.).min(if self.kind == SetupKind::Modal {
                 // Keep the title, separator, and action row within the requested height.
                 height - 86.
@@ -137,7 +135,7 @@ impl SetupDialog {
             });
             (window, Vec2::new(body_width, max_content_height.max(100.)))
         } else {
-            file_menu_window(ctx, dialog_id, title, Vec2::new(width, height), p, &mut open)
+            file_menu_window(ctx, dialog_id, title, Vec2::new(width, height), &mut open)
         };
         window.show(ctx, |ui| {
                 ui.set_width(dialog_body.x);
@@ -232,34 +230,18 @@ impl SetupDialog {
     }
 }
 
-pub(crate) fn modal_backdrop(ctx: &Context, dialog_id: Id) {
-    let screen = ctx.screen_rect();
-    egui::Area::new(dialog_id.with("backdrop"))
-        .order(egui::Order::Middle)
-        .movable(false)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
-            ui.painter().rect_filled(rect, 0., Color32::from_black_alpha(64));
-        });
-    ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, dialog_id));
-}
-
 pub(crate) fn file_menu_window<'a>(
-    ctx: &Context, id: Id, title: &'a str, requested: Vec2, p: Palette, open: &'a mut bool,
+    ctx: &Context, id: Id, title: &str, requested: Vec2, open: &'a mut bool,
 ) -> (egui::Window<'a>, Vec2) {
     let screen = ctx.screen_rect();
     let size = requested.min(screen.size() - Vec2::splat(24.));
     let body = size - Vec2::new(22., 71.);
     let max_body = (screen.size() - Vec2::new(44., 95.)).max(body);
-    modal_backdrop(ctx, id);
-    let window = egui::Window::new(title).id(id).open(open)
+    theme::modal_backdrop(ctx, id);
+    let window = theme::dialog_window(ctx, title).id(id).open(open)
         .default_pos(screen.center() - size * 0.5)
         .constrain_to(screen)
-        .default_size(body).max_size(max_body).collapsible(false).movable(true).resizable(false)
-        .frame(egui::Frame::window(&ctx.style())
-            .fill(p.panel_bg).stroke(egui::Stroke::new(1., p.border))
-            .rounding(egui::Rounding::same(6.)).inner_margin(egui::Margin::same(10.)));
+        .default_size(body).max_size(max_body).movable(true).resizable(false);
     (window, body)
 }
 

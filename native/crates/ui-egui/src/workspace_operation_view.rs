@@ -317,8 +317,9 @@ impl OperationView {
         let mut open = true;
         let mut accepted = None;
         let mut cancelled = false;
-        egui::Window::new("选择工作区输入")
+        crate::theme::dialog_window(ctx, "选择工作区输入")
             .open(&mut open)
+            .collapsible(true)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .default_size([480., 320.])
             .show(ctx, |ui| {

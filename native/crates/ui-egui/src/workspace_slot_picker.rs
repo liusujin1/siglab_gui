@@ -44,9 +44,9 @@ impl<T: Copy> Picker<T> {
                 let (backdrop, _) =
                     ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
                 ui.painter()
-                    .rect_filled(backdrop, 0., egui::Color32::from_black_alpha(90));
+                    .rect_filled(backdrop, 0., crate::theme::DIALOG_BACKDROP);
                 ui.allocate_ui_at_rect(dialog, |ui| {
-                    egui::Frame::popup(ui.style())
+                    crate::theme::dialog_frame(ui.style())
                         .inner_margin(egui::Margin::same(12.))
                         .show(ui, |ui| {
                             ui.set_width(size.x - 24.);

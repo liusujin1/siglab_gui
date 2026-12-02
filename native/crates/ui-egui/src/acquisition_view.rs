@@ -389,9 +389,8 @@ impl QualityDialog {
     ) -> bool {
         let id = egui::Id::new("acquisition_quality_report");
         let mut open = true;
-        let p = Palette::of(ctx.style().visuals.dark_mode);
         let (window, body) = crate::acquisition_setup::file_menu_window(
-            ctx, id, "采集质量报告（电压统计）", egui::vec2(640., 460.), p, &mut open);
+            ctx, id, "采集质量报告（电压统计）", egui::vec2(640., 460.), &mut open);
         window
             .min_size(body.min(egui::vec2(360., 180.)))
             .resizable(true)
@@ -572,7 +571,7 @@ impl AcquisitionViewState {
         let mut cancel = false;
         let mut result = None;
         let (window, body) = crate::acquisition_setup::file_menu_window(
-            ctx, id, "导入 DASP 通道参数（预览）", egui::vec2(720., 390.), p, &mut open);
+            ctx, id, "导入 DASP 通道参数（预览）", egui::vec2(720., 390.), &mut open);
         window
             .min_size(body.min(egui::vec2(470., 265.)))
             .resizable(true)

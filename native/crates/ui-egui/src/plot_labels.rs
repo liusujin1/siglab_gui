@@ -116,10 +116,9 @@ pub(super) fn render_editor(
     let mut accepted = false;
     let mut cancelled = false;
     let center = ui.ctx().screen_rect().center();
-    egui::Window::new(draft.target.name())
+    theme::dialog_window(ui.ctx(), draft.target.name())
         .id(id)
         .open(&mut open)
-        .collapsible(false)
         .resizable(false)
         .movable(true)
         .default_pos(center - Vec2::new(155., 50.))

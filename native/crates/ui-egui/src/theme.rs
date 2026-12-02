@@ -598,6 +598,36 @@ pub fn card_frame(p: Palette) -> Frame {
         .inner_margin(Margin::symmetric(12.0, 10.0))
 }
 
+pub(crate) const DIALOG_BACKDROP: Color32 = Color32::from_black_alpha(64);
+
+pub(crate) fn dialog_frame(style: &Style) -> Frame {
+    let p = Palette::of(style.visuals.dark_mode);
+    Frame::window(style)
+        .fill(p.panel_bg)
+        .stroke(Stroke::new(1., p.border))
+        .rounding(Rounding::same(6.))
+        .inner_margin(Margin::same(10.))
+}
+
+pub(crate) fn dialog_window<'a>(ctx: &Context, title: impl Into<egui::WidgetText>) -> egui::Window<'a> {
+    egui::Window::new(title)
+        .collapsible(false)
+        .frame(dialog_frame(&ctx.style()))
+}
+
+pub(crate) fn modal_backdrop(ctx: &Context, dialog_id: egui::Id) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(dialog_id.with("backdrop"))
+        .order(egui::Order::Middle)
+        .movable(false)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+            ui.painter().rect_filled(rect, 0., DIALOG_BACKDROP);
+        });
+    ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, dialog_id));
+}
+
 pub fn soft_panel_frame(p: Palette) -> Frame {
     Frame::none()
         .fill(p.panel_bg)
@@ -912,26 +942,28 @@ pub fn secondary_button(ui: &mut egui::Ui, text: &str, p: Palette) -> egui::Resp
 fn tab_button(ui: &mut egui::Ui, active: bool, text: &str, p: Palette) -> egui::Response {
     let text_color = if active { p.accent } else { p.muted_text };
     let fill = if active { p.card_bg } else { Color32::TRANSPARENT };
-    let resp = ui.add(
-        egui::Button::new(
-            egui::RichText::new(text)
-                .color(text_color)
-                .size(12.5)
-                .strong(),
-        )
-        .fill(fill)
-        .stroke(Stroke::NONE)
-        .sense(egui::Sense { focusable: active, ..egui::Sense::click() })
-        .rounding(Rounding { nw: 5.0, ne: 5.0, sw: 0.0, se: 0.0 }),
-    );
-    if active {
-        let r = resp.rect;
-        ui.painter().line_segment(
-            [egui::pos2(r.left() + 2.0, r.bottom() - 1.0), egui::pos2(r.right() - 2.0, r.bottom() - 1.0)],
-            Stroke::new(2.0, p.accent),
-        );
+    let mut font = egui::TextStyle::Button.resolve(ui.style());
+    font.size = 12.5;
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, text_color);
+    let padding = ui.spacing().button_padding;
+    let mut size = galley.size() + 2. * padding;
+    size.y = size.y.max(ui.spacing().interact_size.y);
+    let sense = egui::Sense { focusable: active, ..egui::Sense::click() };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, text));
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, Rounding { nw: 5., ne: 5., sw: 0., se: 0. }, fill);
+        // The Latin and CJK fonts have different ascenders and descenders.
+        // Center the visible glyphs instead of the font's line box.
+        let center_y = galley.mesh_bounds.center().y;
+        let pos = egui::pos2(rect.left() + padding.x, rect.center().y - center_y);
+        painter.galley(pos, galley, text_color);
+        if active {
+            painter.hline((rect.left() + 2.)..=(rect.right() - 2.), rect.bottom() - 1., Stroke::new(2., p.accent));
+        }
     }
-    resp
+    response
 }
 
 pub(crate) fn tab_group<T: Copy + Eq, const N: usize>(
