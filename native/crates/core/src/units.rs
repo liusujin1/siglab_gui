@@ -97,6 +97,15 @@ impl Conversion{
         if self.derivative<0&&highpass.map_or(false,|cutoff|frequency<cutoff){return 0.;}
         (2.*PI*frequency).powi(self.derivative*2)*self.scale*self.scale
     }
+    pub(crate) fn spectral_gain(&self, frequency: f64, highpass: Option<f64>) -> Complex64 {
+        if self.derivative != 0 && frequency == 0.
+            || self.derivative < 0 && highpass.is_some_and(|cutoff| frequency < cutoff)
+        {
+            Complex64::default()
+        } else {
+            Complex64::new(0., 2. * PI * frequency).powi(self.derivative) * self.scale
+        }
+    }
     pub fn apply_time(&self,values:&[f64],rate:f64,highpass:Option<f64>)->Result<Vec<f64>>{
         if values.len()<2||!rate.is_finite()||rate<=0.||values.iter().any(|v|!v.is_finite()){
             return Err(Error::Invalid("物理量换算的输入、长度或采样率无效".into()));

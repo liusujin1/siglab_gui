@@ -564,6 +564,7 @@ pub fn calculate(
         push_curve(report, curve, has_values);
     };
     let vibration_gains = vibration.map(ArchivedGains::new);
+    let mut recording_vibration = None;
     for (vibration, &channel) in vibration.into_iter().flat_map(|entry| {
         selection
             .vibration_channels
@@ -589,7 +590,13 @@ pub fn calculate(
         } else {
             read_autospectrum().or_else(read_density)
         };
-        let offline = vibration.analysis.as_ref().zip(sampled_position(vibration, channel));
+        if archive.is_none() && recording_vibration.is_none()
+            && vibration.needs_recording_spectra(&vibration.options)
+        {
+            recording_vibration = Some(crate::runtime::recording_analysis(vibration, &vibration.options, cancel)?);
+        }
+        let offline = recording_vibration.as_ref().or(vibration.analysis.as_deref())
+            .zip(sampled_position(vibration, channel));
         let (parent, curve) = match (archive, offline) {
             (Some((id, curve)), _) => (Some(id), curve),
             (None, Some((analysis, index))) => (None, analysis.channels[index].third_octave.clone()),
@@ -665,12 +672,16 @@ pub fn calculate(
         let sampled_pair = sampled_position(stiffness, selection.reference_channel)
             .zip(sampled_position(stiffness, channel));
         if (frf.is_none() || coherence.is_none()) && computed.is_none() && stiffness.analysis.is_some() {
-            if let Some((reference_index, _)) = sampled_pair.filter(|(index, _)| *index != stiffness.options.reference_channel) {
+            if let Some((reference_index, _)) = sampled_pair.filter(|(index, _)| {
+                *index != stiffness.options.reference_channel || stiffness.needs_recording_spectra(&stiffness.options)
+            }) {
                 let mut options = stiffness.options.clone();
                 options.reference_channel = reference_index;
-                computed = Some(vna_core::analysis::analyze_cancellable(
-                    &stiffness.dataset, &options, cancel, &mut |_, _| {},
-                )?);
+                computed = Some(if stiffness.requires_recording_spectra(&options) {
+                    crate::runtime::recording_analysis(stiffness, &options, cancel)?
+                } else {
+                    vna_core::analysis::analyze_cancellable(&stiffness.dataset, &options, cancel, &mut |_, _| {})?
+                });
             }
         }
         let calculation = computed.as_ref().or(stiffness.analysis.as_deref())

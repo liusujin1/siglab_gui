@@ -76,7 +76,7 @@ pub(super) fn read_autospectra(datasets: &[Value]) -> Result<Vec<Autospectrum>> 
             let (Some(channel), Some(values)) = (channel, values.as_array()) else { continue };
             let count = frequency.len().min(values.len());
             if count == 0 || channel == 0 || !seen.insert((file_key(path), channel)) { continue; }
-            bins = bins.checked_add(count).filter(|count| *count <= 8_000_000).ok_or_else(invalid)?;
+            bins = bins.checked_add(count).filter(|count| *count <= vna_core::modal::MAX_MODAL_VALUES).ok_or_else(invalid)?;
             if sources.len() >= 256 { return Err(invalid()); }
             let values = values[..count].iter().map(|value| {
                 if let Some(real) = value.as_f64() {
@@ -139,6 +139,7 @@ pub(super) fn read(
             force_axis: ["X", "Y", "Z"]
                 .iter()
                 .position(|axis| stored["force_axis"] == *axis),
+            phase_reference: None,
         };
         if settings != FileOptions::default() {
             options.insert(file_key(path), settings);
@@ -154,7 +155,7 @@ pub(super) fn read(
             };
             bins = bins
                 .checked_add(frequency.len())
-                .filter(|count| *count <= 8_000_000)
+                .filter(|count| *count <= vna_core::modal::MAX_MODAL_VALUES)
                 .ok_or_else(invalid)?;
             if sources.len() >= 256 {
                 return Err(invalid());

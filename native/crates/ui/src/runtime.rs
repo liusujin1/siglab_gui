@@ -187,13 +187,20 @@ type CurveAttachment<'a> = (&'a Arc<Mutex<vna_core::workspace::Workspace>>,
     Vec<vna_core::workspace::WorkspaceCurve>, Option<Arc<vna_formats::recorded_vna::RecordedSpectra>>);
 
 impl DatasetEntry {
-    pub fn uses_streamed_psd(&self, options: &AnalysisOptions) -> bool {
-        options.uses_full_recording() && self.dataset.metadata.contains_key("recording_source")
+    pub fn has_partial_recording(&self) -> bool {
+        self.dataset.metadata.contains_key("recording_source")
             && self.dataset.metadata.get("partial_preview").and_then(serde_json::Value::as_bool) == Some(true)
     }
 
-    pub fn needs_streamed_psd(&self, options: &AnalysisOptions) -> bool {
-        self.uses_streamed_psd(options) && self.analysis.as_ref().and_then(|result| result.recording_psd.as_ref()).is_none()
+    pub fn requires_recording_spectra(&self, options: &AnalysisOptions) -> bool {
+        self.has_partial_recording() && long_recording_selection(&self.dataset, options)
+    }
+
+    pub fn needs_recording_spectra(&self, options: &AnalysisOptions) -> bool {
+        self.requires_recording_spectra(options)
+            && !self.analysis.as_ref().is_some_and(|result| {
+                result.recording_spectrum.is_some() && result.options == *options
+            })
     }
 
     pub fn archived_channels(&self) -> &[String] {
@@ -217,6 +224,16 @@ impl DatasetEntry {
             || self.source_curve_ids.contains(&curve.id)
                 && curve.provenance.metadata.contains_key("source_response_number")
     }
+}
+
+fn long_recording_selection(dataset: &Dataset, options: &AnalysisOptions) -> bool {
+    options.time_window_seconds.map_or(true, |seconds| {
+        if options.uses_full_recording() { return true; }
+        vna_formats::recording::sample_range_from_seconds(dataset, seconds).ok().is_some_and(|range| {
+            let count = range.end.saturating_sub(range.start);
+            count > 1_048_576 || count.saturating_mul(dataset.channel_names.len() as u64) > 8_000_000
+        })
+    })
 }
 #[derive(Clone)]
 pub struct BatchRow {
@@ -559,7 +576,7 @@ pub enum Request {
     Foundation(crate::foundation::Selection),
     BackgroundFoundation(crate::foundation::Selection),
     LoadRecordingRange { path:PathBuf, start:u64, end:u64 },
-    ExportRecording { source:PathBuf, target:PathBuf },
+    ExportRecording { source:PathBuf, target:PathBuf, range: Option<std::ops::Range<u64>> },
     Modal { request:vna_core::modal::Request },
     RemoveModalModes { request: vna_core::modal::Request, expected: Arc<vna_core::modal::Identification>, rows: Vec<usize> },
     ModalCandidates { request:vna_core::modal::candidates::Request },
@@ -1477,12 +1494,12 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                             publish_dataset(Arc::new(dataset),&path,&state,&cancel,None,None,None)
                         }));
                     }
-                    Request::ExportRecording{source,target}=>{
+                    Request::ExportRecording{source,target,range}=>{
                         if host.is_some()||offline.is_some(){return Err(Error::Invalid("请先停止当前任务".into()));}
                         update(&state,|view|{view.busy=true;view.error=None;view.status="正在导出全记录…".into();});
                         let state=state.clone();
                         offline=Some(OfflineTask::spawn(move|cancel|{
-                            vna_formats::recording::export_recording_csv(&source,&target,&cancel,
+                            vna_formats::recording::export_recording_csv_range(&source,&target,range,&cancel,
                                 &mut|current,total|update(&state,|view|view.status=format!("导出记录 {current}/{total} 点…")))?;
                             if !cancel.load(Ordering::Relaxed){update(&state,|view|view.status="完整记录已导出".into());}
                             Ok(())
@@ -1505,14 +1522,31 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                     }
                     Request::Analyze { options } => {
                         if host.is_some() || offline.is_some() { return Err(Error::Invalid("Stop the current task before offline processing".into())); }
-                        let dataset = state.lock().unwrap_or_else(|e|e.into_inner()).dataset.clone()
+                        let view = state.lock().unwrap_or_else(|e| e.into_inner());
+                        let dataset = view.dataset.clone()
                             .ok_or_else(|| Error::Invalid("请先打开离线数据".into()))?;
+                        let recording = view.datasets.iter().find(|entry| {
+                            Some(entry.id) == view.active_dataset
+                                && entry.dataset.metadata.contains_key("recording_source")
+                        }).cloned();
+                        drop(view);
                         if dataset.values.is_empty() {
                             return Err(Error::Invalid("当前 VNA 仅含存档谱，无法从时程重新计算".into()));
                         }
                         update(&state, |view| { view.busy = true; view.error = None; view.status = "正在计算…".into(); });
                         let state = state.clone();
                         offline = Some(OfflineTask::spawn(move |cancel| {
+                            if let Some(mut entry) = recording {
+                                reanalyze_selection(&mut entry, options, &state, &cancel)?;
+                                if !cancel.load(Ordering::Relaxed) {
+                                    update(&state, |view| {
+                                        install_analysis_entry(view, entry);
+                                        view.clear_plot_assignments();
+                                        view.status = "离线计算完成".into();
+                                    });
+                                }
+                                return Ok(());
+                            }
                             let result = analyze_offline(&dataset, &options, &state, &cancel)?;
                             if cancel.load(Ordering::Relaxed) { return Ok(()); }
                             update(&state, |view| {
@@ -1557,25 +1591,13 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                                 results.push(entry);
                             }
                             if cancel.load(Ordering::Relaxed) { return Ok(()); }
-                            let completed_psd = results.iter().any(|entry| entry.analysis.as_ref()
-                                .is_some_and(|result| result.recording_psd.is_some()));
+                            let completed_recording = results.iter().any(|entry| entry.analysis.as_ref()
+                                .is_some_and(|result| result.recording_spectrum.is_some()));
                             update(&state, |view| {
                                 for entry in results {
-                                    if view.active_dataset == Some(entry.id) {
-                                        view.analysis.clone_from(&entry.analysis);
-                                        if !view.dataset.as_ref().is_some_and(|data| Arc::ptr_eq(data, &entry.dataset)) {
-                                            view.dataset = Some(entry.dataset.clone());
-                                            view.frame.clone_from(&entry.frame);
-                                            view.measurement.clone_from(&entry.measurement);
-                                            view.time = entry.frame.as_ref().map_or_else(Arc::default, |frame| Arc::new(frame.volts.clone()));
-                                            view.samples = entry.analysis.as_ref().map_or(0, |result| result.source_samples as u64);
-                                        }
-                                    }
-                                    if let Some(current) = view.datasets.iter_mut().find(|item| item.id == entry.id) {
-                                        *current = entry;
-                                    }
+                                    install_analysis_entry(view, entry);
                                 }
-                                view.status = if completed_psd { "全程 PSD 计算完成" } else { "所选数据计算完成" }.into();
+                                view.status = if completed_recording { "连续记录频谱计算完成" } else { "所选数据计算完成" }.into();
                             });
                             Ok(())
                         }));
@@ -2546,10 +2568,19 @@ fn mimo_operation(request:MimoRequest,workspace:&Arc<Mutex<vna_core::workspace::
     let mut result=snapshot.mimo_result.clone();
     let mut changed=false;
     let mut progress=|current,total|update(state,|view|view.status=format!("耦合计算 {current}/{total}…"));
+    let recording = snapshot.datasets.iter().find(|entry| {
+        Some(entry.id) == snapshot.active_dataset && entry.requires_recording_spectra(&entry.options)
+    });
     let status=match request {
         MimoRequest::Estimate{inputs,outputs,options}=>{
             let analysis=snapshot.analysis.as_ref().ok_or_else(||Error::Invalid("请先打开数据并完成离线处理".into()))?;
-            let estimated=coupling::estimate(analysis,&inputs,&outputs,&options,cancel,&mut progress)?;
+            let estimated = if let Some(entry) = recording {
+                let (reader, range) = recording_spectra_source(entry, &analysis.options, cancel)?;
+                coupling::estimate_recording(analysis, &entry.dataset, range, &inputs, &outputs, &options,
+                    recording_samples(reader, cancel), cancel, &mut progress)?
+            } else {
+                coupling::estimate(analysis, &inputs, &outputs, &options, cancel, &mut progress)?
+            };
             coupling::transfer_curves(&estimated,&mut candidate)?;
             result = estimated.estimate.as_ref().map(|estimate|
                 Arc::new(coupling::Evaluation::measured_output(estimate.output_psd.clone())));
@@ -2584,7 +2615,14 @@ fn mimo_operation(request:MimoRequest,workspace:&Arc<Mutex<vna_core::workspace::
                 MimoTarget::Channels(channels) => {
                     let analysis = snapshot.analysis.as_ref()
                         .ok_or_else(|| Error::Invalid("请先打开目标数据".into()))?;
-                    (coupling::evaluate(model, analysis, &channels, direction, floor, cancel, &mut progress)?, vec![])
+                    let evaluation = if let Some(entry) = recording {
+                        let (reader, range) = recording_spectra_source(entry, &analysis.options, cancel)?;
+                        coupling::evaluate_recording(model, analysis, &entry.dataset, range, &channels, direction,
+                            floor, recording_samples(reader, cancel), cancel, &mut progress)?
+                    } else {
+                        coupling::evaluate(model, analysis, &channels, direction, floor, cancel, &mut progress)?
+                    };
+                    (evaluation, vec![])
                 }
                 target @ (MimoTarget::Psd(_) | MimoTarget::ImportedPsd { .. }) => {
                     let (sources, settings) = match target {
@@ -2830,7 +2868,7 @@ fn prepare_batch_datasets(
             &settings.analysis, reference, entry, false,
         );
         options.quantity = Quantity::Original;
-        if options == entry.options {
+        if options == entry.options && !entry.needs_recording_spectra(&options) {
             continue;
         }
         let mut next = entry.clone();
@@ -3773,63 +3811,134 @@ fn install_channel_edit(state: &Arc<Mutex<Snapshot>>, entry: DatasetEntry) {
     update(state, |view| {
         if view.active_dataset == Some(entry.id) {
             view.session.ai_channels.clone_from(&entry.session.ai_channels);
-            view.analysis.clone_from(&entry.analysis);
         }
-        if let Some(current) = view.datasets.iter_mut().find(|item| item.id == entry.id) {
-            *current = entry;
-        }
+        install_analysis_entry(view, entry);
         view.error = None;
         view.status = "已更新分析通道".into();
     });
+}
+
+fn install_analysis_entry(view: &mut Snapshot, entry: DatasetEntry) {
+    if view.active_dataset == Some(entry.id) {
+        view.analysis.clone_from(&entry.analysis);
+        if !view.dataset.as_ref().is_some_and(|data| Arc::ptr_eq(data, &entry.dataset)) {
+            view.dataset = Some(entry.dataset.clone());
+            view.frame.clone_from(&entry.frame);
+            view.measurement.clone_from(&entry.measurement);
+            view.time = entry.frame.as_ref().map_or_else(Arc::default, |frame| Arc::new(frame.volts.clone()));
+            view.samples = entry.analysis.as_ref().map_or(0, |result| result.source_samples as u64);
+        }
+    }
+    if let Some(current) = view.datasets.iter_mut().find(|item| item.id == entry.id) {
+        *current = entry;
+    }
+}
+
+pub(super) fn recording_spectra_source(entry: &DatasetEntry, options: &AnalysisOptions, cancel: &AtomicBool)
+    -> Result<(vna_formats::recording::RecordingReader, std::ops::Range<u64>)>
+{
+    let reader = vna_formats::recording::RecordingReader::open_cancellable(&entry.source, cancel)?;
+    let metadata = &entry.dataset.metadata;
+    let cached_start = metadata.get("recording_sample_start").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let origin = metadata.get("recording_source_sample_start").and_then(serde_json::Value::as_u64)
+        .unwrap_or(cached_start).saturating_sub(cached_start);
+    let expected_count = metadata.get("total_samples").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    if reader.sample_rate != entry.dataset.sample_rate || reader.channels != entry.dataset.channel_names
+        || reader.sample_origin() != origin || reader.total_samples < expected_count
+    {
+        return Err(Error::Invalid("记录源的采样或通道信息已变化，请重新导入".into()));
+    }
+    let range = if let Some(seconds) = options.time_window_seconds.filter(|_| !options.uses_full_recording()) {
+        vna_formats::recording::sample_range_from_seconds(&entry.dataset, seconds)?
+    } else if !options.uses_full_recording() {
+        options.sample_start as u64..options.sample_end.map_or(reader.total_samples, |end| end as u64)
+            .min(reader.total_samples)
+    } else {
+        0..reader.total_samples
+    };
+    Ok((reader, range))
+}
+
+pub(super) fn recording_samples(
+    mut reader: vna_formats::recording::RecordingReader, cancel: &AtomicBool,
+) -> impl FnMut(u64, usize) -> Result<Vec<Vec<f64>>> + '_ {
+    let mut position = 0;
+    move |start, count| {
+        if start != position { reader.seek_sample_cancellable(start, cancel)?; }
+        let frame = reader.read_cancellable(count, cancel)?;
+        position = start + frame.as_ref().map_or(0, |frame| frame.volts[0].len()) as u64;
+        Ok(frame.map_or_else(Vec::new, |frame| frame.volts))
+    }
+}
+
+fn fill_recording_spectra(
+    entry: &DatasetEntry, options: &AnalysisOptions, result: &mut AnalysisResult,
+    (reader, range): (vna_formats::recording::RecordingReader, std::ops::Range<u64>),
+    cancel: &AtomicBool, progress: &mut impl FnMut(u64, u64),
+) -> Result<()> {
+    analysis::update_recording_spectra(result, &entry.dataset, options, range,
+        recording_samples(reader, cancel), cancel, progress)
+}
+
+pub(crate) fn recording_analysis(
+    entry: &DatasetEntry, options: &AnalysisOptions, cancel: &AtomicBool,
+) -> Result<AnalysisResult> {
+    let source = recording_spectra_source(entry, options, cancel)?;
+    let mut result = entry.analysis.as_deref().cloned()
+        .ok_or_else(|| Error::Invalid("记录缺少分析通道".into()))?;
+    fill_recording_spectra(entry, options, &mut result, source, cancel, &mut |_, _| {})?;
+    result.options = options.clone();
+    Ok(result)
+}
+
+fn recording_preview_options(options: &AnalysisOptions) -> AnalysisOptions {
+    let mut preview = options.clone();
+    preview.sample_start = 0;
+    preview.sample_end = None;
+    if preview.method == analysis::SpectralMethod::Periodogram {
+        preview.method = analysis::SpectralMethod::Welch;
+    }
+    preview.correlations = false;
+    preview
 }
 
 fn reanalyze_selection(
     entry: &mut DatasetEntry, mut options: AnalysisOptions,
     state: &Arc<Mutex<Snapshot>>, cancel: &AtomicBool,
 ) -> Result<()> {
-    if entry.uses_streamed_psd(&options) {
-        let mut reader = vna_formats::recording::RecordingReader::open_cancellable(&entry.source, cancel)?;
-        let metadata = &entry.dataset.metadata;
-        let cached_start = metadata.get("recording_sample_start").and_then(serde_json::Value::as_u64).unwrap_or(0);
-        let origin = metadata.get("recording_source_sample_start").and_then(serde_json::Value::as_u64)
-            .unwrap_or(cached_start).saturating_sub(cached_start);
-        let expected_count = metadata.get("total_samples").and_then(serde_json::Value::as_u64).unwrap_or(0);
-        if reader.sample_rate != entry.dataset.sample_rate || reader.channels != entry.dataset.channel_names
-            || reader.sample_origin() != origin || reader.total_samples < expected_count
-        {
-            return Err(Error::Invalid("记录源的采样或通道信息已变化，请重新导入".into()));
-        }
-        let total = reader.total_samples;
-        if entry.options == options && entry.analysis.as_ref().and_then(|result| result.recording_psd.as_ref())
-            .is_some_and(|psd| psd.sample_count == total)
+    if entry.requires_recording_spectra(&options) {
+        let source = recording_spectra_source(entry, &options, cancel)?;
+        if entry.options == options && entry.analysis.as_ref().and_then(|result| result.recording_spectrum.as_ref())
+            .is_some_and(|spectrum| spectrum.range == source.1)
         {
             return Ok(());
         }
-        options.sample_start = 0;
-        options.sample_end = None;
-        let mut result = if cached_start != 0 {
+        let cached_start = entry.dataset.metadata.get("recording_sample_start")
+            .and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let explicit_cache = entry.dataset.metadata.get("recording_explicit_range")
+            .and_then(serde_json::Value::as_bool) == Some(true);
+        let preview_options = recording_preview_options(&options);
+        let mut result = if cached_start != 0 || explicit_cache {
             let preview = vna_formats::recording::load_recording_preview(&entry.source, cancel,
                 &mut |current, total| update(state, |view| view.status = format!("读取记录预览 {current}/{total} 点…")))?;
             let (analysis, frame, measurement, _) =
-                prepare_dataset(&preview, &options, Some(entry.session.clone()), state, cancel)?;
+                prepare_dataset(&preview, &preview_options, Some(entry.session.clone()), state, cancel)?;
             entry.dataset = Arc::new(preview);
             entry.frame = Some(Arc::new(frame));
             entry.measurement = Some(Arc::new(measurement));
             analysis
         } else {
-            analyze_offline(&entry.dataset, &options, state, cancel)?
+            analyze_offline(&entry.dataset, &preview_options, state, cancel)?
         };
         let mut last_report = Instant::now();
-        update(state, |view| view.status = "正在计算全程 PSD…".into());
-        result.recording_psd = Some(analysis::scan_recording_psd(&entry.dataset, &options, total,
-            |remaining| Ok(reader.read_cancellable(remaining.min(8192) as usize, cancel)?
-                .map_or_else(Vec::new, |frame| frame.volts)),
-            cancel, &mut |current, total| {
+        update(state, |view| view.status = "正在计算连续记录频谱…".into());
+        fill_recording_spectra(entry, &options, &mut result, source, cancel, &mut |current, total| {
                 if last_report.elapsed() >= Duration::from_millis(100) || current == total {
-                    update(state, |view| view.status = format!("计算全程 PSD {current}/{total} 点…"));
+                    update(state, |view| view.status = format!("计算连续记录频谱 {:.1}%…", 100. * current as f64 / total as f64));
                     last_report = Instant::now();
                 }
-            })?);
+            })?;
+        result.options = options.clone();
         entry.options = options;
         entry.analysis = Some(Arc::new(result));
         return Ok(());

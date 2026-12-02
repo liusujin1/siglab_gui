@@ -202,6 +202,23 @@ fn from_time(
     settings: &MimoDatasetPsd,
     cancel: &AtomicBool,
 ) -> Result<(RealCurve, AnalysisOptions)> {
+    let mut recording_options = entry.options.clone();
+    if settings.time_window_seconds.is_some() {
+        recording_options.time_window_seconds = settings.time_window_seconds;
+    }
+    if entry.requires_recording_spectra(&recording_options) {
+        recording_options.block_size = settings.block_size;
+        recording_options.filter = settings.filter.clone();
+        recording_options.method = vna_core::analysis::SpectralMethod::Workbench;
+        recording_options.quantity = vna_core::ground::Quantity::Original;
+        recording_options.correlations = false;
+        recording_options.trim_filter_edges = true;
+        recording_options.calibrations = recording_options.editable_calibrations(&entry.dataset)?;
+        recording_options.calibrations[index].factor =
+            power::series_factor(recording_options.calibrations[index].factor);
+        let full = crate::runtime::recording_analysis(entry, &recording_options, cancel)?;
+        return Ok((RealCurve { x: full.frequencies, y: full.channels[index].psd.clone() }, recording_options));
+    }
     let (dataset, mut options) = time_window(entry, settings, cancel)?;
     let values = filtered_signal(&dataset, &options, index)?;
     let block = settings.block_size.min(values.len());
@@ -319,6 +336,26 @@ fn time_pairs(
     let [Some(x), Some(y), Some(z)] = indices.map(|channel| sampled_channel(entry, channel)) else {
         return Ok(None);
     };
+    let mut options = entry.options.clone();
+    if settings.time_window_seconds.is_some() {
+        options.time_window_seconds = settings.time_window_seconds;
+    }
+    if entry.requires_recording_spectra(&options) {
+        options.block_size = settings.block_size;
+        options.filter = settings.filter.clone();
+        let calibrations = options.editable_calibrations(&entry.dataset)?;
+        let mut selected = [(0, 0.); 3];
+        for ((axis, index), target) in selected.iter_mut().zip([x, y, z]).zip(&model.output_units) {
+            let calibration = &calibrations[index];
+            let Some(ratio) = amplitude_ratio(&calibration.unit, target) else { return Ok(None); };
+            *axis = (index, settings.scale * ratio * power::series_factor(calibration.factor));
+        }
+        let (reader, range) = crate::runtime::recording_spectra_source(entry, &options, cancel)?;
+        return vna_core::analysis::recording_target_pairs(
+            &options, range, entry.dataset.sample_rate, entry.dataset.channel_names.len(),
+            selected, settings.from_time, crate::runtime::recording_samples(reader, cancel), cancel,
+        );
+    }
     let (data, options) = time_window(entry, settings, cancel)?;
     let start = options.sample_start;
     let count = data.values[x].len();

@@ -18,6 +18,17 @@ struct Channel {
     factor: f64,
 }
 
+#[derive(Clone)]
+struct RecordingPair(super::DatasetEntry);
+
+impl PartialEq for RecordingPair {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0.dataset, &other.0.dataset)
+            && self.0.source == other.0.source
+            && self.0.options == other.0.options
+    }
+}
+
 impl PartialEq for Channel {
     fn eq(&self, other: &Self) -> bool {
         self.key == other.key
@@ -44,6 +55,7 @@ pub struct SelectedTransferInput {
     channels: [Channel; 2],
     filter: filter::FilterConfig,
     block_size: usize,
+    recording: Option<RecordingPair>,
 }
 
 pub struct SelectedTransferSpectrum {
@@ -98,9 +110,7 @@ impl Snapshot {
             if end.saturating_sub(start) < 2 {
                 return None;
             }
-            let factor = entry
-                .options
-                .calibrations
+            let factor = entry.options.editable_calibrations(&entry.dataset).ok()?
                 .get(index)
                 .map_or(1., |calibration| calibration.factor);
             let channel = Channel {
@@ -111,15 +121,22 @@ impl Snapshot {
                 end,
                 factor: if factor == 0. { 1. } else { factor },
             };
-            Some(((dataset_index, index), channel, &entry.options))
+            Some(((dataset_index, index), channel, entry))
         };
         let mut ordered = [resolve(first)?, resolve(second)?];
         ordered.sort_by_key(|(order, _, _)| *order);
-        let [(_, reference, options), (_, response, _)] = ordered;
+        let [(_, reference, reference_entry), (_, response, response_entry)] = ordered;
+        let reference_recording = reference_entry.requires_recording_spectra(&reference_entry.options);
+        let response_recording = response_entry.requires_recording_spectra(&response_entry.options);
+        if (reference_recording || response_recording) && reference_entry.id != response_entry.id {
+            return None;
+        }
+        let options = &reference_entry.options;
         Some(SelectedTransferInput {
             channels: [reference, response],
             filter: options.filter.clone(),
             block_size: options.block_size,
+            recording: reference_recording.then(|| RecordingPair(reference_entry.clone())),
         })
     }
 
@@ -177,6 +194,44 @@ fn estimate(
         return None;
     }
     let [reference, response] = &input.channels;
+    if let Some(RecordingPair(entry)) = &input.recording {
+        use vna_core::analysis::SpectralMethod;
+        let mut options = entry.options.clone();
+        options.method = SpectralMethod::Workbench;
+        options.reference_channel = reference.index;
+        options.correlations = false;
+        let mut calibrated = options.editable_calibrations(&entry.dataset).ok()?;
+        let mut changed = false;
+        for index in [reference.index, response.index] {
+            let calibration = calibrated.get_mut(index)?;
+            if calibration.factor == 0. {
+                calibration.factor = 1.;
+                changed = true;
+            }
+        }
+        if changed {
+            options.calibrations = calibrated;
+        }
+        let computed;
+        let analysis = match entry.analysis.as_deref() {
+            Some(current) if current.recording_spectrum.is_some() && current.options == options => current,
+            _ => {
+                computed = crate::runtime::recording_analysis(entry, &options, cancel).ok()?;
+                &computed
+            }
+        };
+        let data = &analysis.channels[response.index];
+        let scale = |index: usize| vna_core::units::physical(&analysis.channels[index].calibration_unit).scale;
+        let ratio = scale(reference.index) / scale(response.index);
+        return Some(dsp::Welch {
+            frequencies: analysis.frequencies.clone(),
+            reference_psd: analysis.channels[reference.index].psd.clone(),
+            response_psd: data.psd.clone(),
+            cross_psd: data.cross_psd.clone(),
+            frf: data.frf.iter().map(|value| value * ratio).collect(),
+            coherence: data.coherence.clone(),
+        });
+    }
     let ref_source = reference.source.upgrade()?;
     let resp_source = response.source.upgrade()?;
     let (ref_values, ref_time, ref_rate) = reference.samples(&ref_source);
@@ -233,7 +288,7 @@ fn calculate_inner(
     let estimate = estimate(input, cancel)?;
     let [reference, response] = &input.channels;
     let coherence = preserve_zero.then(|| welch_coherence(&estimate)).flatten();
-    let gain = response.factor / reference.factor;
+    let gain = if input.recording.is_some() { 1. } else { response.factor / reference.factor };
     let (frequencies, values): (Vec<_>, Vec<_>) = estimate
         .frequencies
         .into_iter()

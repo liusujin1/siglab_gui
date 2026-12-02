@@ -60,12 +60,16 @@ enum Source {
 }
 impl Source {
     fn is_skeleton(&self) -> bool { matches!(self, Self::Skeleton(_)) }
+    fn amplitude_only(&self) -> bool {
+        matches!(self, Self::SingleFrequency(preview) if preview.quality.amplitude_only)
+    }
     fn labels(&self)->Vec<String>{
         match self {
             Self::Identified(_,result)=>result.modes.iter().map(|m|format!("{:.6} Hz · {:.4}%",m.frequency_hz,m.damping_ratio*100.)).collect(),
             Self::Local(_,result)=>vec![format!("{:.6} Hz · 局部预览",result.frequency_hz)],
             Self::SingleFrequency(preview) => {
-                let label = if preview.historical_fit.is_some() { "历史局部拟合" } else { "单频点预览" };
+                let label = if preview.quality.amplitude_only { "幅值预览" }
+                    else if preview.historical_fit.is_some() { "历史局部拟合" } else { "单频点预览" };
                 vec![format!("{:.6} Hz · {label}", preview.shape.frequency_hz)]
             }
             Self::Skeleton(_)=>vec![],
@@ -90,7 +94,9 @@ impl Source {
                     let error = fit.errors.iter().copied().fold(0., f64::max);
                     format!("历史局部拟合 · {:.6} Hz · 最大误差 {:.3}% · 仅供预览", fit.frequency_hz, error * 100.)
                 } else {
-                    format!("单频点振型 · 请求 {:.6} Hz · 实际 {:.6} Hz · 仅供预览",
+                    let missing = preview.quality.missing_directions.len();
+                    let kind = if preview.quality.amplitude_only { "幅值预览" } else { "单频点振型" };
+                    format!("{kind} · 请求 {:.6} Hz · 实际 {:.6} Hz · 缺测方向 {missing}",
                         preview.requested_frequency_hz, preview.shape.frequency_hz)
                 }
             }
@@ -480,6 +486,11 @@ unsafe extern "system" fn procedure(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->
             controls::add(hwnd, state.font, state.dpi, "BUTTON", "导出 GIF…", EXPORT_GIF,
                 WS_TABSTOP | BS_PUSHBUTTON as u32, 164, 52, 126, 28);
             controls::add(hwnd, state.font, state.dpi, "STATIC", "", GIF_STATUS, 0, 304, 58, 240, 24);
+            if state.source.amplitude_only() {
+                for control in [ANIMATE, EXPORT_GIF, GIF_FRAMES] {
+                    EnableWindow(state.control(control), 0);
+                }
+            }
             SetTimer(hwnd,1,33,None);0
         }
         WM_GETMINMAXINFO=>{let info=&mut*(lp as *mut MINMAXINFO);
@@ -487,7 +498,7 @@ unsafe extern "system" fn procedure(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->
             info.ptMinTrackSize=POINT{x:state.scale(minimum),y:state.scale(360)};0}
         WM_COMMAND=>{
             match wp&0xffff {
-                EXPORT_GIF => {
+                EXPORT_GIF if !state.source.amplitude_only() => {
                     if let Err(error) = state.export_gif() {
                         MessageBoxW(hwnd, wide(&error.to_string()).as_ptr(), wide("导出振型动画").as_ptr(), MB_OK | MB_ICONERROR);
                     }
@@ -501,7 +512,7 @@ unsafe extern "system" fn procedure(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->
                     }
                 }
                 MODE=>{if let Err(error)=state.change_mode(){MessageBoxW(hwnd,wide(&error.to_string()).as_ptr(),wide("振型预览").as_ptr(),MB_OK|MB_ICONERROR);}}
-                ANIMATE=>state.animate=SendMessageW(state.control(ANIMATE),BM_GETCHECK,0,0)==BST_CHECKED as isize,
+                ANIMATE if !state.source.amplitude_only()=>state.animate=SendMessageW(state.control(ANIMATE),BM_GETCHECK,0,0)==BST_CHECKED as isize,
                 ORIGINAL=>state.original=SendMessageW(state.control(ORIGINAL),BM_GETCHECK,0,0)==BST_CHECKED as isize,
                 FIT => {
                     state.camera = Camera::fit_animation(&state.shape, state.gain * state.source.amplitude_per_gain());
@@ -566,6 +577,7 @@ unsafe fn show_source(owner:HWND,font:HFONT,dpi:i32,source:Source,
     saved_playback:Option<&mut Option<PreviewPlayback>>)->Result<()> {
     let shape = source.shape(mode, &lines)?;
     let skeleton = source.is_skeleton();
+    let amplitude_only = source.amplitude_only();
     let playback = saved_playback.as_deref().copied().flatten().unwrap_or_default();
     let camera = saved_camera.clone().unwrap_or_else(|| {
         Camera::fit_animation(&shape, playback.gain * source.amplitude_per_gain())
@@ -574,8 +586,8 @@ unsafe fn show_source(owner:HWND,font:HFONT,dpi:i32,source:Source,
     let wc=WNDCLASSW{lpfnWndProc:Some(procedure),hInstance:instance,hCursor:LoadCursorW(0,IDC_ARROW),lpszClassName:class.as_ptr(),..std::mem::zeroed()};
     if RegisterClassW(&wc)==0&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS{return Err(std::io::Error::last_os_error().into());}
     let context=Box::new(Context{state:RefCell::new(State{hwnd:0,font,dpi,source,lines,shape,camera,mode,
-        phase: playback.phase_turns * std::f64::consts::TAU, gain: playback.gain,
-        animate: !skeleton && playback.animate, original: !skeleton && playback.original,
+        phase: if amplitude_only { 0. } else { playback.phase_turns * std::f64::consts::TAU }, gain: playback.gain,
+        animate: !skeleton && !amplitude_only && playback.animate, original: !skeleton && playback.original,
         last:Instant::now(),drag:None,export:None,gif_job:None,gif_frames:playback.gif_frames}),closed:Cell::new(false)});
     let width=920*dpi/96;let height=560*dpi/96;let mut bounds=std::mem::zeroed();GetWindowRect(owner,&mut bounds);
     let title=if skeleton{"测点骨架 · 软件三维预览"}else{"模态振型 · 软件三维预览"};

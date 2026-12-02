@@ -307,6 +307,8 @@ pub struct SingleFrequencyPreview {
     pub base_scale: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub historical_fit: Option<LocalPreview>,
+    #[serde(default, skip_serializing_if = "vna_core::modal::shape::PreviewQuality::is_empty")]
+    pub quality: vna_core::modal::shape::PreviewQuality,
 }
 
 impl SingleFrequencyPreview {
@@ -523,7 +525,7 @@ pub(crate) fn validate_embedded_autospectra(sources: &[Autospectrum]) -> Result<
             || !finite(&source.frequency_hz)
             || source.frequency_hz.windows(2).any(|pair| pair[0] >= pair[1])
             || source.values.iter().flatten().any(|value| !value.re.is_finite() || !value.im.is_finite())
-            || identities.len() > 256 || bins > 8_000_000 {
+            || identities.len() > 256 || bins > vna_core::modal::MAX_MODAL_VALUES {
             return Err(invalid());
         }
     }
@@ -555,7 +557,7 @@ pub(crate) fn validate_draft(measurements: &[Measurement], included: &[bool], dr
         if measurements.is_empty() || measurements.len() > 256 || driving >= measurements.len()
             || included.len() != measurements.len()
             || measurements.iter().try_fold(0usize, |count, value| count.checked_add(value.values.len()))
-                .map_or(true, |count| count > 8_000_000) {
+                .map_or(true, |count| count > vna_core::modal::MAX_MODAL_VALUES) {
             return Err(invalid());
         }
         for m in measurements {
@@ -797,7 +799,7 @@ pub fn save_with_analysis(path: &Path, document: &Document, sources: &[AnalysisA
         let mut point=vec![json!(document.included[i]),json!(m.point),json!(filename)];
         point.extend(channels.into_iter().map(|v|json!(if v.is_empty(){"0".into()}else{v})));
         point.extend(scales.into_iter().map(Value::String));point.extend(m.coordinates.iter().map(|v|json!(v.to_string())));
-        points.push(Value::Array(point));
+        points.push((Value::Array(point), None));
         // Python infers a missing force direction from each file's mapped axes.
         // Synthetic files here contain only one response, so use the chosen drive
         // direction for an unassigned force instead of inferring from that response.
@@ -820,16 +822,16 @@ pub fn save_with_analysis(path: &Path, document: &Document, sources: &[AnalysisA
     }
     for (index, row) in document.geometry_points.iter().enumerate() {
         if !drafts.contains(&index) {
-            points.push(python_groups::point(row));
+            points.push((python_groups::point(row), Some(index)));
         }
     }
+    points.sort_by_key(|(_, index)| index.unwrap_or(usize::MAX));
     if !document.point_order.is_empty() {
-        let positions = crate::point_map::order_positions(&document.point_order);
-        points.sort_by_cached_key(|row| {
-            let key = crate::point_map::order_key(row[1].as_str().unwrap_or_default(), row[2].as_str().unwrap_or_default());
-            positions.get(&key).copied().unwrap_or(usize::MAX)
+        crate::point_map::sort_in_point_order(&mut points, &document.point_order, |(row, _)| {
+            crate::point_map::order_key(row[1].as_str().unwrap_or_default(), row[2].as_str().unwrap_or_default())
         });
     }
+    let points: Vec<_> = points.into_iter().map(|(row, _)| row).collect();
     let settings=&document.settings;
     let views = &document.preview_views;
     let playback = views.playback.unwrap_or_default();
@@ -1238,7 +1240,6 @@ fn from_python_inputs(state:&Value)->Result<Document>{
             continue;
         };
         let frequency:Vec<f64>=serde_json::from_value(dataset["frequency_hz"].clone())?;
-        let mut keep_mapping = false;
         for axis in 0..3{
             let number = point.channels[axis];
             if number==0{continue;}
@@ -1261,18 +1262,15 @@ fn from_python_inputs(state:&Value)->Result<Document>{
                 .filter(|(f,r)|*f==force&&aliases.contains(*r)).map(|(_,r)|(key,r,values))).collect::<Vec<_>>();
             if matches.is_empty(){
                 warnings.push(format!("{}-{}：未找到对应复数 FRF", point.point, ["X", "Y", "Z"][axis]));
-                keep_mapping = true;
                 continue;
             }
             if matches.len() != 1 {
                 warnings.push(format!("{}-{}：测点对应多个 FRF，无法唯一匹配", point.point, ["X", "Y", "Z"][axis]));
-                keep_mapping = true;
                 continue;
             }
             let (key,response,values)=matches[0];
             let (response_unit,response_scale)=python_sources::endpoint(dataset,response);
             let (force_unit,force_scale)=python_sources::endpoint(dataset,force);
-            keep_mapping |= crate::point_map::channel_number(response) != Some(number);
             measurements.push(Measurement{
                 label:format!("{}-{} | {file} | {key}",point.point,["X","Y","Z"][axis]),
                 file_name:path.into(),force_key:force.into(),response_key:response.into(),point:point.point.clone(),
@@ -1286,7 +1284,7 @@ fn from_python_inputs(state:&Value)->Result<Document>{
             });
             included.push(point.enabled);
         }
-        if keep_mapping { geometry_points.push(point); }
+        geometry_points.push(point);
     }
     let driver=state["identification"]["driver"].as_str().unwrap_or("");
     let matches_direction = |m: &Measurement| m.axis == direction && m.force_axis.map_or(true, |axis| axis == direction);
@@ -1369,6 +1367,10 @@ fn python_point_row(fields: &[Value]) -> Result<crate::point_map::Row> {
         file_name: file_name.into(),
         enabled: fields[0].as_bool().ok_or_else(invalid)?,
         channels, factors, coordinates,
+        blank_coordinates: std::array::from_fn(|axis| {
+            let field = &fields[9 + axis];
+            field.is_null() || field.as_str().is_some_and(|text| text.trim().is_empty())
+        }),
     })
 }
 
@@ -1468,6 +1470,7 @@ fn read_single_frequency_preview(mode: &Value, gain: f64) -> Result<SingleFreque
         shape: Shape { points, lines, frequency_hz: frequency, preview_only: true },
         requested_frequency_hz,
         base_scale,
+        quality: Default::default(),
         historical_fit: if mode["preview_only"].as_bool() == Some(true) {
             Some(serde_json::from_value(mode["local_fit"].clone())?)
         } else { None },
@@ -1506,7 +1509,7 @@ mod tests{
     fn modal_line_table_keeps_drafts_in_native_and_python_session_state() {
         let geometry = |name: &str, x| crate::point_map::Row {
             point: name.into(), file_name: String::new(), channels: [0; 3], factors: [1.; 3],
-            coordinates: [x, 0., 0.], enabled: true,
+            blank_coordinates: [false; 3], coordinates: [x, 0., 0.], enabled: true,
         };
         let edge = |a: &str, b: &str| [a.to_owned(), b.to_owned()];
         let line_rows = vec![
@@ -1543,7 +1546,9 @@ mod tests{
         let mut bytes=b"\x93NUMPY\x01\x00".to_vec();
         bytes.extend_from_slice(&(header.len()as u16).to_le_bytes());bytes.extend_from_slice(header);
         assert!(read_array(&bytes).is_err());
-        let header=b"{'descr': '<f2', 'fortran_order': False, 'shape': (8000001, 0), }\n";
+        let header = format!("{{'descr': '<f2', 'fortran_order': False, 'shape': ({}, 0), }}\n",
+            vna_core::modal::MAX_MODAL_VALUES + 1);
+        let header = header.as_bytes();
         let mut bytes=b"\x93NUMPY\x01\x00".to_vec();
         bytes.extend_from_slice(&(header.len()as u16).to_le_bytes());bytes.extend_from_slice(header);
         assert!(read_array(&bytes).is_err());
@@ -1600,10 +1605,10 @@ mod tests{
         let settings=Settings{maximum_order:10,..Default::default()};
         let input=modal::prepare(&[m.clone()],0,&settings).unwrap();
         let result=modal::identify(&input,&std::sync::atomic::AtomicBool::new(false),&mut|_,_|{}).unwrap();
-        let (shape, base_scale) = Shape::from_frequency(std::slice::from_ref(&m), &[true], 10.25, [], &[]).unwrap();
+        let (shape, base_scale, _) = Shape::from_frequency(std::slice::from_ref(&m), &[true], 10.25, [], &[]).unwrap();
         let preview_views = PreviewViews {
             single_frequency: Some(SingleFrequencyPreview {
-                shape, requested_frequency_hz: 10.25, base_scale, historical_fit: None,
+                shape, requested_frequency_hz: 10.25, base_scale, historical_fit: None, quality: Default::default(),
             }),
             ..Default::default()
         };

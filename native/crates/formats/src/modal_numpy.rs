@@ -4,7 +4,7 @@ use ndarray_npy::{ReadNpyExt, ReadableElement};
 use num_complex::{Complex32, Complex64};
 use serde_json::{json, Value};
 
-const MAX_VALUES: usize = 8_000_000;
+const MAX_VALUES: usize = vna_core::modal::MAX_MODAL_VALUES;
 
 pub(super) fn read_array(data: &[u8]) -> Result<Value> {
     let (offset, header_len) = match data {

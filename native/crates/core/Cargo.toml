@@ -15,4 +15,5 @@ levenberg-marquardt.workspace = true
 find_peaks.workspace = true
 num-complex.workspace = true
 sha2.workspace = true
+tempfile = "=3.10.1"
 windows-sys.workspace = true

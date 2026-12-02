@@ -85,19 +85,19 @@ pub(crate) fn new_modal_paths(
     paths: Vec<PathBuf>,
     snapshot: &crate::runtime::Snapshot,
 ) -> Vec<PathBuf> {
-    let basename = |path: &Path| {
-        path.file_name()
-            .map(|name| name.to_string_lossy().to_lowercase())
+    let identity = |path: &Path| {
+        let full = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        vna_formats::modal::file_key(&full.to_string_lossy())
     };
     let mut names: std::collections::BTreeSet<_> = snapshot
         .datasets
         .iter()
         .filter(|entry| is_modal_file(snapshot, entry))
-        .filter_map(|entry| basename(&entry.source))
+        .map(|entry| identity(&entry.source))
         .collect();
     paths
         .into_iter()
-        .filter(|path| basename(path).is_some_and(|name| names.insert(name)))
+        .filter(|path| names.insert(identity(path)))
         .collect()
 }
 
@@ -153,11 +153,10 @@ pub fn file_autospectrum(
         .and_then(|archive| archive.modal_autospectrum(channel)) {
         return Some(vna_formats::modal::Autospectrum { file_name, channel, frequency_hz, values });
     }
-    let curve = file_curves(snapshot, entry).find(|curve| {
-        curve.trace == TraceKind::Autospectrum
-            && pair_number(curve, "source_response_number", "vna_channel_number")
-                == Some(channel as u64)
-    })?;
+    let spectra = file_curves(snapshot, entry).filter(|curve| curve.trace == TraceKind::Autospectrum);
+    let number = |curve: &WorkspaceCurve| pair_number(curve, "source_response_number", "vna_channel_number");
+    let curve = spectra.clone().find(|curve| number(curve) == Some(channel as u64))
+        .or_else(|| spectra.clone().nth(channel.checked_sub(1)?).filter(|curve| number(curve).is_none()))?;
     let scale = curve.provenance.metadata.get("source_autospectrum_scale")
         .and_then(serde_json::Value::as_f64).unwrap_or(1.);
     if scale == 0. { return None; }
@@ -169,6 +168,35 @@ pub fn file_autospectrum(
     Some(vna_formats::modal::Autospectrum {
         file_name, channel, frequency_hz: curve.data.axis().to_vec(), values,
     })
+}
+
+pub fn file_preview_transfer(
+    snapshot: &crate::runtime::Snapshot,
+    entry: &crate::runtime::DatasetEntry,
+    channel: usize,
+    bound: Option<&Measurement>,
+    configured_force: Option<&str>,
+) -> Option<Measurement> {
+    let curves = file_curves(snapshot, entry);
+    let number = |key: &str| vna_formats::point_map::channel_number(key).map(|number| number as u64);
+    let force = configured_force.or_else(|| bound.map(|measurement| measurement.force_key.as_str())).and_then(number);
+    let transfers = curves.clone().filter(|curve| curve.has_transfer_phase() && force.map_or(true, |number| {
+        pair_number(curve, "source_reference_number", "vna_reference_number") == Some(number)
+    }));
+    let response = |curve: &WorkspaceCurve| pair_number(curve, "source_response_number", "vna_channel_number");
+    let curve = transfers.clone().find(|curve| response(curve) == Some(channel as u64))
+        .or_else(|| transfers.clone().nth(channel.checked_sub(2)?).filter(|curve| response(curve).is_none()))?;
+    let reference = pair_number(curve, "source_reference_number", "vna_reference_number");
+    if bound.is_some_and(|measurement| {
+        reference == number(&measurement.force_key)
+            && response(curve) == number(&measurement.response_key)
+            && measurement.label == curve.name
+            && measurement.frequency_hz == curve.data.axis()
+    }) {
+        return None;
+    }
+    measurements_from_curves(curves.filter(|other| !other.has_transfer_phase() || other.id == curve.id))
+        .into_iter().next()
 }
 
 pub fn file_autospectra<'a>(

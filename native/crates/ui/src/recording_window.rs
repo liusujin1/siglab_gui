@@ -30,7 +30,7 @@ impl State {
             }
             3=>{
                 if let Some(target)=controls::choose_file(self.hwnd,true,"导出完整原始记录","CSV 数据\0*.csv\0\0","recording.csv","csv")? {
-                    self.request=Some(Request::ExportRecording{source:self.source.clone(),target});DestroyWindow(self.hwnd);
+                    self.request=Some(Request::ExportRecording{source:self.source.clone(),target,range:None});DestroyWindow(self.hwnd);
                 }
             }
             2=>{DestroyWindow(self.hwnd);}

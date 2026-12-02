@@ -9,6 +9,7 @@ pub use archive::{evaluate_archived, Channel as ArchivedChannel};
 #[path = "coupling_target.rs"]
 mod target;
 pub use target::{evaluate_target_pairs, pair_matrix, time_target_pairs, TargetPair};
+pub(crate) use target::target_pairs_from_windows;
 
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Model {
@@ -78,27 +79,50 @@ impl Model {
     }
 }
 
-fn selection(analysis:&AnalysisResult,channels:&[usize])->Result<(Vec<Vec<f64>>,Vec<String>,Vec<String>)> {
+fn selection<'a>(analysis: &'a AnalysisResult, channels: &[usize]) -> Result<Vec<&'a crate::analysis::AnalysisChannel>> {
     let mut unique=HashSet::new();
     if channels.is_empty()||channels.len()>3||channels.iter().any(|i|!unique.insert(*i)) {
         return Err(Error::Invalid("每组请选择 1 到 3 个不同通道".into()));
     }
-    let mut values=vec![];let mut names=vec![];let mut units=vec![];
-    for index in channels {
-        let channel=analysis.channels.get(*index).ok_or_else(||Error::Invalid("通道超出当前数据范围".into()))?;
-        values.push(channel.time.clone());names.push(channel.name.clone());units.push(channel.unit.clone());
-    }
-    Ok((values,names,units))
+    channels.iter().map(|&index| analysis.channels.get(index)
+        .ok_or_else(|| Error::Invalid("通道超出当前数据范围".into()))).collect()
 }
 
 pub fn estimate(analysis:&AnalysisResult,inputs:&[usize],outputs:&[usize],options:&EstimateOptions,
     cancel:&AtomicBool,progress:&mut impl FnMut(usize,usize))->Result<Model> {
+    estimate_with(analysis, inputs, outputs, options, |x, y| {
+        let x: Vec<_> = x.iter().map(|channel| channel.time.clone()).collect();
+        let y: Vec<_> = y.iter().map(|channel| channel.time.clone()).collect();
+        mimo::estimate_joint(&x, &y, analysis.sample_rate, options, cancel, progress)
+    })
+}
+
+pub fn estimate_recording(
+    analysis: &AnalysisResult, dataset: &crate::Dataset, range: std::ops::Range<u64>,
+    inputs: &[usize], outputs: &[usize], options: &EstimateOptions,
+    read: impl FnMut(u64, usize) -> Result<Vec<Vec<f64>>>,
+    cancel: &AtomicBool, progress: &mut impl FnMut(usize, usize),
+) -> Result<Model> {
+    estimate_with(analysis, inputs, outputs, options, |_, _| {
+        crate::analysis::recording_joint(dataset, &analysis.options, range, inputs, outputs,
+            options, read, cancel, progress)
+    })
+}
+
+fn estimate_with(
+    analysis: &AnalysisResult, inputs: &[usize], outputs: &[usize], options: &EstimateOptions,
+    compute: impl FnOnce(&[&crate::analysis::AnalysisChannel], &[&crate::analysis::AnalysisChannel]) -> Result<JointEstimate>,
+) -> Result<Model> {
     if inputs.iter().any(|i|outputs.contains(i)) {return Err(Error::Invalid("输入和输出不能重复选择同一通道".into()));}
-    let (x,input_names,input_units)=selection(analysis,inputs)?;
-    let (y,output_names,output_units)=selection(analysis,outputs)?;
-    let estimate=mimo::estimate_joint(&x,&y,analysis.sample_rate,options,cancel,progress)?;
+    let x = selection(analysis, inputs)?;
+    let y = selection(analysis, outputs)?;
+    let estimate = compute(&x, &y)?;
     let model=Model{format:"pythonvna-native-coupling".into(),version:1,title:analysis.title.clone(),
-        input_names,output_names,input_units,output_units,source_analysis:Some(analysis.options.clone()),
+        input_names:x.iter().map(|channel| channel.name.clone()).collect(),
+        output_names:y.iter().map(|channel| channel.name.clone()).collect(),
+        input_units:x.iter().map(|channel| channel.unit.clone()).collect(),
+        output_units:y.iter().map(|channel| channel.unit.clone()).collect(),
+        source_analysis:Some(analysis.options.clone()),
         options:options.clone(),estimate:Some(estimate),imported_transfer:None,transfer_sources:vec![],magnitude_only:vec![]};
     model.validate()?;Ok(model)
 }
@@ -335,17 +359,42 @@ fn bracket(axis: &[f64], frequency: f64) -> (usize, usize, f64) {
 
 pub fn evaluate(model:&Model,analysis:&AnalysisResult,channels:&[usize],direction:Direction,floor:f64,
     cancel:&AtomicBool,progress:&mut impl FnMut(usize,usize))->Result<Evaluation> {
+    evaluate_with(model, analysis, channels, direction, floor, cancel, progress, |selected, options, progress| {
+        let signals: Vec<_> = selected.iter().map(|channel| channel.time.clone()).collect();
+        Ok(mimo::estimate_joint(&signals, &signals, analysis.sample_rate, options, cancel, progress)?.input_psd)
+    })
+}
+
+pub fn evaluate_recording(
+    model: &Model, analysis: &AnalysisResult, dataset: &crate::Dataset, range: std::ops::Range<u64>,
+    channels: &[usize], direction: Direction, floor: f64,
+    read: impl FnMut(u64, usize) -> Result<Vec<Vec<f64>>>,
+    cancel: &AtomicBool, progress: &mut impl FnMut(usize, usize),
+) -> Result<Evaluation> {
+    evaluate_with(model, analysis, channels, direction, floor, cancel, progress, |_, options, progress| {
+        Ok(crate::analysis::recording_joint(dataset, &analysis.options, range, channels, channels,
+            options, read, cancel, progress)?.input_psd)
+    })
+}
+
+fn evaluate_with<P: FnMut(usize, usize)>(
+    model: &Model, analysis: &AnalysisResult, channels: &[usize], direction: Direction, floor: f64,
+    cancel: &AtomicBool, progress: &mut P,
+    compute: impl FnOnce(&[&crate::analysis::AnalysisChannel], &EstimateOptions, &mut P) -> Result<MatrixSpectrum>,
+) -> Result<Evaluation> {
     model.validate()?;
     if !model.has_complete_phase() && direction != Direction::InverseIndependent {
         return Err(Error::Invalid("仅幅值模型缺少相位，仅支持独立 PSD 反推或工作区 PSD 正向预测".into()));
     }
     if !floor.is_finite()||floor<0.0 {return Err(Error::Invalid("正则化必须为非负有限数值".into()));}
-    let (signals,_,units)=selection(analysis,channels)?;
+    let selected = selection(analysis, channels)?;
     let expected=if direction==Direction::Forward{&model.input_units}else{&model.output_units};
-    if &units!=expected {return Err(Error::Invalid("目标通道数量或物理单位与模型不符，请检查通道顺序及处理参数".into()));}
+    if !selected.iter().map(|channel| &channel.unit).eq(expected) {
+        return Err(Error::Invalid("目标通道数量或物理单位与模型不符，请检查通道顺序及处理参数".into()));
+    }
     let options=EstimateOptions{block_size:model.estimate.as_ref().map_or(
         model.options.block_size, |estimate| estimate.block_size),..model.options.clone()};
-    let spectra=mimo::estimate_joint(&signals,&signals,analysis.sample_rate,&options,cancel,progress)?.input_psd;
+    let spectra = compute(&selected, &options, progress)?;
     let transfer=model.transfer()?;
     let grid = common_grid(&transfer.frequencies, &spectra.frequencies)?;
     solve(transfer, grid, |f| Ok(matrix_at(&spectra, f)), direction, floor, model.has_complete_phase(), cancel, progress)

@@ -120,6 +120,7 @@ impl ModalViewState {
                             "响应单位",
                             "追加响应系数",
                             "敲击方向",
+                            "相位参考",
                         ] {
                             if show_factors || !label.starts_with("追加") {
                                 ui.strong(label);
@@ -204,6 +205,17 @@ impl ModalViewState {
                                         );
                                     }
                                 });
+                            if before.force_key != options.force_key || before.force_axis != options.force_axis {
+                                options.phase_reference = None;
+                            }
+                            let mut reference = options.phase_reference.clone().unwrap_or_default();
+                            if ui.add(egui::TextEdit::singleline(&mut reference).desired_width(90.)
+                                .char_limit(32).id_source((&key, "phase_reference")))
+                                .on_hover_text("仅对使用同一物理力参考、极性和相位基准的文件填写相同标识")
+                                .changed()
+                            {
+                                options.phase_reference = (!reference.trim().is_empty()).then(|| reference.trim().into());
+                            }
                             if before != options {
                                 change = Some((path.clone(), options));
                             }
@@ -228,6 +240,7 @@ impl ModalViewState {
         let before = self.file_options.get(&key).cloned();
         let changed_channel =
             before.as_ref().and_then(|old| old.force_key.as_ref()) != options.force_key.as_ref();
+        let changed_reference = before.as_ref().and_then(|old| old.phase_reference.as_deref()) != options.phase_reference.as_deref();
         let changed_axis = before.as_ref().and_then(|old| old.force_axis) != options.force_axis;
         if options == FileOptions::default() {
             self.file_options.remove(&key);
@@ -253,6 +266,10 @@ impl ModalViewState {
             }
         } else if changed_axis {
             self.mark_input_changed();
+        } else if changed_reference {
+            if self.single_frequency.is_some() {
+                self.drop_preview();
+            }
         } else {
             self.mark_fit_changed();
         }

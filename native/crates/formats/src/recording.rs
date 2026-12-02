@@ -761,6 +761,11 @@ fn load_range(mut reader:RecordingReader,start:u64,end:u64,cancel:&AtomicBool,
 }
 pub fn export_recording_csv(source:&Path,target:&Path,cancel:&AtomicBool,
     progress:&mut impl FnMut(u64,u64))->Result<()> {
+    export_recording_csv_range(source, target, None, cancel, progress)
+}
+
+pub fn export_recording_csv_range(source: &Path, target: &Path, range: Option<std::ops::Range<u64>>,
+    cancel: &AtomicBool, progress: &mut impl FnMut(u64, u64)) -> Result<()> {
     let mut reader=RecordingReader::open_cancellable(source,cancel)?;
     let target_absolute=if target.exists(){target.canonicalize()?}else{target.parent()
         .filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?.join(
@@ -769,19 +774,25 @@ pub fn export_recording_csv(source:&Path,target:&Path,cancel:&AtomicBool,
         || reader.dasp.as_ref().is_some_and(|dasp| dasp.is_source_file(&target_absolute)) {
         return Err(Error::Invalid("导出不能覆盖源记录或清单".into()));
     }
+    let range = range.unwrap_or(0..reader.total_samples);
+    if range.is_empty() || range.end > reader.total_samples {
+        return Err(Error::Invalid("记录导出区间无效".into()));
+    }
+    reader.seek_sample_cancellable(range.start, cancel)?;
     atomic_write_cancellable(target,cancel,|file|{
         let mut writer=csv::Writer::from_writer(file);
         writer.write_record(std::iter::once("time_seconds").chain(reader.channels.iter().map(String::as_str))).map_err(crate::format_error)?;
-        let mut position=0;
-        while let Some(frame)=reader.read_cancellable(8192,cancel)? {
+        let mut position=range.start;
+        while position < range.end {
+            let Some(frame) = reader.read_cancellable((range.end - position).min(8192) as usize, cancel)? else { break; };
             if cancel.load(Ordering::Relaxed){return Err(Error::Invalid("已取消全记录导出".into()));}
             for index in 0..frame.volts[0].len() {
                 writer.write_record(std::iter::once(((reader.sample_origin+position+index as u64)as f64/reader.sample_rate).to_string())
                     .chain(frame.volts.iter().map(|row|row[index].to_string()))).map_err(crate::format_error)?;
             }
-            position+=frame.volts[0].len()as u64;progress(position,reader.total_samples);
+            position+=frame.volts[0].len()as u64;progress(position - range.start,range.end - range.start);
         }
-        if position!=reader.total_samples{return Err(Error::Invalid("Recording export sample count mismatch".into()));}
+        if position!=range.end{return Err(Error::Invalid("Recording export sample count mismatch".into()));}
         if cancel.load(Ordering::Relaxed){return Err(Error::Invalid("已取消全记录导出".into()));}
         writer.flush()?;Ok(())
     })

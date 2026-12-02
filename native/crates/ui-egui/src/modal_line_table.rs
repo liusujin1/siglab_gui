@@ -3,7 +3,8 @@ use crate::{
     modal_table_input::{normalize_endpoint, row_number},
     theme::Palette,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use vna_core::modal::shape::InferredLine;
 use vna_formats::modal::LineRow;
 
 #[derive(Default)]
@@ -18,6 +19,12 @@ pub(super) enum Action {
     None,
     Changed,
     Auto,
+}
+
+pub(super) const BRIDGE_SOURCE: &str = "跨区补线";
+
+fn is_inferred(source: &str) -> bool {
+    source.eq_ignore_ascii_case("auto") || source == BRIDGE_SOURCE
 }
 
 impl LineTable {
@@ -41,32 +48,31 @@ impl LineTable {
         }
     }
 
-    pub fn regenerate(&mut self, inferred: Vec<[String; 2]>) {
+    pub fn manual_lines(&self) -> Vec<[String; 2]> {
+        self.rows.iter().filter(|row| row.enabled && !is_inferred(&row.source))
+            .map(|row| row.endpoints.clone()).collect()
+    }
+
+    pub fn regenerate(&mut self, inferred: Vec<InferredLine>) {
         let mut manual_keys = BTreeSet::new();
-        self.rows.retain_mut(|row| {
-            let [left, right] = row
-                .endpoints
-                .each_ref()
-                .map(|point| point.trim().to_uppercase());
-            if row.source.eq_ignore_ascii_case("auto")
-                || left.is_empty()
-                || right.is_empty()
-                || left == right
-            {
+        let mut previous_states = BTreeMap::new();
+        self.rows.retain(|row| {
+            let [left, right] = row.endpoints.each_ref().map(|point| point.trim().to_uppercase());
+            if left.is_empty() || right.is_empty() || left == right { return false; }
+            let key = edge_key([left, right]);
+            if is_inferred(&row.source) {
+                previous_states.insert(key, row.enabled);
                 return false;
             }
-            row.enabled = true;
-            manual_keys.insert(edge_key([left, right]));
+            manual_keys.insert(key);
             true
         });
-        for endpoints in inferred {
-            let key = edge_key(
-                endpoints
-                    .each_ref()
-                    .map(|point| point.trim().to_uppercase()),
-            );
-            if manual_keys.insert(key) {
-                self.rows.push(LineRow::new(endpoints, "auto"));
+        for InferredLine { endpoints, bridge } in inferred {
+            let key = edge_key(endpoints.each_ref().map(|point| point.trim().to_uppercase()));
+            if manual_keys.insert(key.clone()) {
+                let mut row = LineRow::new(endpoints, if bridge { BRIDGE_SOURCE } else { "auto" });
+                row.enabled = previous_states.get(&key).copied().unwrap_or(!bridge);
+                self.rows.push(row);
             }
         }
         self.selection.replace(Vec::new());
@@ -206,11 +212,15 @@ impl LineTable {
                                             .desired_width(0.)
                                             .id_source(("modal_line_endpoint", index, column)),
                                     );
-                                    if edit.lost_focus() || edit.changed() {
+                                    if edit.changed() {
+                                        if is_inferred(&row.source) {
+                                            row.source = "manual".into();
+                                        }
                                         action = Action::Changed;
                                     }
                                     if edit.lost_focus() {
                                         *endpoint = normalize_endpoint(endpoint, points);
+                                        action = Action::Changed;
                                     }
                                     response |= edit;
                                 }
@@ -334,10 +344,17 @@ mod tests {
         let mut manual = line("P2", "P1", "user");
         manual.enabled = false;
         table.replace(vec![line("P1", "P3", "auto"), manual]);
-        table.regenerate(vec![["P1".into(), "P2".into()], ["P2".into(), "P3".into()]]);
+        table.regenerate(vec![
+            InferredLine { endpoints: ["P1".into(), "P2".into()], bridge: false },
+            InferredLine { endpoints: ["P2".into(), "P3".into()], bridge: true },
+        ]);
+        let mut bridge = line("P2", "P3", BRIDGE_SOURCE);
+        bridge.enabled = false;
+        let mut manual = line("P2", "P1", "user");
+        manual.enabled = false;
         assert_eq!(
             table.rows,
-            [line("P2", "P1", "user"), line("P2", "P3", "auto")]
+            [manual, bridge]
         );
     }
 

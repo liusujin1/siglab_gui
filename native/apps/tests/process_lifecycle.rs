@@ -2058,7 +2058,8 @@ fn measured_vna_modal_candidates_and_operating_shape_keep_phase_without_assuming
     assert_eq!(draft.len(), 3);
     let map: Vec<_> = (0..3).map(|axis| Row {
         point: format!("测点{}", axis + 1), file_name: "实测.vna".into(), channels: [axis + 2, 0, 0],
-        factors: [1., 1., 1.], coordinates: [axis as f64, (axis % 2) as f64, 0.], enabled: true,
+        factors: [1., 1., 1.], coordinates: [axis as f64, (axis % 2) as f64, 0.],
+        blank_coordinates: [false; 3], enabled: true,
     }).collect();
     let workbook = root.path().join("测点.xlsx");
     point_map::save(&workbook, &map).unwrap();
@@ -2081,7 +2082,7 @@ fn measured_vna_modal_candidates_and_operating_shape_keep_phase_without_assuming
     assert!(!candidates.candidates.is_empty());
     let frequency = candidates.candidates[0].frequency_hz;
     let lines = vec![[map[0].point.clone(), map[1].point.clone()], [map[1].point.clone(), map[2].point.clone()]];
-    let (shape, base_scale) = Shape::from_frequency(&measurements, &included, frequency, [], &lines).unwrap();
+    let (shape, base_scale, quality) = Shape::from_frequency(&measurements, &included, frequency, [], &lines).unwrap();
     assert_eq!(shape.points.len(), 3);
     assert!(shape.preview_only);
     runtime.request(Request::Modal { request: modal::Request {
@@ -2098,7 +2099,7 @@ fn measured_vna_modal_candidates_and_operating_shape_keep_phase_without_assuming
             local_frequency_hz: Some(frequency),
             preview_views: PreviewViews {
                 mode_selected: true,
-                single_frequency: Some(SingleFrequencyPreview { shape, requested_frequency_hz: frequency, base_scale, historical_fit: None }),
+                single_frequency: Some(SingleFrequencyPreview { shape, requested_frequency_hz: frequency, base_scale, historical_fit: None, quality }),
                 ..Default::default()
             },
             ..Default::default()

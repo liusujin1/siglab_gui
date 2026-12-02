@@ -191,7 +191,33 @@ def main():
             baseline = FrameProcessor(cfg.acquisition, channel_configs=cfg.ai_channels)
             expected = [baseline.process(frame) for frame in frames]
             actual = invoke("--impact-stream", dict(session=asdict(cfg), frames=list(map(encoded, frames))))
-            for current, prior in zip(actual, expected):
+            # In these fixtures ai2 independently agrees with every hit.
+            # The native rule accepts any one of physical channels 2–4;
+            # Python requires all of its configured judgment channels.
+            any_response_passes = label in {"bad-first", "gain", "phase", "thin"}
+            if any_response_passes:
+                reference_counts = {
+                    "bad-first": [0, 0, 2, 3],
+                    "gain": [0, 2, 2, 3],
+                    "phase": [0, 2, 2, 3],
+                    "thin": [0, 0, 0],
+                }
+                assert [m.metadata["average_count"] for m in expected] == reference_counts[label]
+                assert [row["measurement"]["average_count"] for row in actual] == [0, 2, 3] + [3] * (len(frames) - 3)
+                witness = actual[1 if label in {"bad-first", "thin"} else 2]["measurement"]["metadata"]
+                assert witness["smart_hit_state"] == "accepted"
+                assert witness["smart_hit_channel"] == "ai2"
+                assert witness["smart_hit_deviation"] < 1e-10
+                # Independently calculate spectra from the three accepted input
+                # frames, including their original (possibly outlying) channels.
+                unselected = copy.deepcopy(cfg.acquisition)
+                unselected.modal.smart_hit_enabled = False
+                average = FrameProcessor(unselected, channel_configs=cfg.ai_channels)
+                averages = [average.process(frame) for frame in frames[:3]]
+                comparisons = zip(actual[1:], [averages[1], averages[2], *[averages[2]] * (len(frames) - 3)])
+            else:
+                comparisons = zip(actual, expected)
+            for current, prior in comparisons:
                 measure, meta = current["measurement"], prior.metadata
                 assert measure["average_count"] == meta["average_count"], (label, meta, measure["metadata"])
                 for key in ("smart_hit_state", "smart_hit_reason", "smart_hit_accepted", "smart_hit_attempted",

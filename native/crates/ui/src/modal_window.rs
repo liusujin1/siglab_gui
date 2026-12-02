@@ -582,11 +582,11 @@ impl State {
                 self.collect_draft()?;
                 let frequency = self.draft.local_frequency_hz
                     .ok_or_else(|| Error::Invalid("请输入有效的单频点预览频率".into()))?;
-                let (shape, base_scale) = Shape::from_frequency(&self.draft.measurements, &self.draft.included,
+                let (shape, base_scale, quality) = Shape::from_frequency(&self.draft.measurements, &self.draft.included,
                     frequency, self.draft.geometry_points.iter().map(|row| (row.point.as_str(), row.coordinates)),
                     &self.lines()?)?;
                 let preview = vna_formats::modal::SingleFrequencyPreview {
-                    shape, requested_frequency_hz: frequency, base_scale, historical_fit: None,
+                    shape, requested_frequency_hz: frequency, base_scale, historical_fit: None, quality,
                 };
                 preview.validate()?;
                 self.show_saved_preview(preview.clone())?;

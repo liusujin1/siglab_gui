@@ -142,7 +142,15 @@ pub(super) fn restore(document: Document, state:&Arc<Mutex<Snapshot>>,
     for (index,mut entry) in document.datasets.into_iter().enumerate(){
         if cancel.load(Ordering::Relaxed){return Ok(());}
         update(state,|view|view.status=format!("恢复数据集 {}…",index+1));
-        let (analysis,frame,measurement,session)=prepare_entry(&entry.dataset,&entry.options,Some(entry.session),state,&cancel)?;
+        let streamed_recording = entry.dataset.metadata.contains_key("recording_source")
+            && entry.dataset.metadata.get("partial_preview").and_then(serde_json::Value::as_bool) == Some(true)
+            && super::long_recording_selection(&entry.dataset, &entry.options);
+        let preview = streamed_recording.then(|| super::recording_preview_options(&entry.options));
+        let (mut analysis,frame,measurement,session)=prepare_entry(
+            &entry.dataset, preview.as_ref().unwrap_or(&entry.options), Some(entry.session), state, &cancel)?;
+        if let Some(analysis) = analysis.as_mut().filter(|_| streamed_recording) {
+            Arc::make_mut(analysis).options.clone_from(&entry.options);
+        }
         let imported=entry.imported.map(|v|v.reconnect(Some(entry.dataset.clone())));
         candidate.next_dataset_id=candidate.next_dataset_id.max(entry.id+1);
         let archived_spectra = if entry.archived_spectra.is_empty() { entry.vna_curves.clone() } else { entry.archived_spectra };

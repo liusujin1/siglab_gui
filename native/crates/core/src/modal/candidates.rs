@@ -53,7 +53,7 @@ impl Data {
             ||self.frequency_hz.windows(2).any(|p|p[1]<=p[0])
             ||self.values.iter().any(|row|row.len()!=self.labels.len()||row.iter().flatten()
                 .any(|v|!v.re.is_finite()||!v.im.is_finite()))
-            ||self.frequency_hz.len().checked_mul(self.labels.len()).map_or(true,|n|n>8_000_000) {
+            ||self.frequency_hz.len().checked_mul(self.labels.len()).map_or(true,|n|n>super::MAX_MODAL_VALUES) {
             return Err(Error::Invalid("候选输入网格或复数曲线形状无效".into()));
         }Ok(())
     }
@@ -75,7 +75,7 @@ pub struct SearchResult {
 pub fn prepare(curves:&[Curve],settings:&Settings)->Result<Data> {
     settings.validate()?;
     if curves.is_empty()||curves.len()>256||curves.iter().try_fold(0usize,|n,c|n.checked_add(c.values.len()))
-        .map_or(true,|n|n>8_000_000){return Err(Error::Invalid("候选搜索曲线为空或数据量过大".into()));}
+        .map_or(true,|n|n>super::MAX_MODAL_VALUES){return Err(Error::Invalid("候选搜索曲线为空或数据量过大".into()));}
     let mut clean=vec![];let mut warnings=vec![];
     for original in curves {
         if original.frequency_hz.len()!=original.values.len(){

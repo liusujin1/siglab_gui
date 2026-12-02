@@ -1,5 +1,5 @@
 use super::{analysis_export, file_key, matches_source, spectrum_values, AnalysisArchiveSource, Autospectrum, Document, Encoder};
-use crate::point_map::{channel_number, measurement_rows, Row};
+use crate::point_map::{channel_number, measurement_rows_with_mapping, Row};
 use num_complex::Complex64;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,7 +8,7 @@ use vna_core::{modal::Measurement, Result};
 #[derive(Default)]
 pub(super) struct PythonGroups {
     pub datasets: Vec<Value>,
-    pub points: Vec<Value>,
+    pub points: Vec<(Value, Option<usize>)>,
     pub options: BTreeMap<String, Value>,
     pub measurements: BTreeSet<usize>,
     pub drafts: BTreeSet<usize>,
@@ -146,40 +146,12 @@ pub(super) fn export(
             "response_unit":response_unit, "response_factor":options.map_or(1., |options| options.response_factor),
             "force_axis":axis.map(|axis| ["X", "Y", "Z"][axis]).unwrap_or(""), "force_unit_auto":false,
         }));
-        for entry in measurement_rows(
-            indices
-                .iter()
-                .map(|&i| (&document.measurements[i], document.included[i])),
-        ) {
-            let mut row = entry.mapping;
-            if let Some((index, draft)) =
-                document
-                    .geometry_points
-                    .iter()
-                    .enumerate()
-                    .find(|(index, draft)| {
-                        !groups.drafts.contains(index)
-                            && !draft.is_geometry_only()
-                            && file_key(&draft.file_name) == file_key(source)
-                            && draft.point == row.point
-                            && draft.coordinates == row.coordinates
-                            && draft.enabled == row.enabled
-                            && row
-                                .channels
-                                .iter()
-                                .zip(draft.channels)
-                                .all(|(&measured, mapped)| measured == 0 || measured == mapped)
-                    })
-            {
-                groups.drafts.insert(index);
-                for axis in 0..3 {
-                    if row.channels[axis] == 0 {
-                        row.channels[axis] = draft.channels[axis];
-                        row.factors[axis] = draft.factors[axis];
-                    }
-                }
-            }
-            groups.points.push(point(&row));
+        let measurements: Vec<_> = indices.iter()
+            .map(|&i| (&document.measurements[i], document.included[i])).collect();
+        for (entry, draft) in measurement_rows_with_mapping(&measurements, &document.geometry_points) {
+            if entry.indices == [None; 3] { continue; }
+            groups.drafts.extend(draft);
+            groups.points.push((point(&entry.mapping), draft));
         }
         groups.measurements.extend(indices);
     }
@@ -249,40 +221,25 @@ fn export_embedded_sources(
             "response_factor": options.response_factor, "force_axis": options.force_axis.map(|axis| ["X", "Y", "Z"][axis]).unwrap_or(""),
         }));
         let indices: &[usize] = files.get(&key).map_or(&[], Vec::as_slice);
-        for entry in measurement_rows(
-            indices
-                .iter()
-                .map(|&i| (&document.measurements[i], document.included[i])),
-        ) {
-            let mut row = entry.mapping;
-            if let Some((index, draft)) =
-                document
-                    .geometry_points
-                    .iter()
-                    .enumerate()
-                    .find(|(index, draft)| {
-                        !groups.drafts.contains(index)
-                            && file_key(&draft.file_name) == key
-                            && draft.point == row.point
-                            && draft.coordinates == row.coordinates
-                            && draft.enabled == row.enabled
-                    })
-            {
+        let measurements: Vec<_> = indices.iter()
+            .map(|&i| (&document.measurements[i], document.included[i])).collect();
+        for (mut entry, draft) in measurement_rows_with_mapping(&measurements, &document.geometry_points) {
+            if entry.indices == [None; 3] { continue; }
+            if let Some(index) = draft {
                 groups.drafts.insert(index);
-                row = draft.clone();
             } else {
                 for (axis, index) in entry.indices.into_iter().enumerate() {
                     let Some(index) = index else { continue };
-                    let measurement = &document.measurements[indices[index]];
+                    let measurement = measurements[index].0;
                     if let Some(source) = transfers.iter().find(|source| {
                         source.force_key == measurement.force_key
                             && source.response_key == measurement.response_key
                     }) {
-                        row.factors[axis] /= source.response_factor;
+                        entry.mapping.factors[axis] /= source.response_factor;
                     }
                 }
             }
-            groups.points.push(point(&row));
+            groups.points.push((point(&entry.mapping), draft));
         }
         groups.measurements.extend(indices);
     }
@@ -391,7 +348,8 @@ pub(super) fn point(row: &Row) -> Value {
     let mut fields = vec![json!(row.enabled), json!(row.point), json!(row.file_name)];
     fields.extend(row.channels.map(|value| json!(value.to_string())));
     fields.extend(row.factors.map(|value| json!(value.to_string())));
-    fields.extend(row.coordinates.map(|value| json!(value.to_string())));
+    fields.extend((0..3).map(|axis| if row.blank_coordinates[axis] { json!("") }
+        else { json!(row.coordinates[axis].to_string()) }));
     Value::Array(fields)
 }
 

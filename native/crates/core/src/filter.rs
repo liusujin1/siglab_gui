@@ -93,7 +93,7 @@ pub fn butterworth(rate: f64, order: usize, low: Option<f64>, high: Option<f64>)
     Ok(Coefficients { b, a })
 }
 
-fn steady_state(coefficients: &Coefficients) -> Result<Vec<f64>> {
+pub(crate) fn steady_state(coefficients: &Coefficients) -> Result<Vec<f64>> {
     let n = coefficients.a.len().max(coefficients.b.len()) - 1;
     let b0 = coefficients.b[0];
     let mut matrix = DMatrix::<f64>::identity(n, n);
@@ -109,20 +109,18 @@ fn steady_state(coefficients: &Coefficients) -> Result<Vec<f64>> {
         .ok_or_else(|| Error::Invalid("Singular filter initial condition".into()))?;
     Ok(solution.as_slice().to_vec())
 }
-fn filter(values: &[f64], coefficients: &Coefficients, mut state: Vec<f64>) -> Vec<f64> {
-    let mut result = Vec::with_capacity(values.len());
-    for &input in values {
-        let output = coefficients.b[0] * input + state[0];
+pub(crate) fn filter_in_place(values: &mut [f64], coefficients: &Coefficients, state: &mut [f64]) {
+    for input in values {
+        let output = coefficients.b[0] * *input + state[0];
         for i in 0..state.len() {
             state[i] = state.get(i + 1).copied().unwrap_or(0.0)
-                + coefficients.b.get(i + 1).copied().unwrap_or(0.0) * input
+                + coefficients.b.get(i + 1).copied().unwrap_or(0.0) * *input
                 - coefficients.a.get(i + 1).copied().unwrap_or(0.0) * output;
         }
-        result.push(output);
+        *input = output;
     }
-    result
 }
-fn odd_extension(values: &[f64], count: usize) -> Vec<f64> {
+pub(crate) fn odd_extension(values: &[f64], count: usize) -> Vec<f64> {
     let mut extended = Vec::with_capacity(values.len() + 2 * count);
     extended.extend((1..=count).rev().map(|i| 2.0 * values[0] - values[i]));
     extended.extend_from_slice(values);
@@ -134,13 +132,15 @@ pub fn filtfilt(values: &[f64], coefficients: &Coefficients) -> Result<Vec<f64>>
     if values.len() <= edge || values.iter().any(|v| !v.is_finite()) {
         return Err(Error::Invalid("Signal is too short or nonfinite for zero-phase filtering".into()));
     }
-    let extended = odd_extension(values, edge);
+    let mut extended = odd_extension(values, edge);
     let state = steady_state(coefficients)?;
-    let mut forward = filter(&extended, coefficients, state.iter().map(|v| v * extended[0]).collect());
-    forward.reverse();
-    let mut result = filter(&forward, coefficients, state.iter().map(|v| v * forward[0]).collect());
-    result.reverse();
-    let result = result[edge..edge + values.len()].to_vec();
+    let mut initial: Vec<_> = state.iter().map(|v| v * extended[0]).collect();
+    filter_in_place(&mut extended, coefficients, &mut initial);
+    extended.reverse();
+    let mut initial: Vec<_> = state.iter().map(|v| v * extended[0]).collect();
+    filter_in_place(&mut extended, coefficients, &mut initial);
+    extended.reverse();
+    let result = extended[edge..edge + values.len()].to_vec();
     if result.iter().any(|v| !v.is_finite()) {
         return Err(Error::Invalid("Filter produced nonfinite samples".into()));
     }
@@ -160,8 +160,14 @@ pub fn detrend_linear(values: &[f64]) -> Vec<f64> {
     let variance = n * (n * n - 1.0) / 12.0;
     values.iter().enumerate().map(|(i, v)| v - mean - covariance / variance * (i as f64 - center)).collect()
 }
-pub fn apply(values: &[f64], rate: f64, config: &FilterConfig) -> Result<Filtered> {
-    if values.iter().any(|v| !v.is_finite()) || !rate.is_finite() || rate <= 0.0 {
+pub(crate) struct FilterPlan {
+    pub coefficients: Option<Coefficients>,
+    pub pad: usize,
+    pub trim: usize,
+}
+
+pub(crate) fn plan(count: usize, rate: f64, config: &FilterConfig) -> Result<Option<FilterPlan>> {
+    if !rate.is_finite() || rate <= 0.0 {
         return Err(Error::Invalid("Invalid signal or sampling rate for filtering".into()));
     }
     let cutoff = |enabled, value: f64| (enabled && value > 0. && value < rate / 2.).then_some(value);
@@ -169,23 +175,36 @@ pub fn apply(values: &[f64], rate: f64, config: &FilterConfig) -> Result<Filtere
     let high = cutoff(config.highpass_enabled, config.highpass_hz);
     if low.zip(high).is_some_and(|(low, high)| high >= low)
         || (low.is_none() && high.is_none() && !config.detrend_enabled)
-        || values.len() < (3 * (config.order + 1)).max(12)
+        || count < config.order.saturating_add(1).saturating_mul(3).max(12)
     {
-        return Ok(Filtered { values: values.to_vec(), trim_samples: 0 });
+        return Ok(None);
     }
-    let work = if config.detrend_enabled { detrend_linear(values) } else { remove_mean(values) };
     if low.is_none() && high.is_none() {
-        return Ok(Filtered { values: work, trim_samples: 0 });
+        return Ok(Some(FilterPlan { coefficients: None, pad: 0, trim: 0 }));
     }
     let coefficients = butterworth(rate, config.order, low, high)?;
-    let pad = ((values.len() - 1) / 2).min((3 * coefficients.a.len().max(coefficients.b.len())).max(24));
-    let extended = odd_extension(&work, pad);
-    let filtered = filtfilt(&extended, &coefficients)?;
-    let values = filtered[pad..pad + work.len()].to_vec();
+    let pad = ((count - 1) / 2).min((3 * coefficients.a.len().max(coefficients.b.len())).max(24));
     let minimum = low.into_iter().chain(high).fold(f64::INFINITY, f64::min);
     let edge = ((config.order as f64 / minimum).max(0.02) * rate).ceil() as usize;
-    let trim_samples = edge.min((values.len() - 2) / 2).min((pad + 1) / 2);
-    Ok(Filtered { values, trim_samples })
+    let trim = edge.min((count - 2) / 2).min((pad + 1) / 2);
+    Ok(Some(FilterPlan { coefficients: Some(coefficients), pad, trim }))
+}
+
+pub fn apply(values: &[f64], rate: f64, config: &FilterConfig) -> Result<Filtered> {
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(Error::Invalid("Invalid signal or sampling rate for filtering".into()));
+    }
+    let Some(plan) = plan(values.len(), rate, config)? else {
+        return Ok(Filtered { values: values.to_vec(), trim_samples: 0 });
+    };
+    let work = if config.detrend_enabled { detrend_linear(values) } else { remove_mean(values) };
+    let values = if let Some(coefficients) = plan.coefficients {
+        let extended = odd_extension(&work, plan.pad);
+        filtfilt(&extended, &coefficients)?[plan.pad..plan.pad + work.len()].to_vec()
+    } else {
+        work
+    };
+    Ok(Filtered { values, trim_samples: plan.trim })
 }
 
 pub struct DcRemoval {

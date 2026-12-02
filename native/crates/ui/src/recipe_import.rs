@@ -147,7 +147,11 @@ pub(crate) fn dataset_series(
         let mut options = entry.options.clone();
         options.quantity = vna_core::ground::Quantity::Original;
         let mut analysis = None;
-        if options.quantity != entry.options.quantity {
+        if trace == TraceKind::Psd && entry.requires_recording_spectra(&options) {
+            if options != entry.options || current.recording_spectrum.is_none() {
+                analysis = Some(crate::runtime::recording_analysis(entry, &options, cancel)?);
+            }
+        } else if options.quantity != entry.options.quantity {
             analysis = Some(vna_core::analysis::analyze_cancellable(
                 &entry.dataset,
                 &options,

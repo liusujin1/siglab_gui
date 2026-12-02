@@ -308,11 +308,23 @@ pub struct JointEstimate {
 pub fn estimate_joint(inputs: &[Vec<f64>], outputs: &[Vec<f64>], rate: f64, options: &EstimateOptions,
     cancel: &AtomicBool, progress: &mut impl FnMut(usize,usize)) -> Result<JointEstimate> {
     let count = inputs.first().map_or(0,Vec::len);
+    if inputs.iter().chain(outputs).any(|row| row.len() != count || row.iter().any(|v| !v.is_finite())) {
+        return Err(Error::Invalid("Invalid joint MIMO input/output data".into()));
+    }
+    estimate_joint_windows(count, inputs.len(), outputs.len(), rate, options, false, cancel, progress,
+        |start, block, fft, window| inputs.iter().chain(outputs)
+            .map(|row| fft.transform(&row[start..start + block], window, true)).collect())
+}
+
+pub(crate) fn estimate_joint_windows(
+    count: usize, inputs: usize, outputs: usize, rate: f64, options: &EstimateOptions, include_tail: bool,
+    cancel: &AtomicBool, progress: &mut impl FnMut(usize, usize),
+    mut transform: impl FnMut(usize, usize, &mut Spectrum, &[f64]) -> Result<Vec<Vec<Complex64>>>,
+) -> Result<JointEstimate> {
     regularization(options.regularization_floor)?;
-    if inputs.is_empty() || outputs.is_empty() || inputs.len()>32 || outputs.len()>32 || count<2
+    if !(1..=32).contains(&inputs) || !(1..=32).contains(&outputs) || count<2
         || !rate.is_finite() || rate<=0.0 || options.block_size<2
-        || !options.overlap_percent.is_finite() || !(0.0..100.0).contains(&options.overlap_percent)
-        || inputs.iter().chain(outputs).any(|row|row.len()!=count || row.iter().any(|v| !v.is_finite())) {
+        || !options.overlap_percent.is_finite() || !(0.0..100.0).contains(&options.overlap_percent) {
         return Err(Error::Invalid("Invalid joint MIMO input/output data or spectral settings".into()));
     }
     let mut block = options.block_size.min(count);
@@ -322,44 +334,48 @@ pub fn estimate_joint(inputs: &[Vec<f64>], outputs: &[Vec<f64>], rate: f64, opti
         let up = scaled-lower>0.5 || (scaled-lower==0.5 && lower as usize%2==1);
         (lower as usize+usize::from(up)).min(n-1)
     };
-    if overlap_count(block)==0 && count/(inputs.len()+1)>=2 { block=block.min(count/(inputs.len()+1)); }
+    if overlap_count(block)==0 && count/(inputs+1)>=2 { block=block.min(count/(inputs+1)); }
     let overlap = overlap_count(block);
     let hop = block-overlap;
     let bins = block/2+1;
-    let mut sxx = vec![Matrix::zeros(inputs.len(),inputs.len());bins];
-    let mut syx = vec![Matrix::zeros(outputs.len(),inputs.len());bins];
-    let mut syy = vec![Matrix::zeros(outputs.len(),outputs.len());bins];
     let window = dsp::window(block,Window::HannPeriodic);
     let energy = window.iter().map(|v|v*v).sum::<f64>();
     let mut fft = Spectrum::new(block)?;
-    let mut segments = 0usize;
-    let total = (count-block)/hop+1;
-    for start in (0..=count-block).step_by(hop) {
+    let mut sxx = vec![Matrix::zeros(inputs,inputs);bins];
+    let mut syx = vec![Matrix::zeros(outputs,inputs);bins];
+    let mut syy = vec![Matrix::zeros(outputs,outputs);bins];
+    let tail = (count - block) % hop;
+    let has_tail = include_tail && tail > 0;
+    let regular = (count - block) / hop + 1;
+    let total = regular + usize::from(has_tail);
+    let weight_sum = regular as f64 + if has_tail { tail as f64 / hop as f64 } else { 0. };
+    let starts = (0..=count - block).step_by(hop).map(|start| (start, 1.))
+        .chain(has_tail.then_some((count - block, tail as f64 / hop as f64)));
+    for (segment, (start, weight)) in starts.enumerate() {
         if cancel.load(Ordering::Relaxed) { return Err(Error::Invalid("MIMO estimation cancelled".into())); }
-        let x = inputs.iter().map(|row|fft.transform(&row[start..start+block],&window,true)).collect::<Result<Vec<_>>>()?;
-        let y = outputs.iter().map(|row|fft.transform(&row[start..start+block],&window,true)).collect::<Result<Vec<_>>>()?;
+        let spectra = transform(start, block, &mut fft, &window)?;
+        let (x, y) = spectra.split_at(inputs);
         for frequency in 0..bins {
             let sided = if frequency==0 || (block%2==0 && frequency==block/2) {1.0} else {2.0};
-            let scale = sided/(rate*energy);
-            for i in 0..inputs.len() {
-                for j in 0..inputs.len() { sxx[frequency][(i,j)]+=x[i][frequency].conj()*x[j][frequency]*scale; }
-                for output in 0..outputs.len() { syx[frequency][(output,i)]+=x[i][frequency].conj()*y[output][frequency]*scale; }
+            let scale = sided * weight / (rate * energy);
+            for i in 0..inputs {
+                for j in 0..inputs { sxx[frequency][(i,j)]+=x[i][frequency].conj()*x[j][frequency]*scale; }
+                for output in 0..outputs { syx[frequency][(output,i)]+=x[i][frequency].conj()*y[output][frequency]*scale; }
             }
-            for i in 0..outputs.len() {
-                for j in 0..outputs.len() { syy[frequency][(i,j)]+=y[i][frequency]*y[j][frequency].conj()*scale; }
+            for i in 0..outputs {
+                for j in 0..outputs { syy[frequency][(i,j)]+=y[i][frequency]*y[j][frequency].conj()*scale; }
             }
         }
-        segments+=1;
-        progress(segments,total);
+        progress(segment + 1, total);
     }
     let mut transfer = vec![];
     for frequency in 1..bins {
         if cancel.load(Ordering::Relaxed) { return Err(Error::Invalid("MIMO estimation cancelled".into())); }
-        let mut a = &sxx[frequency]/Complex64::new(segments as f64,0.0);
-        let rhs = syx[frequency].transpose()/Complex64::new(segments as f64,0.0);
-        let scale = a.trace().re/inputs.len()as f64;
+        let mut a = &sxx[frequency]/Complex64::from(weight_sum);
+        let rhs = syx[frequency].transpose()/Complex64::from(weight_sum);
+        let scale = a.trace().re / inputs as f64;
         if scale>0.0 && options.regularization_floor>0.0 {
-            for i in 0..inputs.len() { a[(i,i)]+=options.regularization_floor*scale; }
+            for i in 0..inputs { a[(i,i)]+=options.regularization_floor*scale; }
         }
         // Sxx stores conj(X_i) X_j, matching the baseline's CSD orientation.
         let solution = match if rank_deficient(&a){None}else{a.clone().lu().solve(&rhs)} {
@@ -371,13 +387,13 @@ pub fn estimate_joint(inputs: &[Vec<f64>], outputs: &[Vec<f64>], rate: f64, opti
     let frequencies=dsp::frequencies(block,rate)[1..].to_vec();
     // The solver's Sxx uses conj(X_i) X_j. Physical PSD propagation H S H*
     // uses X_i conj(X_j), hence the transpose when publishing input spectra.
-    let input=sxx.into_iter().skip(1).map(|matrix|matrix.transpose()/Complex64::new(segments as f64,0.0)).collect();
-    let output=syy.into_iter().skip(1).map(|matrix|matrix/Complex64::new(segments as f64,0.0)).collect();
+    let input=sxx.into_iter().skip(1).map(|matrix|matrix.transpose()/Complex64::from(weight_sum)).collect();
+    let output=syy.into_iter().skip(1).map(|matrix|matrix/Complex64::from(weight_sum)).collect();
     Ok(JointEstimate{
         transfer:MatrixSpectrum::from_matrices(frequencies.clone(),transfer)?,
         input_psd:MatrixSpectrum::from_matrices(frequencies.clone(),input)?,
         output_psd:MatrixSpectrum::from_matrices(frequencies,output)?,
-        block_size:block,segments,
+        block_size:block,segments:total,
     })
 }
 

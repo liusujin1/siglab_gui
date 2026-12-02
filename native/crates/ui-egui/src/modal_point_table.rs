@@ -60,72 +60,20 @@ impl PointTable {
 
 impl ModalViewState {
     pub(super) fn point_mappings(&self) -> impl Iterator<Item = (Row, Location)> {
-        let mut drafts: Vec<_> = self
-            .geometry_points
-            .iter()
-            .enumerate()
-            .map(|(index, row)| {
-                (
-                    row.clone(),
-                    Location {
-                        indices: [None; 3],
-                        draft: Some(index),
-                    },
-                )
-            })
-            .collect();
-        let mut resolved = Vec::new();
-        for MeasurementRow {
-            mut mapping,
-            indices,
-        } in
-            point_map::measurement_rows(self.rows.iter().map(|row| (&row.measurement, row.enabled)))
-        {
-            for (axis, index) in indices.iter().enumerate() {
-                if let Some(index) = index {
-                    mapping.factors[axis] /=
-                        self.embedded_response_factor(&self.rows[*index].measurement);
+        let measurements: Vec<_> = self.rows.iter().map(|row| (&row.measurement, row.enabled)).collect();
+        let mut resolved: Vec<_> = point_map::measurement_rows_with_mapping(&measurements, &self.geometry_points)
+            .into_iter().map(|(MeasurementRow { mut mapping, indices }, draft)| {
+                if draft.is_none() {
+                    for (axis, index) in indices.iter().enumerate() {
+                        if let Some(index) = index {
+                            mapping.factors[axis] /= self.embedded_response_factor(&self.rows[*index].measurement);
+                        }
+                    }
                 }
-            }
-            let draft = drafts.iter_mut().find(|(row, location)| {
-                location.indices == [None; 3]
-                    && !row.is_geometry_only()
-                    && row.file_name == mapping.file_name
-                    && row.point == mapping.point
-                    && row.coordinates == mapping.coordinates
-                    && row.enabled == mapping.enabled
-                    && mapping
-                        .channels
-                        .iter()
-                        .enumerate()
-                        .all(|(axis, &channel)| channel == 0 || row.channels[axis] == channel)
-            });
-            if let Some((row, location)) = draft {
-                location.indices = indices;
-                resolved.push((row.clone(), *location));
-            } else {
-                resolved.push((
-                    mapping,
-                    Location {
-                        indices,
-                        draft: None,
-                    },
-                ));
-            }
-        }
-        resolved.extend(
-            drafts
-                .into_iter()
-                .filter(|(_, location)| location.indices == [None; 3]),
-        );
-        if !self.point_order.is_empty() {
-            let positions = point_map::order_positions(&self.point_order);
-            resolved.sort_by_cached_key(|(row, _)| {
-                positions
-                    .get(&row.order_key())
-                    .copied()
-                    .unwrap_or(usize::MAX)
-            });
+                (mapping, Location { indices, draft })
+            }).collect();
+        if !self.point_order.is_empty() && resolved.iter().any(|(_, location)| location.draft.is_none()) {
+            point_map::sort_in_point_order(&mut resolved, &self.point_order, |(row, _)| row.order_key());
         }
         resolved.into_iter()
     }
@@ -141,6 +89,7 @@ impl ModalViewState {
             channels: default_channels(-1, false),
             factors: [1.; 3],
             coordinates: [count as f64, 0., 0.],
+            blank_coordinates: [false; 3],
             enabled: true,
         };
         self.remember_point(&row);
@@ -342,14 +291,13 @@ impl ModalViewState {
                     .clone_from(&measurement.measurement.file_name);
                 next_order = after.order_key();
             }
-            let keep_draft = after.is_geometry_only()
+            let keep_draft = location.draft.is_some() || after.is_geometry_only()
                 || replacements.len()
                     < after.channels.iter().filter(|&&number| number != 0).count();
             self.replace_measurements(&removed, replacements);
             if let Some(index) = location.draft {
-                self.geometry_points.remove(index);
-            }
-            if keep_draft {
+                self.geometry_points[index] = after;
+            } else if keep_draft {
                 self.geometry_points.push(after);
             }
             self.point_table = PointTable::default();
@@ -519,14 +467,25 @@ impl ModalViewState {
                                         .chain(&mut after.coordinates)
                                         .enumerate()
                                     {
-                                        response |= ui
-                                            .push_id((row, "value", column), |ui| {
-                                                ui.add_sized(
-                                                    [HEADERS[7 + column].1, height],
-                                                    egui::DragValue::new(value).speed(0.01),
-                                                )
+                                        let edit = if column < 3 {
+                                            egui::DragValue::new(value).speed(0.01)
+                                        } else {
+                                            let blank = &mut after.blank_coordinates[column - 3];
+                                            let previous_blank = *blank;
+                                            egui::DragValue::from_get_set(move |new| {
+                                                if let Some(new) = new {
+                                                    *blank = false;
+                                                    *value = new;
+                                                }
+                                                *value
+                                            }).speed(0.01).custom_formatter(move |value, _| {
+                                                if previous_blank && value == 0. { String::new() } else { value.to_string() }
                                             })
-                                            .inner;
+                                        };
+                                        let edit = ui.push_id((row, "value", column), |ui| {
+                                            ui.add_sized([HEADERS[7 + column].1, height], edit)
+                                        }).inner;
+                                        response |= edit;
                                     }
                                     if response.secondary_clicked() && !selected {
                                         self.point_table.selection.replace(vec![index]);

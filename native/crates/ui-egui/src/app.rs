@@ -662,7 +662,7 @@ impl VnaEguiApp {
             }
             if !had_vna_datasets && switched_source && !self.analysis_hold_plots
                 && self.snapshot.datasets.iter().any(|entry| {
-                    Some(entry.id) == self.snapshot.active_dataset && entry.uses_streamed_psd(&self.analysis_opts)
+                    Some(entry.id) == self.snapshot.active_dataset && entry.requires_recording_spectra(&self.analysis_opts)
                 })
             {
                 self.analysis_selection.restore(None);
@@ -763,7 +763,7 @@ impl VnaEguiApp {
         }
         if self.product == Product::Analysis {
             self.modal_state.sync_from_snapshot(&self.snapshot);
-            if (new_source || switched_source) && !restored_project
+            if (new_source || switched_source || restored_project)
                 && [&self.upper, &self.lower, &self.third].iter().any(|panel| !panel.cleared)
             {
                 self.configure_recording_plot(true);
@@ -2810,10 +2810,10 @@ impl VnaEguiApp {
     fn export_active_analysis_plot(&mut self) {
         use plot::AnalysisPlotTarget::{Detached, Panel};
         if let Some(Detached(viewport)) = self.analysis_plot_mode.target() {
-            if let Some(source) = [&self.upper, &self.lower, &self.third].into_iter()
+            if let Some((source, range)) = [&self.upper, &self.lower, &self.third].into_iter()
                 .find_map(|panel| panel.detached_recording_source(viewport))
             {
-                self.export_full_recording(&source);
+                self.export_recording(&source, range);
                 return;
             }
         }
@@ -2823,7 +2823,7 @@ impl VnaEguiApp {
                 || (self.analysis_plot_mode.target().is_none() && self.active_plot_slot() == slot)
             {
                 if let Some(plot) = &self.recording_plot {
-                    self.export_full_recording(plot.path());
+                    self.export_recording(plot.path(), plot.range());
                     return;
                 }
             }
@@ -2849,11 +2849,12 @@ impl VnaEguiApp {
             self.dark, &mut self.status_toast);
     }
 
-    fn export_full_recording(&self, source: &std::path::Path) {
-        if let Some(target) = dialogs::save_file("导出完整原始记录（所有通道）",
+    fn export_recording(&self, source: &std::path::Path, range: Option<std::ops::Range<u64>>) {
+        let title = if range.is_some() { "导出所选原始记录区间（所有通道）" } else { "导出完整原始记录（所有通道）" };
+        if let Some(target) = dialogs::save_file(title,
             "recording.csv", "csv", dialogs::CSV_FILTERS)
         {
-            self.runtime.request(Request::ExportRecording { source: source.to_path_buf(), target });
+            self.runtime.request(Request::ExportRecording { source: source.to_path_buf(), target, range });
         }
     }
 
@@ -2899,7 +2900,15 @@ impl VnaEguiApp {
         }
     }
 
-    fn configure_recording_plot(&mut self, schedule_psd: bool) {
+    fn configure_recording_plot(&mut self, schedule_spectra: bool) {
+        if schedule_spectra && self.analysis_redraw.is_none() && self.snapshot.datasets.iter().any(|entry| {
+            let selected = self.analysis_selection.keys.as_ref().map_or(
+                Some(entry.id) == self.snapshot.active_dataset, |keys| keys.iter().any(|key| key.dataset == entry.id),
+            );
+            selected && entry.needs_recording_spectra(&self.analysis_opts)
+        }) {
+            self.analysis_redraw = Some(AnalysisRedraw::AfterEdit(Instant::now()));
+        }
         let dataset_id = match self.analysis_selection.keys.as_deref() {
             Some([first, rest @ ..]) if rest.iter().all(|key| key.dataset == first.dataset) => Some(first.dataset),
             Some(_) => None,
@@ -2907,7 +2916,7 @@ impl VnaEguiApp {
         };
         let source = self.snapshot.datasets.iter().find(|entry| {
             !self.analysis_hold_plots && Some(entry.id) == dataset_id
-                && entry.uses_streamed_psd(&self.analysis_opts)
+                && entry.requires_recording_spectra(&self.analysis_opts)
         });
         let Some(entry) = source else { self.recording_plot = None; return; };
         let channels: Vec<_> = entry.dataset.channel_names.iter().enumerate().filter(|(index, name)| {
@@ -2921,13 +2930,12 @@ impl VnaEguiApp {
             return;
         }
         let samples = entry.dataset.metadata.get("total_samples").and_then(serde_json::Value::as_u64);
-        if !self.recording_plot.as_ref().is_some_and(|plot| plot.matches(&entry.source, entry.id, &channels, samples)) {
+        let range = self.analysis_opts.time_window_seconds.filter(|_| !self.analysis_opts.uses_full_recording())
+            .and_then(|seconds| vna_formats::recording::sample_range_from_seconds(&entry.dataset, seconds).ok());
+        if !self.recording_plot.as_ref().is_some_and(|plot| plot.matches(&entry.source, entry.id, &channels, samples, range.as_ref())) {
             self.recording_plot = Some(crate::recording_plot::RecordingPlot::new(
-                entry.source.clone(), entry.id, channels,
+                entry.source.clone(), entry.id, channels, range,
             ));
-        }
-        if schedule_psd && self.analysis_redraw.is_none() && entry.needs_streamed_psd(&self.analysis_opts) {
-            self.analysis_redraw = Some(AnalysisRedraw::AfterEdit(Instant::now()));
         }
     }
 
@@ -3073,9 +3081,7 @@ impl VnaEguiApp {
         if self.closing || self.snapshot.busy || self.snapshot.running { return; }
         if matches!(redraw, AnalysisRedraw::AfterEdit(due) if now < due || dragging) { return; }
         self.analysis_redraw = None;
-        if self.recording_plot.is_some() || self.analysis_opts.time_window_seconds == Some([None, None]) {
-            self.configure_recording_plot(false);
-        }
+        self.configure_recording_plot(false);
         let draft = self.analysis_opts.clone();
         if let Some(keys) = &self.analysis_selection.keys {
             let Some(reference) = self.snapshot.dataset.as_deref().filter(|dataset| !dataset.values.is_empty())
@@ -3094,7 +3100,7 @@ impl VnaEguiApp {
                 let options = analysis_view::options_for_selected_source(
                     &draft, reference, entry, Some(entry.id) == self.snapshot.active_dataset,
                 );
-                (options != entry.options || entry.needs_streamed_psd(&options)).then_some((entry.id, options))
+                (options != entry.options || entry.needs_recording_spectra(&options)).then_some((entry.id, options))
             }).collect::<Vec<_>>();
             if jobs.is_empty() {
                 if matches!(redraw, AnalysisRedraw::Immediate) {
@@ -3108,10 +3114,10 @@ impl VnaEguiApp {
             return;
         }
         let Some(current) = &self.snapshot.analysis else { return; };
-        let needs_recording_psd = self.snapshot.datasets.iter().any(|entry| {
-            Some(entry.id) == self.snapshot.active_dataset && entry.needs_streamed_psd(&draft)
+        let needs_recording_spectra = self.snapshot.datasets.iter().any(|entry| {
+            Some(entry.id) == self.snapshot.active_dataset && entry.needs_recording_spectra(&draft)
         });
-        if matches!(redraw, AnalysisRedraw::AfterEdit(_)) && current.options == draft && !needs_recording_psd {
+        if matches!(redraw, AnalysisRedraw::AfterEdit(_)) && current.options == draft && !needs_recording_spectra {
             return;
         }
         self.foundation_state.request_redraw();
@@ -3367,7 +3373,7 @@ impl VnaEguiApp {
             self.recording_plot = None;
             ui.ctx().request_repaint();
         } else if self.recording_plot.as_mut().is_some_and(|plot| plot.take_export()) {
-            if let Some(source) = &self.recording_plot { self.export_full_recording(source.path()); }
+            if let Some(source) = &self.recording_plot { self.export_recording(source.path(), source.range()); }
         }
         if let Some(slot) = drop_slot {
             if let Some((keys, label)) = self.dragging_analysis_channels.take() {
@@ -5694,12 +5700,13 @@ pub(crate) mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             app.sync_snapshot();
-            if let Some(psd) = app.snapshot.analysis.as_ref().filter(|_| !app.snapshot.busy)
-                .and_then(|result| result.recording_psd.as_ref())
+            if let Some(analysis) = app.snapshot.analysis.as_ref().filter(|result| !app.snapshot.busy
+                && result.recording_spectrum.is_some())
             {
-                assert_eq!(psd.sample_count, 1_004_096);
-                assert!(psd.density[0].iter().any(|power| *power > 0.));
-                assert!(psd.density[1].iter().all(|power| *power == 0.));
+                assert_eq!(analysis.recording_spectrum.as_ref().unwrap().sample_count, 1_004_096);
+                assert!(analysis.channels[0].psd.iter().any(|power| *power > 0.));
+                assert!(analysis.channels[0].fft.iter().any(|bin| bin.norm_sqr() > 0.));
+                assert!(analysis.channels[1].psd.iter().all(|power| *power == 0.));
                 break;
             }
             assert!(Instant::now() < deadline, "{}: {:?}", app.snapshot.status, app.snapshot.error);
@@ -5724,7 +5731,7 @@ pub(crate) mod tests {
         run(&mut app, vec![pointer(false)]);
         assert_eq!(app.analysis_selection.keys.as_deref(), Some(std::slice::from_ref(&row.key)));
         assert!(app.recording_plot.as_ref().is_some_and(|plot| plot.matches(
-            &fixture.dir, row.key.dataset, &fixture.channels[..1], Some(1_004_096),
+            &fixture.dir, row.key.dataset, &fixture.channels[..1], Some(1_004_096), None,
         )));
         assert_eq!(app.full_recording_slot(), Some(PlotSlot::Upper));
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -7592,10 +7599,10 @@ impl VnaEguiApp {
         self.upper.render_detached(ctx, PlotSlot::Upper, p, &mut self.status_toast);
         self.lower.render_detached(ctx, PlotSlot::Lower, p, &mut self.status_toast);
         self.third.render_detached(ctx, PlotSlot::Third, p, &mut self.status_toast);
-        if let Some(source) = [&self.upper, &self.lower, &self.third].into_iter()
+        if let Some((source, range)) = [&self.upper, &self.lower, &self.third].into_iter()
             .find_map(PlotPanelState::take_detached_recording_export)
         {
-            self.export_full_recording(&source);
+            self.export_recording(&source, range);
         }
         self.workspace_state.render_detached(ctx, p, &mut self.status_toast);
         if let Some(trace) = &mut self.trace_state {

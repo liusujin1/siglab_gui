@@ -23,11 +23,7 @@ pub fn time_target_pairs(
     if count < 8 || block_size < 3 {
         return Ok(None);
     }
-    let block = if periodogram {
-        count
-    } else {
-        block_size.min(count)
-    };
+    let block = if periodogram { count } else { block_size.min(count) };
     let window = dsp::window(
         block,
         if block == count {
@@ -36,27 +32,33 @@ pub fn time_target_pairs(
             Window::HannPeriodic
         },
     );
-    let segments = count / block;
-    let energy = rate * window.iter().map(|w| w * w).sum::<f64>() * segments as f64;
+    let energy = window.iter().map(|w| w * w).sum::<f64>();
+    let mut fft = Spectrum::new(block)?;
+    target_pairs_from_windows(
+        rate, block, energy * (count / block) as f64,
+        (0..=count - block).step_by(block).map(|start| (start, 1.)), cancel,
+        |start| signals.iter().map(|signal| {
+            fft.transform(&signal[start..start + block], &window, block != count)
+        }).collect(),
+    )
+}
+
+pub(crate) fn target_pairs_from_windows(
+    rate: f64, block: usize, window_energy: f64,
+    starts: impl Iterator<Item = (usize, f64)>, cancel: &AtomicBool,
+    mut transform: impl FnMut(usize) -> Result<Vec<Vec<Complex64>>>,
+) -> Result<Option<[TargetPair; 6]>> {
+    let energy = rate * window_energy;
     if !energy.is_finite() || energy <= 0. {
         return Err(Error::Invalid("目标互谱采样率或窗函数无效".into()));
     }
-    let mut fft = Spectrum::new(block)?;
     let mut pairs: [Vec<Complex64>; 6] =
         std::array::from_fn(|_| vec![Complex64::default(); block / 2]);
-    for start in (0..=count - block).step_by(block) {
+    for (start, weight) in starts {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Invalid("已取消目标互谱计算".into()));
         }
-        let [x, y, z] = signals;
-        let transform = |fft: &mut Spectrum, signal: &[f64]| {
-            fft.transform(&signal[start..start + block], &window, block != count)
-        };
-        let bins = [
-            transform(&mut fft, x)?,
-            transform(&mut fft, y)?,
-            transform(&mut fft, z)?,
-        ];
+        let bins = transform(start)?;
         let mut pair = 0;
         for row in 0..3 {
             for column in 0..=row {
@@ -64,7 +66,7 @@ pub fn time_target_pairs(
                     let side = if bin * 2 == block { 1. } else { 2. };
                     // Python's CSD rows use conj(row) * column, including the axis order.
                     pairs[pair][bin - 1] +=
-                        bins[row][bin].conj() * bins[column][bin] * (side / energy);
+                        bins[row][bin].conj() * bins[column][bin] * (side * weight / energy);
                 }
                 pair += 1;
             }

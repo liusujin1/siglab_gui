@@ -6,9 +6,12 @@ use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[path = "recording_psd.rs"]
-mod recording_psd;
-pub use recording_psd::{scan_recording_psd, RecordingPsd};
+#[path = "recording_spectrum.rs"]
+mod recording_spectrum;
+#[path = "recording_filter.rs"]
+mod recording_filter;
+pub use recording_spectrum::{recording_target_pairs, update_recording_spectra, RecordingSpectrum};
+pub(crate) use recording_spectrum::recording_joint;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -195,7 +198,7 @@ pub struct AnalysisResult {
     pub rbw_hz: f64,
     pub channels: Vec<AnalysisChannel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recording_psd: Option<RecordingPsd>,
+    pub recording_spectrum: Option<RecordingSpectrum>,
 }
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Relaxed) { Err(Error::Invalid("Analysis cancelled".into())) } else { Ok(()) }
@@ -343,14 +346,12 @@ pub fn analyze_cancellable(
         time_axis: (0..count).map(|i| origin+(offset+i)as f64/dataset.sample_rate).collect(),
         fft_frequencies: dsp::frequencies(count, dataset.sample_rate),
         frequencies: dsp::frequencies(block, dataset.sample_rate), rbw_hz: dataset.sample_rate / block as f64,
-        channels, recording_psd: None,
+        channels, recording_spectrum: None,
     })
 }
 impl AnalysisResult {
     pub fn psd_density(&self, channel: usize) -> Option<&[f64]> {
-        self.recording_psd.as_ref().and_then(|psd| psd.density.get(channel))
-            .or_else(|| self.channels.get(channel).map(|values| &values.psd))
-            .map(Vec::as_slice)
+        self.channels.get(channel).map(|values| values.psd.as_slice())
     }
 
     pub fn curve(&self, channel: usize, kind: TraceKind, display: &PowerDisplay) -> Result<RealCurve> {
@@ -378,10 +379,7 @@ impl AnalysisResult {
             TraceKind::Fft => complex_curve(&self.fft_frequencies, &values.fft),
             TraceKind::Psd | TraceKind::Autospectrum => {
                 let mut config = display.clone();
-                let recording = self.recording_psd.as_ref().filter(|_| kind == TraceKind::Psd);
-                let frequencies = recording.map_or(&self.frequencies, |psd| &psd.frequencies);
-                let density = recording.map_or(&values.psd, |psd| &psd.density[channel]);
-                config.rbw_hz = recording.map_or(self.rbw_hz, |psd| psd.rbw_hz);
+                config.rbw_hz = self.rbw_hz;
                 if kind == TraceKind::Psd {
                     config.mode = match config.mode {
                         ValueMode::Db => ValueMode::DbPerSqrtHz,
@@ -389,33 +387,23 @@ impl AnalysisResult {
                         ValueMode::Power => ValueMode::PowerPerHz, mode => mode,
                     };
                 }
-                RealCurve { x: frequencies.clone(),
-                    y: traces::power_display(frequencies,
-                        &density.iter().map(|v| v * config.rbw_hz * gain).collect::<Vec<_>>(), &config) }
+                RealCurve { x: self.frequencies.clone(),
+                    y: traces::power_display(&self.frequencies,
+                        &values.psd.iter().map(|v| v * config.rbw_hz * gain).collect::<Vec<_>>(), &config) }
             }
             TraceKind::CrossSpectrum => complex_curve(&self.frequencies, &values.cross_psd),
             TraceKind::Frf => complex_curve(&self.frequencies, &values.frf),
             TraceKind::Coherence => real_curve(&self.frequencies, &values.coherence),
             TraceKind::AutoCorrelation | TraceKind::CrossCorrelation => {
                 let data = if kind == TraceKind::AutoCorrelation { &values.auto_correlation } else { &values.cross_correlation };
-                let axis: Vec<_> = (0..data.len()).map(|i| (i as f64 - (values.time.len() - 1) as f64) / self.sample_rate).collect();
+                let axis: Vec<_> = (0..data.len()).map(|i| (i as f64 - (data.len() / 2) as f64) / self.sample_rate).collect();
                 real_curve(&axis, data)
             }
             TraceKind::ImpulseResponse => {
                 let axis: Vec<_> = (0..values.impulse_response.len()).map(|i| i as f64 / self.sample_rate).collect();
                 real_curve(&axis, &values.impulse_response)
             }
-            TraceKind::Cumulative => {
-                let cumulative = self.recording_psd.as_ref().map(|psd| {
-                    let (frequencies, power): (Vec<_>, Vec<_>) = psd.frequencies.iter().copied()
-                        .zip(psd.density[channel].iter().copied())
-                        .filter(|(frequency, power)| self.options.method != SpectralMethod::Workbench
-                            || (*frequency > 0. && power.is_finite() && *power > 0.))
-                        .unzip();
-                    ground::cumulative(&frequencies, &power)
-                });
-                scale_real_curve(cumulative.as_ref().unwrap_or(&values.cumulative))
-            }
+            TraceKind::Cumulative => scale_real_curve(&values.cumulative),
             TraceKind::ThirdOctave => scale_real_curve(&values.third_octave),
             TraceKind::DynamicStiffness => values.dynamic_stiffness.clone(),
             TraceKind::Xy=>return Err(Error::Invalid("普通 XY 曲线由表格导入，不由时域频谱计算生成".into())),

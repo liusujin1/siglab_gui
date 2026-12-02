@@ -20,8 +20,12 @@ pub fn common_denominator_poles(f:&[f64],h:&[Vec<Complex64>],order:usize)->Resul
     if f.len()<order+2||order<2||order>80||channels==0||h.len()!=f.len()
         ||f.iter().any(|v|!v.is_finite()||*v<=0.)||f.windows(2).any(|v|v[1]<=v[0])
         ||h.iter().any(|v|v.len()!=channels||v.iter().any(|z|!z.re.is_finite()||!z.im.is_finite()))
-        ||f.len().checked_mul(channels).and_then(|v|v.checked_mul(order)).map_or(true,|n|n>8_000_000) {
-        return Err(Error::Invalid("模态复数频响形状、频段或模型阶次无效/过大".into()));
+        ||f.len().saturating_mul(channels) > super::MAX_MODAL_VALUES {
+        return Err(Error::Invalid("模态复数频响形状、频段或模型阶次无效".into()));
+    }
+    let columns = order + 1;
+    if f.len().saturating_mul(columns) > 8_000_000 {
+        return Err(Error::Invalid(format!("LSCF 第 {order} 阶的频率基矩阵过大，请缩小频段或降低最大阶次")));
     }
     let center=PI*(f[0]+f[f.len()-1]);
     let scale=2.*PI*(f[f.len()-1]-f[0])*0.1;
@@ -29,16 +33,21 @@ pub fn common_denominator_poles(f:&[f64],h:&[Vec<Complex64>],order:usize)->Resul
         let relative=Complex64::new(0.,2.*PI*f-center);
         (scale+relative)/(scale-relative)
     }).collect();
-    let basis=DMatrix::from_fn(f.len(),order+1,|row,column|z[row].powu(column as u32));
+    let basis=DMatrix::from_fn(f.len(),columns,|row,column|z[row].powu(column as u32));
     let q=basis.clone().qr().q();
-    let mut design=DMatrix::zeros(f.len()*channels,order);
-    let mut target=DMatrix::zeros(f.len()*channels,1);
+    let adjoint = q.adjoint();
+    let reduce = f.len().saturating_mul(channels).saturating_mul(order) > 8_000_000;
+    let rows = if reduce { columns } else { f.len() };
+    let mut design=DMatrix::zeros(rows*channels,order);
+    let mut target=DMatrix::zeros(rows*channels,1);
     for channel in 0..channels {
         let norm=h.iter().map(|row|row[channel].norm_sqr()).sum::<f64>().sqrt().max(f64::MIN_POSITIVE);
-        let block=DMatrix::from_fn(f.len(),order+1,|row,column|h[row][channel]*basis[(row,column)]/norm);
-        let projection=&block-&q*(q.adjoint()*&block);
-        design.view_mut((channel*f.len(),0),(f.len(),order)).copy_from(&projection.columns(0,order));
-        for row in 0..f.len(){target[(channel*f.len()+row,0)]=-projection[(row,order)];}
+        let block=DMatrix::from_fn(f.len(),columns,|row,column|h[row][channel]*basis[(row,column)]/norm);
+        let projection=&block-&q*(&adjoint*&block);
+        // QR of the augmented block preserves the least-squares residual norm.
+        let projection = if reduce { projection.qr().r() } else { projection };
+        design.view_mut((channel*rows,0),(rows,order)).copy_from(&projection.columns(0,order));
+        for row in 0..rows{target[(channel*rows+row,0)]=-projection[(row,order)];}
     }
     let coefficients=least_squares(design,&target)?;
     let mut companion=DMatrix::zeros(order,order);

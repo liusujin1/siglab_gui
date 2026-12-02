@@ -2893,6 +2893,7 @@ fn project_reopens_modal_draft_and_both_directions_of_workspace_history() {
                 requested_frequency_hz: 25.5,
                 base_scale: 0.18,
                 historical_fit: None,
+                quality: Default::default(),
                 shape: vna_core::modal::shape::Shape {
                     points: vec![vna_core::modal::shape::Point {
                         label: "测点 A".into(), coordinates: [1., 2., 3.],

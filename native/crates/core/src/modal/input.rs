@@ -58,7 +58,7 @@ impl Input {
         self.settings.validate()?;
         let channels=self.measurements.len();let n=self.frequency_hz.len();
         if channels==0||channels>256||self.driving_index>=channels||n<32.max(self.settings.maximum_order*3)
-            ||n.checked_mul(channels).map_or(true,|values|values>8_000_000)
+            ||n.checked_mul(channels).map_or(true,|values|values>super::MAX_MODAL_VALUES)
             ||self.receptance.len()!=n||self.coherence.len()!=n
             ||self.frequency_hz.iter().any(|f|!f.is_finite()||*f<=0.)
             ||self.frequency_hz.windows(2).any(|p|p[1]<=p[0])
@@ -86,9 +86,7 @@ pub fn prepare(measurements:&[Measurement],driving_index:usize,settings:&Setting
         return Err(Error::Invalid("驱动点响应必须与力参考同点同向".into()));
     }
     let mut identities=HashSet::new();let mut frozen=vec![];let mut converted=vec![];
-    if measurements.iter().try_fold(0usize,|n,m|n.checked_add(m.frequency_hz.len())).map_or(true,|n|n>8_000_000) {
-        return Err(Error::Invalid("模态输入超过 800 万通道频点，请缩小输入范围".into()));
-    }
+    let mut band_values = 0;
     for original in measurements {
         let mut measurement=original.clone();let m=&mut measurement;
         if m.axis>2||m.point.trim().is_empty()||m.coordinates.iter().any(|v|!v.is_finite())
@@ -106,6 +104,10 @@ pub fn prepare(measurements:&[Measurement],driving_index:usize,settings:&Setting
         for (i,&frequency) in m.frequency_hz.iter().enumerate() {
             if !frequency.is_finite()||frequency<=0.||frequency<settings.minimum_hz
                 ||(settings.maximum_hz>0.&&frequency>settings.maximum_hz){continue;}
+            band_values += 1;
+            if band_values > super::MAX_MODAL_VALUES {
+                return Err(Error::Invalid(format!("所选频段超过 {} 个通道频点，请缩小识别频段", super::MAX_MODAL_VALUES)));
+            }
             let value=m.values[i].filter(|v|v.re.is_finite()&&v.im.is_finite())
                 .ok_or_else(||Error::Invalid(format!("{}：FRF 有内部缺失值",m.label)))?;
             let quality=m.coherence.get(i).copied().flatten();
@@ -141,8 +143,11 @@ pub fn prepare(measurements:&[Measurement],driving_index:usize,settings:&Setting
     let high=frozen.iter().map(|m|*m.frequency_hz.last().unwrap()).fold(
         if settings.maximum_hz>0.{settings.maximum_hz}else{f64::INFINITY},f64::min);
     let grid:Vec<_>=frozen[base].frequency_hz.iter().copied().filter(|f|*f>=low&&*f<=high).collect();
-    if grid.len()<32.max(settings.maximum_order*3)||grid.len().checked_mul(frozen.len()).map_or(true,|v|v>8_000_000) {
-        return Err(Error::Invalid("共同频段点数不足或数据量过大；请调整频段/模型阶次".into()));
+    if grid.len()<32.max(settings.maximum_order*3) {
+        return Err(Error::Invalid("共同频段有效点不足，请调整频段或降低模型阶次".into()));
+    }
+    if grid.len().saturating_mul(frozen.len()) > super::MAX_MODAL_VALUES {
+        return Err(Error::Invalid(format!("共同频段对齐后超过 {} 个通道频点，请缩小识别频段", super::MAX_MODAL_VALUES)));
     }
     let mut receptance=vec![vec![Complex64::default();frozen.len()];grid.len()];
     let mut quality=vec![vec![None;frozen.len()];grid.len()];
@@ -161,7 +166,10 @@ pub fn prepare(measurements:&[Measurement],driving_index:usize,settings:&Setting
     if frozen.iter().any(|m|m.frequency_hz!=frozen[base].frequency_hz){warnings.push("各文件网格不同，已在共同频段按最粗原始网格插值，不补带外数据".into());}
     if quality.iter().flatten().any(Option::is_none){warnings.push("部分或全部相干性未提供".into());}
     if frozen.iter().any(|m|!m.mass_warning.is_empty()){warnings.push("部分 FRF 存在绝对幅值风险，受影响驱动点不输出模态质量".into());}
-    let fingerprint=format!("{:x}",Sha256::digest(serde_json::to_vec(&(super::ALGORITHM,&frozen,driving_index,settings))?));
+    drop(converted);
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, &(super::ALGORITHM, &frozen, driving_index, settings))?;
+    let fingerprint = format!("{:x}", digest.finalize());
     let input=Input{frequency_hz:grid,receptance,coherence:quality,measurements:frozen,driving_index,
         settings:settings.clone(),fingerprint,warnings};
     input.validate()?;Ok(input)

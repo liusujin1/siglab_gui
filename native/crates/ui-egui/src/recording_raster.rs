@@ -66,6 +66,7 @@ pub(crate) struct RecordingInfo {
     rate: f64,
     origin: u64,
     source_channels: Vec<String>,
+    start: u64,
     pub count: u64,
     channels: Vec<usize>,
     pub extents: Vec<ChannelExtent>,
@@ -78,8 +79,8 @@ impl RecordingInfo {
 
     pub fn time_extent(&self, logarithmic: bool) -> [f64; 2] {
         [
-            self.time(u64::from(logarithmic && self.origin == 0)),
-            self.time(self.count - 1),
+            self.time(self.start + u64::from(logarithmic && self.origin == 0 && self.start == 0)),
+            self.time(self.start + self.count - 1),
         ]
     }
 
@@ -91,17 +92,18 @@ impl RecordingInfo {
 
     fn samples_between(&self, left: f64, right: f64) -> Range<u64> {
         let index = |time| time * self.rate - self.origin as f64;
-        let start = (index(left).floor() as u64).min(self.count);
+        let limit = self.start + self.count;
+        let start = (index(left).floor() as u64).clamp(self.start, limit);
         let end = (index(right).ceil() as u64)
             .saturating_add(1)
-            .min(self.count);
+            .clamp(self.start, limit);
         start..end
     }
 
     fn check(&self, reader: &RecordingReader) -> Result<()> {
         if reader.sample_rate != self.rate
             || reader.sample_origin() != self.origin
-            || reader.total_samples < self.count
+            || reader.total_samples < self.start + self.count
             || reader.channels != self.source_channels
         {
             return Err(Error::Invalid(
@@ -166,6 +168,7 @@ pub(crate) struct Sample {
 pub(crate) fn read_extents(
     path: &Path,
     channels: &[String],
+    range: Option<Range<u64>>,
     cancel: &AtomicBool,
     progress: &AtomicU32,
 ) -> Result<RecordingInfo> {
@@ -180,12 +183,14 @@ pub(crate) fn read_extents(
                 .ok_or_else(|| Error::Invalid(format!("记录中找不到通道 {name}")))
         })
         .collect::<Result<Vec<_>>>()?;
-    if indices.is_empty() || reader.total_samples < 2 {
+    let range = range.unwrap_or(0..reader.total_samples);
+    let count = range.end.saturating_sub(range.start);
+    if indices.is_empty() || range.end > reader.total_samples || count < 2 {
         return Err(Error::Invalid(
             "完整时程至少需要一个通道和两个原始样本".into(),
         ));
     }
-    let count = reader.total_samples;
+    let start = range.start;
     let mut extents = vec![
         ChannelExtent {
             low: f64::INFINITY,
@@ -194,7 +199,7 @@ pub(crate) fn read_extents(
         };
         indices.len()
     ];
-    scan(&mut reader, 0..count, cancel, |position, frame| {
+    scan(&mut reader, range, cancel, |position, frame| {
         let rows = &frame.volts;
         for (&channel, extent) in indices.iter().zip(&mut extents) {
             for &value in &rows[channel] {
@@ -206,7 +211,7 @@ pub(crate) fn read_extents(
             }
         }
         progress.store(
-            ((position + rows[0].len() as u64) as f64 / count as f64 * 1000.) as u32,
+            ((position - start + rows[0].len() as u64) as f64 / count as f64 * 1000.) as u32,
             Ordering::Relaxed,
         );
     })?;
@@ -214,6 +219,7 @@ pub(crate) fn read_extents(
         rate: reader.sample_rate,
         origin: reader.sample_origin(),
         source_channels: reader.channels,
+        start,
         count,
         channels: indices,
         extents,
@@ -624,7 +630,7 @@ pub(crate) mod tests {
         let cancel = AtomicBool::new(false);
         let progress = AtomicU32::new(0);
         let start = Instant::now();
-        let info = read_extents(&fixture.dir, &fixture.channels, &cancel, &progress).unwrap();
+        let info = read_extents(&fixture.dir, &fixture.channels, None, &cancel, &progress).unwrap();
         let axes = Axes {
             x_scale: 1.,
             logs: [false; 2],

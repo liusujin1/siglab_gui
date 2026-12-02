@@ -10,7 +10,7 @@ use num_complex::Complex64;
 use vna_core::{modal::Measurement, Dataset, Error, Result};
 use vna_formats::{modal::{file_key as key, matches_source, selected_force, Autospectrum, EmbeddedAutospectra, EmbeddedSources}, point_map::{self, Row}};
 use vna_ui::{
-    modal_inputs::{file_autospectrum, file_measurements, is_modal_file, workspace_measurements, FilesToLoad},
+    modal_inputs::{file_autospectrum, file_measurements, file_preview_transfer, is_modal_file, workspace_measurements, FilesToLoad},
     runtime::{DatasetEntry, Request, Runtime, Snapshot},
 };
 
@@ -29,7 +29,7 @@ pub(super) struct PreviewRow<'a> {
 }
 
 pub(super) enum PreviewAxis<'a> {
-    Transfer(&'a Measurement),
+    Transfer(Cow<'a, Measurement>),
     Spectrum(Cow<'a, Autospectrum>),
 }
 
@@ -291,6 +291,7 @@ impl ModalViewState {
             channels: default_channels(measurements.len() as i64, paired),
             factors: [1.; 3],
             coordinates: [count as f64, 0., 0.],
+            blank_coordinates: [false; 3],
             enabled: true,
         };
         let force = self.file_options.get(&key(&mapping.file_name)).and_then(|options| options.force_key.as_deref());
@@ -310,15 +311,34 @@ impl ModalViewState {
     }
 
     pub(super) fn preview_rows(&self, snapshot: &Snapshot) -> Vec<PreviewRow<'_>> {
+        let sources = self.mapping_sources(snapshot);
         self.point_mappings().filter(|(row, _)| row.enabled).map(|(mapping, location)| {
-            let path = self.embedded_path(&mapping.file_name).unwrap_or(&mapping.file_name);
-            let entry = find_entry(snapshot, path);
-            let identity = key(path);
+            let aliases = mapping_aliases(&sources, &mapping.file_name);
+            let requested = key(&mapping.file_name);
+            let exact = aliases.contains_key(requested.as_str());
+            let ambiguous = aliases.len() > 1 && !exact;
+            let embedded = (!ambiguous).then(|| self.embedded_path(&mapping.file_name)).flatten()
+                .filter(|path| !exact || key(path) == requested);
+            let path = embedded.unwrap_or(&mapping.file_name);
+            let entry = (!ambiguous).then(|| find_entry(snapshot, path)).flatten()
+                .filter(|entry| embedded.is_none() && !exact
+                    || key(&entry.source.to_string_lossy()) == key(path));
+            let identity = entry.map_or_else(|| key(path), |entry| key(&entry.source.to_string_lossy()));
             let axes = std::array::from_fn(|axis| {
-                if let Some(index) = location.indices[axis] {
-                    return Some(PreviewAxis::Transfer(&self.rows[index].measurement));
-                }
                 let channel = mapping.channels[axis];
+                let bound = location.indices[axis].map(|index| &self.rows[index].measurement);
+                let configured_force = self.file_options.get(&identity)
+                    .and_then(|options| options.force_key.as_deref());
+                let force = configured_force.or_else(|| bound.map(|source| source.force_key.as_str()));
+                let embedded = embedded.and_then(|path| self.embedded_transfers(path).find(|source|
+                    point_map::channel_number(&source.response_key) == Some(channel)
+                        && force.map_or(true, |force| force == source.force_key)));
+                let shared = entry.and_then(|entry| file_preview_transfer(snapshot, entry, channel, bound, configured_force));
+                if let Some(transfer) = embedded.map(Cow::Borrowed).or_else(|| shared.map(Cow::Owned))
+                    .or_else(|| bound.filter(|source| force.map_or(true, |force| force == source.force_key)).map(Cow::Borrowed)) {
+                    return Some(PreviewAxis::Transfer(transfer));
+                }
+                if ambiguous { return None; }
                 if channel == 0 || identity.is_empty() { return None; }
                 let embedded = self.sources.autospectra.iter().find(|source| {
                     source.channel == channel && key(&source.file_name) == identity
@@ -342,6 +362,25 @@ impl ModalViewState {
         let paths = self.sources.embedded.iter().map(|source| source.file_name.as_str())
             .chain(self.sources.autospectra.iter().map(|source| source.file_name.as_str()));
         mapped_path(path, paths)
+    }
+
+    fn mapping_sources(&self, snapshot: &Snapshot) -> BTreeMap<String, (String, String)> {
+        let paths = self.sources.embedded.iter().map(|source| source.file_name.as_str())
+            .chain(self.sources.autospectra.iter().map(|source| source.file_name.as_str()))
+            .chain(self.rows.iter().map(|row| row.measurement.file_name.as_str()))
+            .chain(snapshot.workspace.curves.iter().filter_map(|curve| {
+                let [path] = curve.provenance.source_files.as_slice() else { return None };
+                curve.has_transfer_phase().then_some(path.as_str())
+            }));
+        let mut sources = BTreeMap::new();
+        for path in paths.filter(|path| !path.trim().is_empty()) {
+            sources.entry(key(path)).or_insert_with(|| (path.to_owned(), String::new()));
+        }
+        for entry in &snapshot.datasets {
+            let path = entry.source.to_string_lossy();
+            sources.insert(key(&path), (path.into_owned(), entry.dataset.title.clone()));
+        }
+        sources
     }
 
     fn has_embedded_source(&self, identity: &str) -> bool {
@@ -381,27 +420,42 @@ impl ModalViewState {
     }
 
     pub(super) fn resolve_mapping(
-        &self, rows: Vec<Row>, snapshot: &Snapshot,
-    ) -> Result<(Vec<ModalRow>, Vec<Row>)> {
+        &self, rows: impl IntoIterator<Item = (usize, Row)>, snapshot: &Snapshot,
+    ) -> Result<(Vec<ModalRow>, Vec<Row>, Vec<String>)> {
         let mut measurements = Vec::new();
-        let mut pending = Vec::new();
+        let mut mappings = Vec::new();
+        let mut diagnostics = Vec::new();
         let mut catalogs = BTreeMap::new();
         let mut catalogs_embedded = BTreeMap::new();
         let mut workspace = None;
         let mut total_bins = 0;
-        for mut row in rows {
+        let mapping_sources = self.mapping_sources(snapshot);
+        for (line, mut row) in rows {
             if row.is_geometry_only() {
-                pending.push(row);
+                mappings.push(row);
                 continue;
             }
-            let bound = if let Some(path) = self.embedded_path(&row.file_name) {
+            let message = |detail: &str| format!("第 {line} 行 {}：{detail}", row.point);
+            let aliases = mapping_aliases(&mapping_sources, &row.file_name);
+            let exact = aliases.contains_key(key(&row.file_name).as_str());
+            if aliases.len() > 1 && !exact {
+                diagnostics.push(message(&format!("file_name {} 匹配多个文件，请填写完整路径。{}",
+                    row.file_name, aliases.into_values().collect::<Vec<_>>().join("、"))));
+                mappings.push(row);
+                continue;
+            }
+            let embedded = self.embedded_path(&row.file_name)
+                .filter(|path| !exact || key(path) == key(&row.file_name));
+            let bound = if let Some(path) = embedded {
                 let catalog = catalogs_embedded.entry(path).or_insert_with(|| self.embedded_catalog(path));
                 row.file_name = path.to_owned();
-                bind_embedded_available(&row, catalog)?
-            } else if let Some(entry) = find_entry(snapshot, &row.file_name) {
+                bind_embedded_available(&row, catalog)
+            } else if let Some(entry) = find_entry(snapshot, &row.file_name)
+                .filter(|entry| !exact || key(&entry.source.to_string_lossy()) == key(&row.file_name))
+            {
                 let catalog = catalogs.entry(entry.id).or_insert_with(|| self.shared_catalog(snapshot, entry));
                 row.file_name = entry.source.to_string_lossy().into_owned();
-                bind_available(&row, catalog)?
+                bind_available(&row, catalog)
             } else {
                 let existing = self.rows.iter().map(|row| &row.measurement);
                 let sources = if let Some(path) = mapped_source(&row.file_name, existing.clone()) {
@@ -416,18 +470,22 @@ impl ModalViewState {
                 };
                 let force = self.file_options.get(&key(&row.file_name)).and_then(|options| options.force_key.as_deref());
                 let sources = unique_sources(sources, force);
-                bind_available(&row, &sources)?
-            };
+                bind_available(&row, &sources)
+            }.map_err(|error| Error::Invalid(message(&error.to_string())))?;
             total_bins += bound.iter().map(|row| row.measurement.values.len()).sum::<usize>();
-            if measurements.len() + bound.len() > 256 || total_bins > 8_000_000 {
-                return Err(Error::Invalid("模态映射最多支持 256 条测点响应及 800 万个频点".into()));
+            if measurements.len() + bound.len() > 256 || total_bins > vna_core::modal::MAX_MODAL_VALUES {
+                return Err(Error::Invalid("模态映射最多支持 256 条测点响应及 1600 万个频点".into()));
             }
-            if bound.len() < row.channels.iter().filter(|&&number| number != 0).count() {
-                pending.push(row);
+            let missing: Vec<_> = row.channels.iter().enumerate()
+                .filter(|&(axis, &number)| number != 0 && !bound.iter().any(|row| row.measurement.axis == axis))
+                .map(|(axis, number)| format!("{}={number}", ["x_ch", "y_ch", "z_ch"][axis])).collect();
+            if !missing.is_empty() {
+                diagnostics.push(message(&format!("{} 的 {} 待绑定 FRF", row.file_name, missing.join("、"))));
             }
+            mappings.push(row);
             measurements.extend(bound);
         }
-        Ok((measurements, pending))
+        Ok((measurements, mappings, diagnostics))
     }
 
     pub(super) fn rebind_file(&mut self, snapshot: &Snapshot, entry: &DatasetEntry) -> Result<()> {
@@ -450,15 +508,16 @@ impl ModalViewState {
                 && alias_matches(row))
         }).collect();
         let mut removed = BTreeSet::new();
-        let mut drafts = BTreeSet::new();
         let mut replacements = Vec::new();
         let mut pending = Vec::new();
+        let mut drafts = Vec::new();
         for (mut row, location) in mappings {
             row.file_name = file_name.to_string();
             removed.extend(location.indices.into_iter().flatten());
-            drafts.extend(location.draft);
             let bound = bind(&row)?;
-            if bound.is_empty() || bound.len() < row.channels.iter().filter(|&&number| number != 0).count() {
+            if let Some(index) = location.draft {
+                drafts.push((index, row));
+            } else if bound.is_empty() || bound.len() < row.channels.iter().filter(|&&number| number != 0).count() {
                 pending.push(row);
             }
             replacements.extend(bound);
@@ -467,12 +526,9 @@ impl ModalViewState {
             return Err(Error::Invalid("模态识别最多支持 256 条测点响应".into()));
         }
         self.replace_measurements(&removed, replacements);
-        let mut index = 0;
-        self.geometry_points.retain(|_| {
-            let keep = !drafts.contains(&index);
-            index += 1;
-            keep
-        });
+        for (index, row) in drafts {
+            self.geometry_points[index] = row;
+        }
         self.geometry_points.extend(pending);
         self.point_table = super::point_table::PointTable::default();
         self.mark_input_changed();
@@ -655,10 +711,24 @@ impl ModalViewState {
                     &[("CSV/Excel (*.csv;*.xlsx)", "*.csv;*.xlsx")],
                 ) {
                     *status = Some(match self.load_mapping(&path, snapshot) {
-                        Ok((mapped, _)) => {
-                            format!("已导入 {} 个测点，已匹配 {mapped} 条 FRF", self.point_count())
+                        Ok((mapped, diagnostics, conflicts)) => {
+                            let summary = format!("已导入 {} 行测点映射，已匹配 {mapped} 条 FRF", self.point_count());
+                            self.mapping_report = (!diagnostics.is_empty() || !conflicts.is_empty()).then(|| {
+                                let mut report = summary.clone();
+                                if !diagnostics.is_empty() {
+                                    report.push_str(&format!("。{} 行待绑定。\n\n{}", diagnostics.len(), diagnostics.join("\n")));
+                                }
+                                if !conflicts.is_empty() {
+                                    report.push_str(&format!("\n\n{} 处坐标冲突。\n{}", conflicts.len(), conflicts.join("\n")));
+                                }
+                                report
+                            });
+                            summary
                         }
-                        Err(error) => format!("导入映射表失败：{error}"),
+                        Err(error) => {
+                            self.mapping_report = Some(format!("{} 导入失败\n\n{error}", path.display()));
+                            "导入测点映射失败".into()
+                        }
                     });
                 }
             }
@@ -687,6 +757,28 @@ impl ModalViewState {
                 *status = Some("模态振型页面已清空".into());
             }
         });
+    }
+
+    pub(super) fn render_mapping_report(&mut self, ctx: &egui::Context) {
+        let Some(text) = self.mapping_report.as_deref() else { return };
+        let mut details = text;
+        let mut open = true;
+        let mut close = false;
+        let width = (ctx.screen_rect().width() - 32.).clamp(0., 560.);
+        theme::dialog_window(ctx, "测点映射导入报告").open(&mut open).default_width(width).show(ctx, |ui| {
+            egui::ScrollArea::vertical().max_height(280.).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(&mut details).desired_width(width));
+            });
+            ui.horizontal(|ui| {
+                if ui.button("复制详情").clicked() {
+                    ui.output_mut(|output| output.copied_text = text.to_owned());
+                }
+                close = ui.button("关闭").clicked();
+            });
+        });
+        if !open || close || ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.mapping_report = None;
+        }
     }
 
     fn render_session_actions(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, runtime: &Runtime) {
@@ -721,6 +813,14 @@ impl ModalViewState {
             );
         });
     }
+}
+
+fn mapping_aliases<'a>(sources: &'a BTreeMap<String, (String, String)>, name: &str) -> BTreeMap<&'a str, &'a str> {
+    if let Some((identity, (path, _))) = sources.get_key_value(&key(name)) {
+        return BTreeMap::from([(identity.as_str(), path.as_str())]);
+    }
+    sources.iter().filter(|(_, (path, title))| matches_source(name, path, title))
+        .map(|(identity, (path, _))| (identity.as_str(), path.as_str())).collect()
 }
 
 pub(super) fn find_entry<'a>(snapshot: &'a Snapshot, path: &str) -> Option<&'a DatasetEntry> {
@@ -951,9 +1051,12 @@ mod tests {
         state.extract_frequency_shape(&loaded).unwrap();
         let shape = state.preview_shape.as_ref().unwrap();
         assert_eq!(shape.frequency_hz, 0.);
-        let expected = [1., -4., 3.].map(|value| num_complex::Complex64::new(value, 0.));
-        assert_eq!(shape.points[0].displacement, expected);
-        assert_eq!(state.single_frequency.as_ref().unwrap().base_scale, 0.045);
+        let expected = [0.5_f64.sqrt() / 2., 1., 1.5_f64.sqrt() / 2.].map(|value| Complex64::new(value, 0.));
+        for (actual, expected) in shape.points[0].displacement.iter().zip(expected) {
+            assert!((*actual - expected).norm() < 1e-12);
+        }
+        assert!(state.single_frequency.as_ref().unwrap().quality.amplitude_only);
+        assert!(!state.can_export_gif());
 
         runtime.request(Request::SaveModalSession {
             path: archive.clone(), draft: state.for_project().unwrap(), lines: vec![], source_paths: state.file_paths(),
@@ -971,7 +1074,9 @@ mod tests {
         assert_eq!(offline.datasets[0].dataset.values, frame.volts);
         assert_eq!(offline.datasets[0].archived_spectra.len(), 6);
         assert_eq!(restored.sources.autospectra.len(), 3);
-        assert_eq!(restored.preview_shape.as_ref().unwrap().points[0].displacement, expected);
+        assert_eq!(restored.preview_shape.as_ref().unwrap().points[0].displacement,
+            state.preview_shape.as_ref().unwrap().points[0].displacement);
+        assert!(restored.single_frequency.as_ref().unwrap().quality.amplitude_only);
         restored.frequency_draft_hz = 26.;
         restored.apply_frequency().unwrap();
         restored.extract_frequency_shape(&offline).unwrap();
@@ -997,14 +1102,14 @@ mod tests {
     }
 
     #[test]
-    fn mixed_modal_preview_keeps_mapping_order_and_uses_one_frequency_per_point() {
+    fn mixed_modal_preview_uses_the_common_frf_grid_without_mixing_autospectra() {
         let first = Row {
             point: "自谱点".into(), file_name: "spectrum.vna".into(),
-            channels: [1, 0, 0], factors: [-1., 1., 1.], coordinates: [0.; 3], enabled: true,
+            channels: [1, 0, 0], factors: [-1., 1., 1.], blank_coordinates: [false; 3], coordinates: [0.; 3], enabled: true,
         };
         let second = Row {
             point: "传函点".into(), file_name: "transfers.vna".into(),
-            channels: [2, 3, 4], factors: [1.; 3], coordinates: [2., 0., 0.], enabled: true,
+            channels: [2, 3, 4], factors: [1.; 3], blank_coordinates: [false; 3], coordinates: [2., 0., 0.], enabled: true,
         };
         let spectrum_grid: Vec<_> = (0..11).map(|bin| 10. * f64::from(bin)).collect();
         let transfer_grid: Vec<_> = spectrum_grid.iter().map(|bin| bin + 14.).collect();
@@ -1041,13 +1146,14 @@ mod tests {
         state.frequency_draft_hz = 26.;
         state.extract_frequency_shape(&snapshot).unwrap();
         let shape = state.preview_shape.as_ref().unwrap();
-        assert_eq!(shape.frequency_hz, 27.);
-        assert_eq!(shape.points[0].label, first.point);
-        assert_eq!(shape.points[0].displacement, [Complex64::new(-1., 0.), Complex64::default(), Complex64::default()]);
-        assert_eq!(shape.points[1].label, second.point);
-        assert_eq!(shape.points[1].displacement, [Complex64::i(), Complex64::new(1., 1.), Complex64::new(2., 1.)]);
-        assert_eq!(shape.lines, [[0, 1]]);
-        assert_eq!(state.single_frequency.as_ref().unwrap().base_scale, 0.18);
+        assert_eq!(shape.frequency_hz, 24.);
+        assert_eq!(shape.points.len(), 1);
+        assert_eq!(shape.points[0].label, second.point);
+        assert_eq!(shape.points[0].displacement, [1.0.into(), Complex64::new(1., -1.), Complex64::new(1., -2.)]);
+        assert!(shape.lines.is_empty());
+        let quality = &state.single_frequency.as_ref().unwrap().quality;
+        assert_eq!(quality.missing_directions, [format!("{} X", first.point)]);
+        assert!(!quality.amplitude_only);
         let context = egui::Context::default();
         let _ = context.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -1085,7 +1191,7 @@ mod tests {
         let alternate = transfer("ai3", "ai1", 4., 5., "kN");
         let point = Row {
             enabled: true, point: "激励点".into(), file_name: name.clone(),
-            channels: [2, 3, 0], factors: [0.5, -0.25, 1.], coordinates: [1., 2., 3.],
+            channels: [2, 3, 0], factors: [0.5, -0.25, 1.], blank_coordinates: [false; 3], coordinates: [1., 2., 3.],
         };
         let mut mapped = bind_embedded_available(&point, &[first.clone(), second.clone()]).unwrap();
         let document = vna_formats::modal::Document {
@@ -1154,11 +1260,11 @@ mod tests {
         state.sync_modal_sources(&snapshot);
         let first = Row {
             point: "支架 A".into(), file_name: "SAMPLE".into(), channels: [2, 99, 0],
-            factors: [1.5, 2., 1.], coordinates: [0., 0., 0.], enabled: true,
+            factors: [1.5, 2., 1.], blank_coordinates: [false; 3], coordinates: [0., 0., 0.], enabled: true,
         };
         let future = Row {
             point: "待加载 B".into(), file_name: "future".into(), channels: [3, 0, 0],
-            coordinates: [1., 0., 0.], enabled: false, ..first.clone()
+            blank_coordinates: [false; 3], coordinates: [1., 0., 0.], enabled: false, ..first.clone()
         };
         let prefix = std::env::temp_dir().join(format!("vna-modal-import-{}", std::process::id()));
         for ext in ["csv", "xlsx"] {
@@ -1166,7 +1272,11 @@ mod tests {
             point_map::save(&path, &[first.clone(), future.clone()]).unwrap();
             let imported = state.load_mapping(&path, &snapshot);
             std::fs::remove_file(path).unwrap();
-            assert_eq!(imported.unwrap(), (1, 2));
+            let (responses, diagnostics, conflicts) = imported.unwrap();
+            assert!(conflicts.is_empty());
+            assert_eq!(responses, 1);
+            assert_eq!(diagnostics.len(), 2);
+            assert!(diagnostics[0].contains("第 2 行") && diagnostics[0].contains("y_ch=99"));
             let rows: Vec<_> = state.point_mappings().map(|(row, _)| row).collect();
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].channels, first.channels);
@@ -1191,24 +1301,24 @@ mod tests {
     }
 
     #[test]
-    fn modal_mapping_with_different_coordinates_averages_enabled_rows_in_layout_and_preview() {
+    fn modal_mapping_uses_first_nonzero_coordinates_in_layout_and_preview() {
         let (_runtime, snapshot, _) = sample_snapshot();
         let mut state = ModalViewState::default();
         state.sync_modal_sources(&snapshot);
         let first = Row {
             point: "P1".into(), file_name: "SAMPLE".into(), channels: [2, 3, 0],
-            factors: [1., -2., 1.], coordinates: [0., 2., 4.], enabled: true,
+            factors: [1., -2., 1.], blank_coordinates: [true, false, false], coordinates: [0., -2., 0.], enabled: true,
         };
         let second = Row {
             point: "p1".into(), channels: [0, 0, 4], factors: [1.; 3],
-            coordinates: [6., 8., 10.], ..first.clone()
+            coordinates: [6., 8., 0.], blank_coordinates: [false; 3], ..first.clone()
         };
         let disabled = Row {
-            channels: [2, 0, 0], factors: [1.; 3], coordinates: [300.; 3], enabled: false, ..first.clone()
+            channels: [2, 0, 0], factors: [1.; 3], blank_coordinates: [false; 3], coordinates: [300.; 3], enabled: false, ..first.clone()
         };
         let endpoint = Row {
             point: "P2".into(), file_name: String::new(), channels: [0; 3],
-            coordinates: [12., 0., 0.], ..first.clone()
+            coordinates: [12., 0., 0.], blank_coordinates: [false; 3], ..first.clone()
         };
         let input = [first, second, disabled, endpoint];
         let prefix = std::env::temp_dir().join(format!("vna-modal-mixed-coordinates-{}", std::process::id()));
@@ -1217,27 +1327,148 @@ mod tests {
             point_map::save(&path, &input).unwrap();
             let result = state.load_mapping(&path, &snapshot);
             std::fs::remove_file(path).unwrap();
-            assert_eq!(result.unwrap(), (4, 1));
+            let (matched, missing, conflicts) = result.unwrap();
+            assert_eq!(matched, 4);
+            assert!(missing.is_empty());
+            assert_eq!(conflicts.len(), 1);
+            assert!(conflicts[0].contains("第 2 行 -2，第 3 行 8"));
             let rows: Vec<_> = state.point_mappings().map(|(row, _)| row).collect();
             assert_eq!(rows.len(), input.len());
             for input in &input {
                 assert!(rows.iter().any(|row| row.point == input.point && row.coordinates == input.coordinates
-                    && row.channels == input.channels && row.factors == input.factors && row.enabled == input.enabled),
+                    && row.channels == input.channels && row.factors == input.factors && row.enabled == input.enabled
+                    && row.blank_coordinates == input.blank_coordinates),
                     "{extension}: missing mapping {input:?} in {rows:?}");
             }
             let skeleton = state.skeleton.as_ref().unwrap();
             assert_eq!(skeleton.points.len(), 2);
             assert_eq!(skeleton.points[0].label, "P1");
-            assert_eq!(skeleton.points[0].coordinates, [3., 5., 7.]);
+            assert_eq!(skeleton.points[0].coordinates, [6., -2., 0.]);
             assert_eq!(skeleton.lines, [[0, 1]]);
 
             state.frequency_draft_hz = 10.;
             state.extract_frequency_shape(&snapshot).unwrap();
             let preview = state.preview_shape.as_ref().unwrap();
             assert_eq!(preview.points.len(), 1);
-            assert_eq!(preview.points[0].coordinates, [3., 5., 7.]);
+            assert_eq!(preview.points[0].coordinates, [6., -2., 0.]);
             assert!(preview.points[0].displacement.iter().all(|value| value.norm() > 0.));
         }
+    }
+
+    #[test]
+    fn imported_complementary_rows_stay_separate_and_keep_their_order_after_restore() {
+        let (_runtime, snapshot, path) = sample_snapshot();
+        let row = Row {
+            point: "P1".into(), file_name: path.to_string_lossy().into_owned(), channels: [2, 0, 0],
+            factors: [1., 2., 3.], blank_coordinates: [false; 3], coordinates: [0., 1., 0.], enabled: true,
+        };
+        let mappings = vec![
+            row.clone(),
+            Row { point: "P2".into(), channels: [0; 3], file_name: String::new(), ..row.clone() },
+            Row { channels: [0, 3, 0], ..row.clone() },
+            row.clone(),
+        ];
+        let file = std::env::temp_dir().join(format!("vna-modal-rows-{}.csv", std::process::id()));
+        point_map::save(&file, &mappings).unwrap();
+        let mut state = ModalViewState::default();
+        assert_eq!(state.load_mapping(&file, &snapshot).unwrap(), (3, vec![], vec![]));
+        let draft = state.for_project().unwrap();
+        let mut restored = ModalViewState::default();
+        restored.restore_project(Some(&draft), &snapshot);
+        let rows: Vec<_> = restored.point_mappings().map(|(row, _)| row).collect();
+        assert_eq!(rows, mappings);
+        point_map::save(&file, &rows).unwrap();
+        assert_eq!(point_map::load(&file).unwrap(), mappings);
+        std::fs::remove_file(file).unwrap();
+
+        let mut ambiguous = snapshot.clone();
+        let mut second = ambiguous.datasets[0].clone();
+        second.id += 1;
+        second.source = path.with_file_name("another-folder").join(path.file_name().unwrap());
+        let other = second.source.to_string_lossy().into_owned();
+        ambiguous.datasets.push(second);
+        let alias = Row { file_name: path.file_name().unwrap().to_string_lossy().into_owned(), ..row.clone() };
+        let (responses, retained, diagnostics) = state.resolve_mapping([(2, alias.clone()), (3, row)], &ambiguous).unwrap();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(retained[0], alias);
+        assert!(diagnostics[0].contains("第 2 行") && diagnostics[0].contains(&other));
+        assert!(diagnostics[0].contains(&path.to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn single_frequency_preview_interpolates_the_same_frequency_and_reports_missing_axes() {
+        let runtime = Runtime::start_three_plot_analysis();
+        let snapshot = runtime.snapshot();
+        let transfer = |axis, frequency_hz: Vec<f64>, values: &[(f64, f64)], coherence| Measurement {
+            label: format!("P1-{axis}"), point: "P1".into(), axis, coordinates: [0.; 3],
+            file_name: "fixture.vna".into(), force_key: "ai0".into(), response_key: format!("ai{}", axis + 1),
+            frequency_hz, values: values.iter().map(|&(re, im)| Some(Complex64::new(re, im))).collect(),
+            response_unit: "m/s^2".into(), force_unit: "N".into(), response_factor: 4. + axis as f64,
+            force_factor: 7. + axis as f64, coherence, force_axis: None, mass_warning: String::new(),
+        };
+        let transfers = vec![
+            transfer(0, vec![1., 10., 20.], &[(1., 1.), (2., 1.), (9., 9.)], vec![Some(0.6), Some(0.7), Some(0.8)]),
+            transfer(1, vec![1., 17.], &[(8., 0.), (4., 3.)], vec![Some(0.5), Some(0.9)]),
+        ];
+        let mut state = ModalViewState::default();
+        state.rows = transfers.iter().cloned().map(|measurement| ModalRow { measurement, enabled: true }).collect();
+        state.sources.embedded = Arc::new(transfers);
+        state.geometry_points.push(Row {
+            point: "P1".into(), file_name: "fixture.vna".into(), channels: [2, 3, 0],
+            factors: [-2., 3., 1.], blank_coordinates: [false; 3], coordinates: [0.; 3], enabled: true,
+        });
+        state.frequency_draft_hz = 16.;
+        state.extract_frequency_shape(&snapshot).unwrap();
+        let shape = state.preview_shape.as_ref().unwrap();
+        assert_eq!(shape.frequency_hz, 16.);
+        let [x, y, z] = shape.points[0].displacement;
+        assert!((x + 1.).norm() < 1e-12);
+        assert!((y - 3. * Complex64::new(4.25, 2.8125) / (2. * Complex64::new(6.2, 5.8))).norm() < 1e-12);
+        assert_eq!(z, Complex64::default());
+        state.set_target_frequency(19.);
+        state.extract_frequency_shape(&snapshot).unwrap();
+        assert_eq!(state.single_frequency.as_ref().unwrap().quality.missing_directions, ["P1 Y"]);
+        assert_eq!(state.preview_shape.as_ref().unwrap().points[0].displacement[1], Complex64::default());
+        state.set_target_frequency(16.);
+        Arc::make_mut(&mut state.sources.embedded)[1].values[0] = None;
+        state.extract_frequency_shape(&snapshot).unwrap();
+        assert_eq!(state.single_frequency.as_ref().unwrap().quality.missing_directions, ["P1 Y"]);
+    }
+
+    #[test]
+    fn single_frequency_preview_requires_a_common_reference_across_files() {
+        let (runtime, snapshot, path) = sample_snapshot();
+        let mut state = ModalViewState::default();
+        state.sync_modal_sources(&snapshot);
+        let mut source = state.rows[0].measurement.clone();
+        let source_key = key(&source.file_name);
+        source.point = "P2".into();
+        source.coordinates = [2., 0., 0.];
+        source.file_name = "separate-file.vna".into();
+        let second_key = key(&source.file_name);
+        state.rows.push(ModalRow { measurement: source.clone(), enabled: true });
+        state.sources.embedded = Arc::new(vec![source]);
+        state.frequency_draft_hz = 10.;
+        state.extract_frequency_shape(&snapshot).unwrap();
+        assert!(state.amplitude_only_preview());
+        assert!(state.start_animation(&snapshot).is_err());
+        for id in [source_key, second_key] {
+            state.file_options.insert(id, FileOptions {
+                phase_reference: Some("hammer P1 +X".into()), ..Default::default()
+            });
+        }
+        state.extract_frequency_shape(&snapshot).unwrap();
+        assert!(!state.amplitude_only_preview());
+        state.start_animation(&snapshot).unwrap();
+        let session = path.with_file_name(format!("phase-reference-{}.vnamodal", std::process::id()));
+        runtime.request(Request::SaveModalSession {
+            path: session.clone(), draft: state.for_project().unwrap(), lines: vec![], source_paths: state.file_paths(),
+        });
+        wait(&runtime, snapshot.revision);
+        let restored = vna_formats::modal::load(&session).unwrap();
+        std::fs::remove_file(session).unwrap();
+        assert_eq!(restored.file_options, state.file_options);
+        assert!(!restored.preview_views.single_frequency.unwrap().quality.amplitude_only);
     }
 
     #[test]
@@ -1390,7 +1621,7 @@ mod tests {
         }).unwrap();
         let mut remapped = mappings[0].clone();
         remapped.channels = [5, 6, 7];
-        let (responses, missing) = restored.resolve_mapping(vec![remapped], &offline).unwrap();
+        let (responses, _, missing) = restored.resolve_mapping([(2, remapped)], &offline).unwrap();
         assert!(missing.is_empty());
         assert_eq!(responses.len(), 3);
         assert!(responses.iter().all(|row| row.measurement.force_key == "ai3"));

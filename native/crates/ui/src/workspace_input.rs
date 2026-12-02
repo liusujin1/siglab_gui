@@ -528,12 +528,9 @@ fn prepare_time_transfer(
         dataset: source.dataset,
         channel: entry.dataset.channel_names[channel].clone(),
     });
-    let input = snapshot
-        .selected_transfer_input(&keys)
-        .ok_or_else(unavailable)?;
-    let spectrum =
-        crate::runtime::workspace_time_transfer(&input, cancel).ok_or_else(unavailable)?;
     let analysis = entry.analysis.as_ref().ok_or_else(unavailable)?;
+    let input = snapshot.selected_transfer_input(&keys).ok_or_else(unavailable)?;
+    let spectrum = crate::runtime::workspace_time_transfer(&input, cancel).ok_or_else(unavailable)?;
     let reference_unit = &analysis.channels[0].source_unit;
     let response_unit = &analysis.channels[source.channel].source_unit;
     let mut curve = WorkspaceCurve {

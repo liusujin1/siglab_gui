@@ -2550,6 +2550,9 @@ fn collect_source_series(
     }
 
     let analysis = source.map_or(snapshot.analysis.as_deref(), |(entry, _)| entry.analysis.as_deref());
+    let recording_pending = entry.zip(analysis).is_some_and(|(entry, result)| {
+        entry.requires_recording_spectra(&result.options) && result.recording_spectrum.is_none()
+    });
     if let Some(entry) = entry.filter(|_| workbench_coherence) {
         let channels = &entry.dataset.channel_names;
         let reference_index = analysis.map_or(0, |result| {
@@ -2575,6 +2578,7 @@ fn collect_source_series(
                     let CurveData::Real { x, y } = &curve.data else { continue; };
                     (format!("ws#{}", curve.id), coherence_points(x, y.iter().copied()))
                 } else {
+                    if recording_pending { continue; }
                     let Some((result, values)) = analysis.and_then(|result| {
                         result.channels.get(index).map(|values| (result, values))
                     }) else { continue; };
@@ -2620,10 +2624,21 @@ fn collect_source_series(
     // 3) Offline analysis result (VIanalysis)
     if let Some(analysis) = analysis {
         available_channels = analysis.channels.iter().map(|c| c.name.clone()).collect();
-        if matches!(panel.trace, TraceKind::Psd | TraceKind::Cumulative) && analysis.recording_psd.is_none()
-            && entry.is_some_and(|entry| entry.uses_streamed_psd(&analysis.options))
-        {
+        if recording_pending && panel.trace != TraceKind::Time && panel.trace != TraceKind::Xy {
             return (series, x_label, y_label, available_channels);
+        }
+        if let Some(spectrum) = &analysis.recording_spectrum {
+            let coarse = spectrum.fft_grid_size as u64 != spectrum.sample_count;
+            if coarse && !panel.channel_plane() && !traces::is_nyquist(panel.trace, panel.value_mode)
+                && (panel.trace == TraceKind::Fft || analysis.options.method == vna_core::analysis::SpectralMethod::Periodogram
+                    && !is_time_trace(panel.trace))
+            {
+                let spacing = analysis.sample_rate / spectrum.fft_grid_size as f64;
+                x_label = format!("{x_label} · 全选区频率网格 Δf={spacing:.6} Hz");
+            }
+            if coarse && matches!(panel.trace, TraceKind::AutoCorrelation | TraceKind::CrossCorrelation) {
+                y_label = "按频谱估计的相关".into();
+            }
         }
         if panel.channel_plane() {
             let x_ch = panel.xy_channel.min(analysis.channels.len().saturating_sub(1));
@@ -3689,17 +3704,21 @@ fn workspace_plot_action_buttons(
 }
 
 impl PlotPanelState {
-    pub(crate) fn detached_recording_source(&self, viewport: egui::ViewportId) -> Option<std::path::PathBuf> {
+    pub(crate) fn detached_recording_source(&self, viewport: egui::ViewportId)
+        -> Option<(std::path::PathBuf, Option<std::ops::Range<u64>>)>
+    {
         self.with_detached_analysis(viewport, |window| {
-            window.recording.as_ref().map(|source| source.path().to_path_buf())
+            window.recording.as_ref().map(|source| (source.path().to_path_buf(), source.range()))
         }).flatten()
     }
 
-    pub(crate) fn take_detached_recording_export(&self) -> Option<std::path::PathBuf> {
+    pub(crate) fn take_detached_recording_export(&self)
+        -> Option<(std::path::PathBuf, Option<std::ops::Range<u64>>)>
+    {
         self.detached.iter().find_map(|handle| {
             let mut window = handle.lock().unwrap_or_else(|error| error.into_inner());
             let recording = window.recording.as_mut()?;
-            recording.take_export().then(|| recording.path().to_path_buf())
+            recording.take_export().then(|| (recording.path().to_path_buf(), recording.range()))
         })
     }
 

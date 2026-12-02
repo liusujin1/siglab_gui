@@ -102,6 +102,7 @@ pub struct ModalViewState {
     point_table: point_table::PointTable,
     sources: sources::ModalSources,
     pending_session_import: Option<(PathBuf, bool)>,
+    mapping_report: Option<String>,
     file_options: FileOptionsMap,
     identification: IdentificationControls,
     identify_panel: identify_controls::Panel,
@@ -170,6 +171,7 @@ impl Default for ModalViewState {
             point_table: point_table::PointTable::default(),
             sources: sources::ModalSources::default(),
             pending_session_import: None,
+            mapping_report: None,
             file_options: FileOptionsMap::default(),
             identification: IdentificationControls::default(),
             identify_panel: identify_controls::Panel::default(),
@@ -628,6 +630,10 @@ impl ModalViewState {
             self.has_mode_camera = true;
         }
         self.reset_result_rows(snapshot);
+        if self.amplitude_only_preview() {
+            self.playing = false;
+            self.phase = 0.;
+        }
         self.showing_skeleton = self.preview_shape.is_none() || (!views.mode_selected && self.skeleton.is_some());
         self.last_local_ptr = snapshot.modal_local.as_ref().map_or(0, |result| Arc::as_ptr(result) as usize);
         self.last_result_ptr = snapshot.modal_result.as_ref().map_or(0, |result| Arc::as_ptr(result) as usize);
@@ -651,7 +657,7 @@ impl ModalViewState {
         let lines = |input: &vna_core::modal::Input| {
             active_lines(&self.line_table.rows, input.measurements.iter().map(|row| row.point.as_str()))
         };
-        match source {
+        let mut shape = match source {
             PreviewResult::Local => {
                 let input = snapshot.modal_local_input.as_deref()?;
                 let mut shape = Shape::from_local(input, snapshot.modal_local.as_deref()?, &lines(input)).ok()?;
@@ -663,7 +669,15 @@ impl ModalViewState {
                 let mode = snapshot.modal_result.as_ref()?.modes.get(index)?;
                 Shape::from_mode(input, mode, &lines(input)).ok()
             }
+        }?;
+        let mappings: Vec<_> = self.point_mappings().map(|(mapping, _)| mapping).collect();
+        let coordinates = point_map::resolved_coordinates(&mappings);
+        for point in &mut shape.points {
+            if let Some(position) = coordinates.get(&point.label.trim().to_uppercase()) {
+                point.coordinates = *position;
+            }
         }
+        Some(shape)
     }
 
     fn refresh_preview_lines(&mut self, snapshot: &Snapshot) {
@@ -741,29 +755,32 @@ impl ModalViewState {
         let geometry = self.geometry().map(|(point, coordinates, _)| (point, coordinates))
             .chain(self.rows.iter().map(|row| (row.measurement.point.as_str(), row.measurement.coordinates)));
         let rows = self.preview_rows(snapshot);
-        let samples = rows.iter().flat_map(|row| row.axes.iter().enumerate().filter_map(|(axis, source)| {
+        let coordinates = point_map::resolved_coordinates(rows.iter().map(|row| &row.mapping));
+        let state = &*self;
+        let samples = rows.iter().flat_map(|row| row.axes.iter().enumerate().filter_map(move |(axis, source)| {
             Some(match source.as_ref()? {
-                sources::PreviewAxis::Transfer(source) => (*source).into(),
+                sources::PreviewAxis::Transfer(source) => shape::PreviewSpectrum {
+                    // Engineering/reference calibration belongs to formal identification.
+                    point: &row.mapping.point, coordinates: row.mapping.coordinates, axis,
+                    factor: row.mapping.factors[axis], force_factor: 1.,
+                    shared_phase_reference: state.phase_reference_for(source),
+                    ..source.as_ref().into()
+                },
                 sources::PreviewAxis::Spectrum(source) => shape::PreviewSpectrum {
                     point: &row.mapping.point, coordinates: row.mapping.coordinates, axis,
                     factor: row.mapping.factors[axis], force_factor: 1.,
                     frequency: &source.frequency_hz, values: &source.values, coherence: &[],
+                    reference: None, autospectrum: true, shared_phase_reference: None,
                 },
             })
         }));
-        let frequencies = rows.iter().map(|row| {
-            let frequency = row.axes.iter().flatten().next().and_then(|source| {
-                let (grid, _) = source.bins();
-                shape::nearest_spectrum_bin(grid, self.target_freq_hz).map(|index| grid[index])
-            });
-            shape::PreviewFrequencyRow {
-                point: &row.mapping.point,
-                coordinates: (!row.mapping.file_name.trim().is_empty()).then_some(row.mapping.coordinates),
-                frequency,
-            }
+        let point_rows = rows.iter().map(|row| shape::PreviewPointRow {
+            point: &row.mapping.point,
+            coordinates: coordinates.get(&row.mapping.point.trim().to_uppercase()).copied(),
+            expected: row.mapping.channels.map(|channel| channel != 0 && !row.mapping.file_name.trim().is_empty()),
         }).collect::<Vec<_>>();
-        let (shape, base_scale) = Shape::from_frequency_rows(
-            samples, self.target_freq_hz, geometry, &self.active_lines(), &frequencies,
+        let (shape, base_scale, quality) = Shape::from_frequency_rows(
+            samples, self.target_freq_hz, geometry, &self.active_lines(), &point_rows,
         )?;
         let angles = {
             let camera = self.view_camera();
@@ -774,6 +791,7 @@ impl ModalViewState {
             requested_frequency_hz: self.target_freq_hz,
             base_scale,
             historical_fit: None,
+            quality,
         });
         self.preview_result = None;
         if !self.has_mode_camera {
@@ -787,6 +805,16 @@ impl ModalViewState {
         self.phase = 0.0;
         self.next_animation_tick = None;
         Ok(())
+    }
+
+    fn phase_reference_for(&self, source: &Measurement) -> Option<&str> {
+        self.file_options.get(&vna_formats::modal::file_key(&source.file_name))
+            .filter(|options| options.force_key.as_ref().map_or(true, |key| key == &source.force_key))
+            .and_then(|options| options.phase_reference.as_deref())
+    }
+
+    fn amplitude_only_preview(&self) -> bool {
+        self.single_frequency.as_ref().is_some_and(|preview| preview.quality.amplitude_only)
     }
 
     fn prepare_animation_shape(&mut self, snapshot: &Snapshot) -> Result<()> {
@@ -804,6 +832,9 @@ impl ModalViewState {
             }
         } else if self.preview_shape.is_none() {
             self.extract_frequency_shape(snapshot)?;
+        }
+        if self.amplitude_only_preview() {
+            return Err(Error::Invalid("当前只有幅值可用。动画和 GIF 需要共同相位参考的 FRF".into()));
         }
         if !self.can_export_gif() {
             return Err(Error::Invalid("结果待更新，请重新计算后预览".into()));
@@ -850,7 +881,7 @@ impl ModalViewState {
     }
 
     fn can_export_gif(&self) -> bool {
-        self.preview_shape.is_some()
+        self.preview_shape.is_some() && !self.amplitude_only_preview()
             && match self.preview_result {
                 Some(PreviewResult::Fitted(_)) => !self.fit_stale,
                 Some(PreviewResult::Local) => !self.local_stale,
@@ -865,14 +896,18 @@ impl ModalViewState {
 
     fn build_skeleton(&self, lines: &[[String; 2]]) -> Result<Shape> {
         let mappings: Vec<_> = self.point_mappings().map(|(row, _)| row).collect();
-        let rows = mappings.iter().map(|row| (row.point.as_str(), row.coordinates, row.enabled));
+        let coordinates = point_map::resolved_coordinates(&mappings);
+        let rows = mappings.iter().map(|row| (row.point.as_str(),
+            coordinates.get(&row.point.trim().to_uppercase()).copied().unwrap_or(row.coordinates), row.enabled));
         Shape::from_skeleton_with_geometry(&[], &[], rows, lines)
     }
 
     pub fn rebuild_skeleton(&mut self, auto_fill_lines: bool) {
         if auto_fill_lines {
-            let inferred = self.build_skeleton(&[]).and_then(|shape| shape::infer_lines(&shape)).unwrap_or_default();
-            self.line_table.regenerate(inferred);
+            let manual = self.line_table.manual_lines();
+            if let Ok(inferred) = self.build_skeleton(&[]).and_then(|shape| shape::infer_lines_with_existing(&shape, &manual)) {
+                self.line_table.regenerate(inferred);
+            }
         }
         if let Ok(skeleton) = self.build_skeleton(&self.active_lines()) {
             self.skeleton_camera.get_or_insert_with(|| {
@@ -998,24 +1033,16 @@ impl ModalViewState {
         self.next_animation_tick = None;
     }
 
-    fn load_mapping(&mut self, path: &Path, snapshot: &Snapshot) -> Result<(usize, usize)> {
-        let mappings = point_map::load(path)?;
-        let point_order = mappings.iter().map(|row| {
-            if let Some(path) = self.embedded_path(&row.file_name) {
-                point_map::order_key(&row.point, path)
-            } else if let Some(entry) = sources::find_entry(snapshot, &row.file_name) {
-                point_map::order_key(&row.point, &entry.source.to_string_lossy())
-            } else {
-                row.order_key()
-            }
-        }).collect();
-        let points: BTreeSet<_> = mappings.iter().map(|row| row.point.to_uppercase()).collect();
+    fn load_mapping(&mut self, path: &Path, snapshot: &Snapshot) -> Result<(usize, Vec<String>, Vec<String>)> {
+        let mappings = point_map::load_numbered(path)?;
+        let conflicts = point_map::coordinate_conflicts(&mappings);
+        let points: BTreeSet<_> = mappings.iter().map(|(_, row)| row.point.to_uppercase()).collect();
         let lines = active_lines(&self.line_table.rows, points.iter().map(String::as_str));
-        if mappings.iter().any(|row| row.enabled) {
-            let points_for_shape = mappings.iter().map(|row| (row.point.as_str(), row.coordinates, row.enabled));
+        if mappings.iter().any(|(_, row)| row.enabled) {
+            let points_for_shape = mappings.iter().map(|(_, row)| (row.point.as_str(), row.coordinates, row.enabled));
             Shape::from_skeleton_with_geometry(&[], &[], points_for_shape, &lines)?;
         }
-        let (rows, geometry) = self.resolve_mapping(mappings, snapshot)?;
+        let (rows, geometry, diagnostics) = self.resolve_mapping(mappings, snapshot)?;
         let previous_driver = self.rows.get(self.driving_index).map(|row| &row.measurement);
         let driving = rows.iter().position(|row| row.enabled
             && previous_driver.is_some_and(|previous| previous.file_name == row.measurement.file_name
@@ -1024,7 +1051,7 @@ impl ModalViewState {
             .or_else(|| rows.iter().position(|row| row.enabled)).unwrap_or(0);
         self.rows = rows;
         self.geometry_points = geometry;
-        self.point_order = point_order;
+        self.point_order = self.geometry_points.iter().map(point_map::Row::order_key).collect();
         self.point_table = point_table::PointTable::default();
         self.driving_index = driving;
         let line_rows = self.line_table.rows.iter().filter(|row| {
@@ -1034,7 +1061,7 @@ impl ModalViewState {
         self.reset_preview();
         self.mark_input_changed();
         self.rebuild_skeleton(true);
-        Ok((self.rows.len(), self.geometry_points.len()))
+        Ok((self.rows.len(), diagnostics, conflicts))
     }
 }
 
@@ -1251,7 +1278,7 @@ fn render_3d_canvas(ui: &mut egui::Ui, state: &mut ModalViewState, p: Palette, h
     // Dynamic phase & amplitude legend HUD pill in top-right corner when previewing mode shape
     if !state.showing_skeleton && rect.width() > 180.0 && rect.height() > 110.0 {
         let deg = (state.phase.to_degrees().rem_euclid(360.0)).round() as i32;
-        let hud = format!("相位 {deg:03}°");
+        let hud = if state.amplitude_only_preview() { "幅值预览".into() } else { format!("相位 {deg:03}°") };
         let hud_pos = Pos2::new(rect.right() - 10.0, rect.top() + 10.0);
         let galley = painter.layout_no_wrap(hud, egui::FontId::monospace(10.5), p.text);
         let pill = egui::Rect::from_min_size(
@@ -1790,7 +1817,10 @@ pub fn render_modal_page(
                                             modal_line_table::Action::Auto => {
                                                 state.rebuild_skeleton(true);
                                                 state.refresh_preview_lines(snapshot);
-                                                *status_toast = Some("已自动生成结构连线".into());
+                                                let bridges = state.line_table.rows.iter().filter(|row| !row.enabled
+                                                    && row.source == modal_line_table::BRIDGE_SOURCE).count();
+                                                *status_toast = Some(if bridges == 0 { "已自动生成结构连线".into() }
+                                                    else { format!("已自动生成结构连线，{bridges} 条跨区补线待确认") });
                                             }
                                         }
                                     }
@@ -1870,11 +1900,15 @@ pub fn render_modal_page(
                         if theme::centered_button(&mut cols[1], size, preview_enabled,
                             egui::Button::new(egui::RichText::new("单频振型预览").color(egui::Color32::WHITE).strong()).fill(p.accent)).clicked() {
                             *status_toast = Some(match state.extract_frequency_shape(snapshot) {
-                                Ok(()) => format!("单频振型预览：{} Hz（原始频点比值，非正式模态识别）", state.target_freq_hz),
+                                Ok(()) => {
+                                    state.showing_skeleton = false;
+                                    format!("单频预览：{} Hz", state.preview_shape.as_ref().unwrap().frequency_hz)
+                                }
                                 Err(error) => format!("单频点预览失败：{error}"),
                             });
                         }
-                        if theme::centered_button(&mut cols[2], size, preview_enabled || state.preview_shape.is_some(),
+                        if theme::centered_button(&mut cols[2], size,
+                            (preview_enabled || state.preview_shape.is_some()) && !state.amplitude_only_preview(),
                             egui::Button::new("动画预览")).clicked() {
                             *status_toast = Some(match state.start_animation(snapshot) {
                                 Ok(()) => "正在预览模态动画".into(),
@@ -1885,7 +1919,8 @@ pub fn render_modal_page(
                     ui.add_space(4.0);
                     ui.columns(3, |cols| {
                         let size = egui::vec2(cols[0].available_width(), 24.);
-                        if theme::centered_button(&mut cols[0], size, !snapshot.busy, egui::Button::new("导出 GIF")).clicked() {
+                        if theme::centered_button(&mut cols[0], size, !snapshot.busy && !state.amplitude_only_preview(),
+                            egui::Button::new("导出 GIF")).clicked() {
                             if let Some(path) = dialogs::save_file("导出振型动画", "modal-shape.gif", "gif", &[("GIF (*.gif)", "*.gif")]) {
                                 match state.prepare_animation_shape(snapshot) {
                                     Ok(()) => {
@@ -1913,6 +1948,16 @@ pub fn render_modal_page(
                         }
                     });
 
+                    if let Some(preview) = &state.single_frequency {
+                        if preview.quality.amplitude_only {
+                            ui.label("相位参考无法核验或含自谱，仅显示幅值");
+                        }
+                        let missing = &preview.quality.missing_directions;
+                        if !missing.is_empty() {
+                            ui.label(format!("{} 个方向无有效数据", missing.len()))
+                                .on_hover_text(missing.join("、"));
+                        }
+                    }
                     ui.add_space(6.0);
                     // Bottom tabs inside 频率区: 频率候选 | 模态结果 (matches py_vi_p2.png)
                     ui.horizontal(|ui| {
@@ -1930,7 +1975,7 @@ pub fn render_modal_page(
                             }
                             if let Some(frequency) = state.render_candidate_list(ui, snapshot) {
                                 *status_toast = Some(match state.select_candidate(frequency, snapshot) {
-                                    Ok(()) => format!("单频振型预览：{frequency} Hz（原始频点比值，非正式模态识别）"),
+                                    Ok(()) => format!("单频振型预览：{frequency} Hz（各通道按同一频率取值）"),
                                     Err(error) => format!("单频点预览失败：{error}"),
                                 });
                             }
@@ -2039,6 +2084,7 @@ pub fn render_modal_page(
     });
 
     state.render_identification_dialog(ui.ctx(), snapshot, runtime, status_toast);
+    state.render_mapping_report(ui.ctx());
 }
 
 fn render_preview_box(ui: &mut egui::Ui, state: &mut ModalViewState, p: Palette, bottom: f32) {
@@ -2857,14 +2903,14 @@ mod tests {
     #[test]
     fn modal_input_changes_drop_stale_previews_and_connections_keep_single_frequency_shape() {
         let measurements = [measurement("P0", 0.), measurement("P1", 1.)];
-        let (mut shape, base_scale) = Shape::from_frequency(&measurements, &[true; 2], 10.5, [], &[]).unwrap();
+        let (mut shape, base_scale, _) = Shape::from_frequency(&measurements, &[true; 2], 10.5, [], &[]).unwrap();
         shape.points[0].displacement[0] *= 2.;
         let saved_displacement = shape.points[0].displacement;
         let mut state = ModalViewState {
             rows: measurements.into_iter().map(|measurement| ModalRow { measurement, enabled: true }).collect(),
             preview_shape: Some(shape.clone()), showing_skeleton: false,
             single_frequency: Some(SingleFrequencyPreview {
-                shape, requested_frequency_hz: 10.5, base_scale, historical_fit: None,
+                shape, requested_frequency_hz: 10.5, base_scale, historical_fit: None, quality: Default::default(),
             }),
             ..Default::default()
         };
@@ -2899,7 +2945,7 @@ mod tests {
         let measurements = [measurement("P0", 0.), measurement("P1", 1.)];
         let included = [true; 2];
         let lines = [["P0".into(), "P1".into()]];
-        let (shape, base_scale) = Shape::from_frequency(&measurements, &included, 10.5, [], &lines).unwrap();
+        let (shape, base_scale, _) = Shape::from_frequency(&measurements, &included, 10.5, [], &lines).unwrap();
         let skeleton = Camera { azimuth: 23., ..Camera::fit(&shape) };
         let mode = Camera { zoom: 1.2, azimuth: 51., ..skeleton.clone() };
         let draft = ModalDraft {
@@ -2912,7 +2958,7 @@ mod tests {
                     gain: 4., gif_frames: 36, phase_turns: 0.25, animate: false, original: false,
                 }),
                 single_frequency: Some(SingleFrequencyPreview {
-                    shape, requested_frequency_hz: 10.5, base_scale, historical_fit: None,
+                    shape, requested_frequency_hz: 10.5, base_scale, historical_fit: None, quality: Default::default(),
                 }),
                 playback_speed: Some(1.4), show_labels: Some(false),
                 ..Default::default()

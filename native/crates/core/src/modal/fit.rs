@@ -8,6 +8,7 @@ use std::{cell::{Cell,RefCell},f64::consts::PI,sync::atomic::AtomicBool};
 
 const MIN_DAMPING: f64 = 1e-5;
 const MAX_DAMPING: f64 = 0.5;
+const MAX_JACOBIAN_VALUES: usize = 64_000_000;
 
 pub struct LinearFit {
     pub coefficients:Vec<Vec<Complex64>>,
@@ -77,14 +78,17 @@ impl LeastSquaresProblem<f64,Dyn,Dyn> for Problem<'_> {
         self.residual(&self.parameters).ok()
     }
     fn jacobian(&self)->Option<DMatrix<f64>> {
-        let mut columns=vec![];
+        let rows = 2 * self.data.frequency_hz.len() * self.scale.len();
+        let mut jacobian = DMatrix::zeros(rows, self.parameters.len());
         for column in 0..self.parameters.len() {
             let step=1e-4*(1.+self.parameters[column].abs());
             let mut high=self.parameters.clone();high[column]+=step;
             let mut low=self.parameters.clone();low[column]-=step;
-            columns.push((self.residual(&high).ok()?-self.residual(&low).ok()?)/(2.*step));
+            jacobian.column_mut(column).copy_from(
+                &((self.residual(&high).ok()?-self.residual(&low).ok()?)/(2.*step)),
+            );
         }
-        Some(DMatrix::from_columns(&columns))
+        Some(jacobian)
     }
 }
 
@@ -145,6 +149,9 @@ pub fn fit_selected(data:&Input,poles:&[Pole],cancel:&AtomicBool,progress:&mut i
     cancelled(cancel)?;
     let mut poles=poles.to_vec();poles.sort_by(|a,b|a.frequency_hz.total_cmp(&b.frequency_hz));
     let n=poles.len();let f=&data.frequency_hz;
+    if f.len().saturating_mul(data.measurements.len()).saturating_mul(4 * n) > MAX_JACOBIAN_VALUES {
+        return Err(Error::Invalid("联合拟合的频点与模态阶数组合过大，请缩小频段或减少同时拟合的模态".into()));
+    }
     let spacing=super::median(&f.windows(2).map(|v|v[1]-v[0]).collect::<Vec<_>>());
     let mut lower=vec![];let mut upper=vec![];
     for pole in &poles {

@@ -363,6 +363,15 @@ impl Selector {
             self.report.accepted=self.accepted.len();self.report.complete=self.accepted.len()>=self.config.averaging.count;
             return vec![output];
         }
+        if let Some((channel, value)) = self.pending.iter()
+            .filter_map(|previous| Self::best_distance(&Self::distances(&candidate, previous)))
+            .min_by(|left, right| left.1.total_cmp(&right.1))
+        {
+            if let Some(last) = self.report.history.back_mut() {
+                last.deviation = Some(value);
+                last.channel.clone_from(&names[channel + 1]);
+            }
+        }
         self.pending.push(candidate);
         let mut pairs=vec![];
         let mut has_comparable_pair = false;
@@ -414,8 +423,9 @@ pub struct Output {
 impl AcquisitionProcessor {
     pub fn new(session:SessionConfig,average:bool)->Result<Self>{
         session.validate()?;validate(&session,average)?;
+        let configured_reference = session.acquisition.reference_channel.rsplit('/').next();
         let selector=smart_active(&session.acquisition,average).then(||Selector::new(session.acquisition.clone(),
-            session.ai_channels.iter().find(|c|c.name==session.acquisition.reference_channel)
+            session.ai_channels.iter().find(|c|c.enabled && c.name.rsplit('/').next() == configured_reference)
                 .map_or_else(||"V".into(),|c|c.engineering_unit.clone())));
         Ok(Self{processor:Processor::new(session.clone(),average)?,session,average,selector,first:None,last_valid:None})
     }
@@ -593,6 +603,13 @@ mod tests{
         for (index,gain) in [10.,2.,2.].into_iter().enumerate(){
             let actual=selected.process(hit(index as u64,gain,3)).unwrap();
             assert_eq!(actual.measurement.average_count,[0,0,2][index]);
+            if index == 1 {
+                let report = actual.report.as_ref().unwrap();
+                let pending = report.latest().unwrap();
+                assert_eq!(pending.state, "pending");
+                assert!(pending.deviation.unwrap() > session().acquisition.modal.smart_hit_tolerance);
+                assert!(!pending.channel.is_empty());
+            }
         }
         let old=selected.last_valid.clone().unwrap();
         let changed=selected.process(hit(3,8.,3)).unwrap();

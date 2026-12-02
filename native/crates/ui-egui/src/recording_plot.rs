@@ -1,4 +1,5 @@
 use std::{
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -18,6 +19,7 @@ struct Source {
     path: PathBuf,
     dataset: u64,
     channels: Vec<String>,
+    range: Option<Range<u64>>,
 }
 
 struct Job<T> {
@@ -196,12 +198,13 @@ impl Clone for RecordingPlot {
 }
 
 impl RecordingPlot {
-    pub fn new(path: PathBuf, dataset: u64, channels: Vec<String>) -> Self {
+    pub fn new(path: PathBuf, dataset: u64, channels: Vec<String>, range: Option<Range<u64>>) -> Self {
         Self::from_source(
             Arc::new(Source {
                 path,
                 dataset,
                 channels,
+                range,
             }),
             Arc::default(),
         )
@@ -229,12 +232,14 @@ impl RecordingPlot {
         dataset: u64,
         channels: &[String],
         samples: Option<u64>,
+        range: Option<&Range<u64>>,
     ) -> bool {
         self.source.path == path
             && self.source.dataset == dataset
             && self.source.channels == channels
+            && self.source.range.as_ref() == range
             && self.info().map_or(true, |info| {
-                samples.map_or(true, |samples| info.count >= samples)
+                range.is_some() || samples.map_or(true, |samples| info.count >= samples)
             })
     }
 
@@ -258,6 +263,10 @@ impl RecordingPlot {
 
     pub fn path(&self) -> &Path {
         &self.source.path
+    }
+
+    pub fn range(&self) -> Option<Range<u64>> {
+        self.source.range.clone()
     }
 
     pub fn request_export(&mut self) {
@@ -292,7 +301,7 @@ impl RecordingPlot {
         if opening.info.is_none() && opening.error.is_none() && opening.job.is_none() {
             let source = self.source.clone();
             opening.job = Some(Job::start(move |cancel, progress| {
-                recording_raster::read_extents(&source.path, &source.channels, cancel, progress)
+                recording_raster::read_extents(&source.path, &source.channels, source.range.clone(), cancel, progress)
             }));
         }
         if opening.job.is_some() || self.rendering.is_some() || self.pick.is_some() {

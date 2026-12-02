@@ -9,6 +9,7 @@ pub use identify::{common_denominator_poles,identify,mac,Pole,Mode,Identificatio
 pub use fit::{lsfd,fit_selected,fit_local,remove_modes,LocalPreview};
 
 pub const ALGORITHM:&str="complex-zoom-lscf-v2";
+pub const MAX_MODAL_VALUES: usize = 16_000_000;
 pub(crate) fn cancelled(cancel:&std::sync::atomic::AtomicBool)->crate::Result<()> {
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         Err(crate::Error::Invalid("已取消模态识别".into()))
@@ -66,6 +67,38 @@ mod tests {
         assert!((mode.mass_kg.unwrap_or(f64::INFINITY)/12.-1.).abs()<0.02,"{mode:?}");
         assert!(result.channel_errors.unwrap().iter().all(|v|*v<1e-6));
         assert!(result.poles.iter().any(|p|p.stable_count>=3));
+    }
+    #[test]
+    #[ignore = "large memory and runtime; run explicitly for modal capacity qualification"]
+    fn large_modal_inputs_keep_every_bin_through_lscf_and_lsfd() {
+        let start = std::time::Instant::now();
+        let count = 131_073;
+        let channels = 64;
+        let frequencies: Vec<_> = (0..count).map(|i| 1. + 39. * i as f64 / (count - 1) as f64).collect();
+        let raw: Vec<_> = frequencies.iter().map(|f| {
+            let w = 2. * PI * f;
+            let wn = 2. * PI * 10.;
+            Complex64::new(-w * w / 12., 0.) / Complex64::new(wn * wn - w * w, 0.04 * wn * w)
+        }).collect();
+        let example = measurements().remove(0);
+        let measurements: Vec<_> = (0..channels).map(|i| Measurement {
+            point: format!("P{i}"), frequency_hz: frequencies.clone(),
+            values: raw.iter().map(|value| Some(value / (i + 1) as f64)).collect(), ..example.clone()
+        }).collect();
+        let data = prepare(&measurements, 0, &Settings { maximum_order: 6, ..Default::default() }).unwrap();
+        drop(measurements);
+        assert_eq!(data.frequency_hz, frequencies);
+        assert_eq!(data.receptance.len() * data.measurements.len(), 8_388_672);
+        eprintln!("Prepared all bins in {:?}", start.elapsed());
+        let poles = common_denominator_poles(&data.frequency_hz, &data.receptance, 4).unwrap();
+        let expected = Complex64::new(-0.02, (1. - 0.02_f64.powi(2)).sqrt()) * (2. * PI * 10.);
+        assert!(poles.iter().any(|pole| (pole - expected).norm() < 1e-3), "{poles:?}");
+        let fit = lsfd(&data.frequency_hz, &data.receptance, &[10.], &[0.02]).unwrap();
+        assert_eq!(fit.reconstructed.len(), count);
+        assert!((fit.coefficients[0][0].re - 1. / 12.).abs() < 1e-9);
+        assert!(fit.reconstructed.iter().zip(&data.receptance).all(|(fitted, measured)|
+            fitted.iter().zip(measured).all(|(a, b)| (a - b).norm() < 1e-9)));
+        eprintln!("Checked LSCF poles and all LSFD responses in {:?}", start.elapsed());
     }
     #[test]
     fn removing_a_mode_refits_the_remaining_residues_without_promoting_stability() {
