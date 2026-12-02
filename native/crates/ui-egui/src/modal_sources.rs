@@ -1191,6 +1191,56 @@ mod tests {
     }
 
     #[test]
+    fn modal_mapping_with_different_coordinates_averages_enabled_rows_in_layout_and_preview() {
+        let (_runtime, snapshot, _) = sample_snapshot();
+        let mut state = ModalViewState::default();
+        state.sync_modal_sources(&snapshot);
+        let first = Row {
+            point: "P1".into(), file_name: "SAMPLE".into(), channels: [2, 3, 0],
+            factors: [1., -2., 1.], coordinates: [0., 2., 4.], enabled: true,
+        };
+        let second = Row {
+            point: "p1".into(), channels: [0, 0, 4], factors: [1.; 3],
+            coordinates: [6., 8., 10.], ..first.clone()
+        };
+        let disabled = Row {
+            channels: [2, 0, 0], factors: [1.; 3], coordinates: [300.; 3], enabled: false, ..first.clone()
+        };
+        let endpoint = Row {
+            point: "P2".into(), file_name: String::new(), channels: [0; 3],
+            coordinates: [12., 0., 0.], ..first.clone()
+        };
+        let input = [first, second, disabled, endpoint];
+        let prefix = std::env::temp_dir().join(format!("vna-modal-mixed-coordinates-{}", std::process::id()));
+        for extension in ["csv", "xlsx"] {
+            let path = prefix.with_extension(extension);
+            point_map::save(&path, &input).unwrap();
+            let result = state.load_mapping(&path, &snapshot);
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(result.unwrap(), (4, 1));
+            let rows: Vec<_> = state.point_mappings().map(|(row, _)| row).collect();
+            assert_eq!(rows.len(), input.len());
+            for input in &input {
+                assert!(rows.iter().any(|row| row.point == input.point && row.coordinates == input.coordinates
+                    && row.channels == input.channels && row.factors == input.factors && row.enabled == input.enabled),
+                    "{extension}: missing mapping {input:?} in {rows:?}");
+            }
+            let skeleton = state.skeleton.as_ref().unwrap();
+            assert_eq!(skeleton.points.len(), 2);
+            assert_eq!(skeleton.points[0].label, "P1");
+            assert_eq!(skeleton.points[0].coordinates, [3., 5., 7.]);
+            assert_eq!(skeleton.lines, [[0, 1]]);
+
+            state.frequency_draft_hz = 10.;
+            state.extract_frequency_shape(&snapshot).unwrap();
+            let preview = state.preview_shape.as_ref().unwrap();
+            assert_eq!(preview.points.len(), 1);
+            assert_eq!(preview.points[0].coordinates, [3., 5., 7.]);
+            assert!(preview.points[0].displacement.iter().all(|value| value.norm() > 0.));
+        }
+    }
+
+    #[test]
     fn modal_force_selection_preserves_partial_mapping_and_applies_calibration_once() {
         let (runtime, mut snapshot, path) = sample_snapshot();
         let path = path.to_string_lossy();

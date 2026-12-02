@@ -32,8 +32,29 @@ impl<'a> From<&'a Measurement> for PreviewSpectrum<'a> {
 
 pub struct PreviewFrequencyRow<'a> {
     pub point: &'a str,
+    pub coordinates: Option<[f64; 3]>,
     pub frequency: Option<f64>,
 }
+
+#[derive(Default)]
+struct CoordinateMean {
+    position: [f64; 3],
+    count: usize,
+}
+
+impl CoordinateMean {
+    fn push(&mut self, position: [f64; 3]) {
+        self.count += 1;
+        let count = self.count as f64;
+        for (mean, value) in self.position.iter_mut().zip(position) {
+            let delta = value - *mean;
+            // Divide before subtracting when finite coordinates have opposite extremes.
+            *mean += if delta.is_finite() { delta / count } else { value / count - *mean / count };
+        }
+    }
+}
+
+enum PointPosition { First, Mean }
 
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Point {
@@ -78,7 +99,7 @@ impl Shape {
         }
         struct Group<'a> {
             label: &'a str,
-            coordinates: [f64; 3],
+            coordinates: CoordinateMean,
             components: [Option<Sample>; 3],
         }
         let mut groups: Vec<Group<'a>> = Vec::new();
@@ -86,17 +107,18 @@ impl Shape {
         for source in spectra {
             let label = source.point.trim();
             let index = *by_point.entry(label.to_uppercase()).or_insert_with(|| {
-                groups.push(Group { label, coordinates: source.coordinates, components: [None, None, None] });
+                groups.push(Group { label, coordinates: CoordinateMean::default(), components: [None, None, None] });
                 groups.len() - 1
             });
             let group = &mut groups[index];
             let axis = source.axis;
-            if label.is_empty() || axis >= 3 || source.coordinates != group.coordinates
+            if label.is_empty() || axis >= 3
                 || source.coordinates.iter().any(|value| !value.is_finite())
                 || !source.factor.is_finite() || (row_frequencies.is_empty() && source.factor == 0.)
                 || !source.force_factor.is_finite() || source.force_factor <= 0. {
                 return Err(Error::Invalid(format!("{label}：测点坐标、方向或通道系数无效")));
             }
+            group.coordinates.push(source.coordinates);
             let grid = source.frequency;
             if grid.len() != source.values.len() || grid.is_empty()
                 || grid.iter().any(|value| !value.is_finite())
@@ -126,14 +148,27 @@ impl Shape {
                 *component = Some(Sample { value, sign: source.factor.signum(), coherence, frequency });
             }
         }
-        let mut row_bins: HashMap<String, (usize, Vec<f64>)> = HashMap::new();
-        for (index, row) in row_frequencies.iter().enumerate() {
-            let (_, bins) = row_bins.entry(row.point.trim().to_uppercase()).or_insert((index, Vec::new()));
-            bins.extend(row.frequency);
+        struct RowGroup {
+            order: usize,
+            bins: Vec<f64>,
+            coordinates: CoordinateMean,
         }
-        if !row_bins.is_empty() {
+        let mut row_groups = HashMap::new();
+        for (index, row) in row_frequencies.iter().enumerate() {
+            let group = row_groups.entry(row.point.trim().to_uppercase()).or_insert_with(|| RowGroup {
+                order: index, bins: Vec::new(), coordinates: CoordinateMean::default(),
+            });
+            group.bins.extend(row.frequency);
+            if let Some(position) = row.coordinates {
+                if position.iter().any(|value| !value.is_finite()) {
+                    return Err(Error::Invalid(format!("{}：测点坐标无效", row.point)));
+                }
+                group.coordinates.push(position);
+            }
+        }
+        if !row_groups.is_empty() {
             groups.sort_by_cached_key(|group| {
-                row_bins.get(&group.label.to_uppercase()).map_or(usize::MAX, |(order, _)| *order)
+                row_groups.get(&group.label.to_uppercase()).map_or(usize::MAX, |rows| rows.order)
             });
         }
         let samples = groups.iter().flat_map(|group| group.components.iter().flatten());
@@ -143,17 +178,23 @@ impl Shape {
         let reference = first.value * first.sign;
         let actual_frequency = preview_bins::grouped_frequency(groups.iter().filter_map(|group| {
             group.components.iter().any(Option::is_some).then(|| {
-                row_bins.get(&group.label.to_uppercase()).into_iter()
-                    .flat_map(|(_, bins)| bins.iter().copied())
+                row_groups.get(&group.label.to_uppercase()).into_iter()
+                    .flat_map(|rows| rows.bins.iter().copied())
             })
         })).unwrap_or_else(|| super::median(&samples.map(|sample| sample.frequency).collect::<Vec<_>>()));
         // Normalize against the first available direction, retaining a negative mapping sign.
-        let entries = groups.iter().flat_map(|group| group.components.iter().enumerate()
-            .map(move |(axis, component)| (group.label, group.coordinates, axis,
-                component.as_ref().map(|sample| sample.value / reference))));
+        let entries = groups.iter().flat_map(|group| {
+            // A mapping row contributes one position even when it has several response axes.
+            let coordinates = row_groups.get(&group.label.to_uppercase())
+                .filter(|rows| rows.coordinates.count > 0)
+                .map_or(group.coordinates.position, |rows| rows.coordinates.position);
+            group.components.iter().enumerate().map(move |(axis, component)| {
+                (group.label, coordinates, axis, component.as_ref().map(|sample| sample.value / reference))
+            })
+        });
         // Keep omitted endpoints addressable by lines without inventing a displacement.
         let entries = entries.chain(geometry.into_iter().map(|(point, coordinates)| (point, coordinates, 0, None)));
-        let shape = Self::from_points(entries, actual_frequency, lines)?;
+        let shape = Self::from_points(entries, actual_frequency, lines, PointPosition::First)?;
         let mut low = [f64::INFINITY; 3];
         let mut high = [f64::NEG_INFINITY; 3];
         let mut max_displacement = 0.0_f64;
@@ -198,7 +239,7 @@ impl Shape {
         let geometry = geometry.into_iter().map(|(point, coordinates, enabled)| {
             (point, coordinates, 0, enabled.then_some(Complex64::default()))
         });
-        Self::from_points(values.chain(geometry), 0., lines)
+        Self::from_points(values.chain(geometry), 0., lines, PointPosition::Mean)
     }
 
     pub fn from_mode(input:&Input,mode:&Mode,lines:&[[String;2]])->Result<Self> {
@@ -221,13 +262,14 @@ impl Shape {
         }
         Self::from_points(measurements.iter().zip(values).map(|(measurement, value)| {
             (measurement.point.as_str(), measurement.coordinates, measurement.axis, *value)
-        }), frequency, lines)
+        }), frequency, lines, PointPosition::First)
     }
     fn from_points<'a>(
         entries: impl IntoIterator<Item = (&'a str, [f64; 3], usize, Option<Complex64>)>,
-        frequency: f64, lines: &[[String; 2]],
+        frequency: f64, lines: &[[String; 2]], position: PointPosition,
     ) -> Result<Self> {
         let mut points:Vec<Point>=vec![];let mut indices=HashMap::new();
+        let mut coordinates_by_point = Vec::new();
         for (label, coordinates, axis, value) in entries {
             let label = label.trim();
             let key=label.to_uppercase();
@@ -239,10 +281,15 @@ impl Shape {
             let index=if let Some(index)=*slot{index}else{
                 let index=points.len();*slot=Some(index);
                 points.push(Point{label:label.into(),coordinates,
-                    displacement:[Complex64::default();3]});index
+                    displacement:[Complex64::default();3]});
+                if matches!(position, PointPosition::Mean) {
+                    coordinates_by_point.push(CoordinateMean::default());
+                }
+                index
             };
-            if points[index].coordinates!=coordinates {
-                return Err(Error::Invalid(format!("测点 {label} 在不同方向的坐标不一致")));
+            if let Some(mean) = coordinates_by_point.get_mut(index) {
+                mean.push(coordinates);
+                points[index].coordinates = mean.position;
             }
             points[index].displacement[axis]=value;
         }
@@ -484,8 +531,8 @@ mod tests {
             result
         };
         let measurements = [
-            sample("A", 0., 0, 10., Complex64::new(2., 1.), None, 1.),
-            sample("a", 0., 0, 10., Complex64::new(3., 2.), Some(0.95), -2.),
+            sample("A", -1., 0, 10., Complex64::new(2., 1.), None, 1.),
+            sample("a", 1., 0, 10., Complex64::new(3., 2.), Some(0.95), -2.),
             sample("B", 2., 1, 10.25, Complex64::new(-2., 3.), Some(0.85), 2.),
             sample("C", 3., 0, 5., Complex64::new(2., 0.), None, 1.),
             sample("D", 4., 0, 11., Complex64::new(4., 0.), None, 1.),
@@ -496,6 +543,7 @@ mod tests {
         assert_eq!(shape.frequency_hz, 10.125);
         assert_eq!(shape.lines, [[0, 1]]);
         assert_eq!(shape.points.len(), 2);
+        assert_eq!(shape.points[0].coordinates, [0.; 3]);
         assert_eq!(shape.points[0].displacement[0], Complex64::new(-1., 0.));
         assert_eq!(shape.points[1].displacement[1], Complex64::new(0., 1.));
         assert_eq!(scale, 0.36);
@@ -507,7 +555,7 @@ mod tests {
     fn skeleton_groups_directions_and_filters_disabled_points_without_frf() {
         let measurements = [
             measurement("测点 A", [0., 0., 0.], 0),
-            measurement("测点 a", [0., 0., 0.], 1),
+            measurement("测点 a", [2., 4., 6.], 1),
             measurement("测点 B", [1., 0., 0.], 0),
             measurement("测点 C", [1., 1., 0.], 0),
         ];
@@ -520,9 +568,23 @@ mod tests {
         assert_eq!(shape.points.iter().map(|point| point.label.as_str()).collect::<Vec<_>>(), ["测点 A", "测点 B"]);
         assert_eq!(shape.lines, [[0, 1]]);
         assert_eq!(shape.frequency_hz, 0.);
-        assert_eq!(shape.positions(1., 10.).unwrap(), [[0., 0., 0.], [1., 0., 0.]]);
+        assert_eq!(shape.positions(1., 10.).unwrap(), [[1., 2., 3.], [1., 0., 0.]]);
         assert!(Shape::from_skeleton(&measurements, &[true; 4], &[["测点 A".into(), "missing".into()]]).is_err());
         assert!(Shape::from_skeleton(&measurements, &[false; 4], &[]).is_err());
+    }
+
+    #[test]
+    fn fitted_shape_keeps_the_first_position_and_all_directions() {
+        let measurements = [
+            measurement("P1", [0., 2., 3.], 0),
+            measurement("P1", [4., 5., 6.], 1),
+        ];
+        let x = Complex64::new(1., 2.);
+        let y = Complex64::new(-3., 4.);
+        let shape = Shape::from_values(&measurements, &[Some(x), Some(y)], 10., &[]).unwrap();
+        assert_eq!(shape.points.len(), 1);
+        assert_eq!(shape.points[0].coordinates, measurements[0].coordinates);
+        assert_eq!(shape.points[0].displacement, [x, y, Complex64::default()]);
     }
 
     #[test]

@@ -756,7 +756,11 @@ impl ModalViewState {
                 let (grid, _) = source.bins();
                 shape::nearest_spectrum_bin(grid, self.target_freq_hz).map(|index| grid[index])
             });
-            shape::PreviewFrequencyRow { point: &row.mapping.point, frequency }
+            shape::PreviewFrequencyRow {
+                point: &row.mapping.point,
+                coordinates: (!row.mapping.file_name.trim().is_empty()).then_some(row.mapping.coordinates),
+                frequency,
+            }
         }).collect::<Vec<_>>();
         let (shape, base_scale) = Shape::from_frequency_rows(
             samples, self.target_freq_hz, geometry, &self.active_lines(), &frequencies,
@@ -860,8 +864,9 @@ impl ModalViewState {
     }
 
     fn build_skeleton(&self, lines: &[[String; 2]]) -> Result<Shape> {
-        let rows = self.rows.iter().map(|row| (row.measurement.point.as_str(), row.measurement.coordinates, row.enabled));
-        Shape::from_skeleton_with_geometry(&[], &[], rows.chain(self.geometry()), lines)
+        let mappings: Vec<_> = self.point_mappings().map(|(row, _)| row).collect();
+        let rows = mappings.iter().map(|row| (row.point.as_str(), row.coordinates, row.enabled));
+        Shape::from_skeleton_with_geometry(&[], &[], rows, lines)
     }
 
     pub fn rebuild_skeleton(&mut self, auto_fill_lines: bool) {
@@ -1004,6 +1009,12 @@ impl ModalViewState {
                 row.order_key()
             }
         }).collect();
+        let points: BTreeSet<_> = mappings.iter().map(|row| row.point.to_uppercase()).collect();
+        let lines = active_lines(&self.line_table.rows, points.iter().map(String::as_str));
+        if mappings.iter().any(|row| row.enabled) {
+            let points_for_shape = mappings.iter().map(|row| (row.point.as_str(), row.coordinates, row.enabled));
+            Shape::from_skeleton_with_geometry(&[], &[], points_for_shape, &lines)?;
+        }
         let (rows, geometry) = self.resolve_mapping(mappings, snapshot)?;
         let previous_driver = self.rows.get(self.driving_index).map(|row| &row.measurement);
         let driving = rows.iter().position(|row| row.enabled
@@ -1011,14 +1022,6 @@ impl ModalViewState {
                 && previous.force_key == row.measurement.force_key && previous.response_key == row.measurement.response_key
                 && previous.axis == row.measurement.axis && previous.point == row.measurement.point))
             .or_else(|| rows.iter().position(|row| row.enabled)).unwrap_or(0);
-        let points: BTreeSet<_> = rows.iter().map(|row| row.measurement.point.to_uppercase())
-            .chain(geometry.iter().map(|point| point.point.to_uppercase())).collect();
-        let lines = active_lines(&self.line_table.rows, points.iter().map(String::as_str));
-        let points_for_shape = rows.iter().map(|row| (row.measurement.point.as_str(), row.measurement.coordinates, row.enabled))
-            .chain(geometry.iter().map(|point| (point.point.as_str(), point.coordinates, point.enabled)));
-        if points_for_shape.clone().any(|(_, _, enabled)| enabled) {
-            Shape::from_skeleton_with_geometry(&[], &[], points_for_shape, &lines)?;
-        }
         self.rows = rows;
         self.geometry_points = geometry;
         self.point_order = point_order;
