@@ -5809,10 +5809,13 @@ pub(crate) mod tests {
         click(&mut app, annotation_point, egui::PointerButton::Primary);
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            run(&mut app, vec![]);
+            let output = run(&mut app, vec![]);
             if let Some(annotation) = app.upper.annotations.first() {
-                assert_eq!(annotation.recording_time,
-                    Some(RecordingTime::Estimated(START_NS + (annotation.x * 1e9).round() as u64)));
+                let expected = RecordingTime::Estimated(START_NS + (annotation.x * 1e9).round() as u64);
+                assert_eq!(annotation.recording_time, Some(expected));
+                let label = expected.label(annotation.x);
+                assert!(output.shapes.iter().any(|shape|
+                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text.ends_with(&label))));
                 break;
             }
             assert!(Instant::now() < deadline, "raw sample annotation was not created");

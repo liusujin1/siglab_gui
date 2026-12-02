@@ -56,7 +56,9 @@ impl RecordingTime {
             if let Some(time) = chrono::DateTime::from_timestamp((ns / 1_000_000_000) as i64,
                 (ns % 1_000_000_000) as u32)
             {
-                return format!("{label} {}\nUTC", time.format("%Y-%m-%d %H:%M:%S%.6f"));
+                let local = time.with_timezone(&chrono::Local);
+                return format!("{label} {}\nUTC{}", local.format("%Y-%m-%d %H:%M:%S%.6f"),
+                    local.format("%:z"));
             }
         }
         let milliseconds = (elapsed.max(0.) * 1000.).round() as u64;
@@ -103,6 +105,7 @@ pub struct RecordingWriter {
     total_frames: u64,
     segment_limit_samples: u64,
     started_ns: u64,
+    first_sample_ns: Option<u64>,
     last_checkpoint: Instant,
     checkpoint_blocked_since: Option<Instant>,
     end: Option<RecordingEnd>,
@@ -156,7 +159,8 @@ impl RecordingWriter {
         let mut writer = Self { directory: directory.into(), session, channels,
             file: None, segments: vec![], active_samples: 0, active_frames: 0, active_bytes: 0, active_started_ns: unix_ns(),
             total_samples: 0, total_frames: 0, segment_limit_samples: limit.min(byte_limit).max(1),
-            started_ns: unix_ns(), last_checkpoint: Instant::now(), checkpoint_blocked_since: None,
+            started_ns: unix_ns(), first_sample_ns: None,
+            last_checkpoint: Instant::now(), checkpoint_blocked_since: None,
             end: None, closed: false, provenance };
         writer.open_segment()?;
         writer.manifest().map_err(|error| writer.manifest_error(error))?;
@@ -273,6 +277,10 @@ impl RecordingWriter {
                     return Err(error);
                 }
             }
+            if self.total_samples == 0 {
+                self.first_sample_ns = exact_time.and_then(|times| times.first()).and_then(Value::as_u64)
+                    .filter(|ns| *ns > 0).or_else(|| (frame.start_unix_ns > 0).then_some(frame.start_unix_ns));
+            }
             self.active_samples += count as u64; self.total_samples += count as u64;
             self.active_frames += 1;
             start += count;
@@ -324,6 +332,9 @@ impl RecordingWriter {
             "daq_provenance": self.provenance,
         });
         let mut payload = payload;
+        if let Some(first_sample_ns) = self.first_sample_ns {
+            payload["first_sample_unix_ns"] = json!(first_sample_ns);
+        }
         if self.is_binary() {
             payload["binary_format"] = json!("python_vna_continuous_binary_float64");
             payload["binary_format_version"] = json!(1);
@@ -498,7 +509,8 @@ impl RecordingReader {
         }
         Ok(Self { session, channels, sample_rate, total_samples: total, segments,
             segment_index: 0, reader: None, remaining: 0, frame_index: 0,position:0,
-            started_ns:document["start_unix_ns"].as_u64().unwrap_or(0),
+            started_ns: document["first_sample_unix_ns"].as_u64().filter(|ns| *ns > 0)
+                .or_else(|| document["start_unix_ns"].as_u64()).unwrap_or(0),
             completed:document["completed"].as_bool().unwrap_or(false),
             manifest:std::fs::canonicalize(manifest)?, sample_origin: 0, manifest_recording: true,
             dasp: None, provenance: recording_provenance(|key| document["daq_provenance"].get(key)) })
@@ -780,6 +792,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn annotation_time_uses_local_wall_clock_and_offset() {
+        use chrono::TimeZone;
+
+        let local = chrono::Local.with_ymd_and_hms(2026, 12, 2, 9, 23, 28).single().unwrap();
+        let ns = local.timestamp_nanos_opt().unwrap() as u64 + 705_136_600;
+        let offset = local.format("%:z");
+        assert_eq!(RecordingTime::Measured(ns).label(0.),
+            format!("记录时间 2026-12-02 09:23:28.705136\nUTC{offset}"));
+        assert_eq!(RecordingTime::Estimated(ns).label(0.),
+            format!("记录时间（估算） 2026-12-02 09:23:28.705136\nUTC{offset}"));
+        assert_eq!(RecordingTime::Elapsed.label(3600.125), "记录时刻 01:00:00.125");
+    }
+
+    #[test]
     fn dasp_recording_checks_shape_codes_and_cancellation_before_advancing() {
         let directory = tempfile::tempdir().unwrap();
         let write_channel = |number: u8, rate: u16, samples: &[i32]| {
@@ -816,25 +842,32 @@ mod tests {
 
     #[test]
     fn binary_recording_rolls_segments_without_losing_samples() {
+        let first_sample_ns = 1_796_174_608_605_136_600_u64;
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("连续记录");
         let mut session = SessionConfig::default(); session.acquisition.sample_rate = 1000.0;
         let mut writer = RecordingWriter::create(&path, session, vec!["ai0".into()], 0.005).unwrap();
         let frame = Frame { sample_rate: 1000.0, channel_names: vec!["ai0".into()],
-            volts: vec![(0..13).map(|v| v as f64).collect()], frame_index: 0, start_unix_ns: 0, metadata: Default::default() };
+            volts: vec![(0..13).map(|v| v as f64).collect()], frame_index: 0,
+            start_unix_ns: first_sample_ns, metadata: Default::default() };
         writer.write(&frame).unwrap(); writer.finish(None).unwrap();
         let manifest: Value = serde_json::from_reader(File::open(path.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(manifest["segments"].as_array().unwrap().len(), 3);
         assert_eq!(manifest["total_samples"], 13);
         assert_eq!(manifest["completed"], true);
+        assert_eq!(manifest["first_sample_unix_ns"], first_sample_ns);
         let dataset = load_recording(&path, None).unwrap();
         assert_eq!(dataset.values, frame.volts);
         let middle=load_recording_range(&path,4,11,&AtomicBool::new(false),&mut|_,_|{}).unwrap();
         assert_eq!(middle.values[0],vec![4.,5.,6.,7.,8.,9.,10.]);
         assert_eq!(middle.metadata["recording_sample_start"],4);
+        assert_eq!(sample_recording_time(&middle.metadata, middle.sample_rate, 1),
+            Some(RecordingTime::Estimated(first_sample_ns + 5_000_000)));
         let mut reader=RecordingReader::open(&path).unwrap();
         reader.seek_sample(9).unwrap();
-        assert_eq!(reader.read(2).unwrap().unwrap().volts[0],vec![9.,10.]);
+        let packet = reader.read(2).unwrap().unwrap();
+        assert_eq!(packet.volts[0], vec![9.,10.]);
+        assert_eq!(packet.start_unix_ns, first_sample_ns + 9_000_000);
         let cancelled = AtomicBool::new(true);
         assert!(reader.seek_sample_cancellable(1, &cancelled).is_err());
         assert_eq!(reader.read(2).unwrap().unwrap().volts[0],vec![11.,12.]);
@@ -858,6 +891,15 @@ mod tests {
         assert!(load_recording_range(&path, 4, 11, &cancel, &mut |_, _| {
             cancel.store(true, Ordering::Relaxed);
         }).is_err());
+
+        let mut legacy_manifest = manifest;
+        legacy_manifest.as_object_mut().unwrap().remove("first_sample_unix_ns");
+        legacy_manifest["start_unix_ns"] = json!(first_sample_ns + 100_000_000);
+        std::fs::write(path.join("manifest.json"), serde_json::to_vec(&legacy_manifest).unwrap()).unwrap();
+        let legacy = load_recording(&path, None).unwrap();
+        assert_eq!(legacy.values, frame.volts);
+        assert_eq!(sample_recording_time(&legacy.metadata, legacy.sample_rate, 12),
+            Some(RecordingTime::Estimated(first_sample_ns + 112_000_000)));
     }
 
     #[cfg(windows)]
@@ -1025,6 +1067,7 @@ mod tests {
         writer.finish(None).unwrap();
         let manifest: Value = serde_json::from_reader(File::open(path.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(manifest["storage_format"], "text");
+        assert_eq!(manifest["first_sample_unix_ns"], timestamps[0]);
         assert!(manifest.get("binary_format").is_none());
         assert_eq!(manifest["segments"].as_array().unwrap().len(), 3);
         assert_eq!(manifest["segments"][2]["segment_start_sample"], 6);

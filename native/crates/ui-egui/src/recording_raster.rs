@@ -572,7 +572,8 @@ pub(crate) mod tests {
                 "format": "python_vna_continuous_manifest", "format_version": 1,
                 "storage_format": "binary", "sample_rate": RATE, "session": session,
                 "channel_names": fixture.channels, "total_samples": offset,
-                "segments": segments, "completed": true, "start_unix_ns": START_NS,
+                "segments": segments, "completed": true,
+                "start_unix_ns": START_NS + 500_000_000, "first_sample_unix_ns": START_NS,
             });
             fs::write(fixture.dir.join("manifest.json"), manifest.to_string()).unwrap();
             fixture
