@@ -6,6 +6,23 @@ use vna_core::{Dataset, Error, Frame, RecordingFormat, Result, SessionConfig};
 
 const MAX_SEGMENT_BYTES: u64 = 1_500_000_000;
 const MANIFEST_INTERVAL: Duration = Duration::from_millis(250);
+const MANIFEST_LOCK_GRACE: Duration = Duration::from_secs(5);
+const MANIFEST_FINISH_GRACE: Duration = Duration::from_millis(750);
+
+fn manifest_busy(error: &Error) -> bool {
+    #[cfg(windows)]
+    if let Error::Io(error) = error {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+        return error.raw_os_error().is_some_and(|code| matches!(code as u32,
+            ERROR_ACCESS_DENIED | ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION));
+    }
+    let _ = error;
+    false
+}
+
+fn file_error(operation: &str, path: &Path, error: impl std::fmt::Display) -> Error {
+    Error::Invalid(format!("连续记录{operation}失败（{}）：{error}", path.display()))
+}
 
 pub(crate) fn recording_provenance<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> BTreeMap<String, Value> {
     let mut keys = vec!["dc_removal", "dc_removed", "preview_dc_removed", "stored_data", "startup_zero_prefix", "startup_settle"];
@@ -87,6 +104,7 @@ pub struct RecordingWriter {
     segment_limit_samples: u64,
     started_ns: u64,
     last_checkpoint: Instant,
+    checkpoint_blocked_since: Option<Instant>,
     end: Option<RecordingEnd>,
     closed: bool,
     provenance: BTreeMap<String, Value>,
@@ -138,9 +156,10 @@ impl RecordingWriter {
         let mut writer = Self { directory: directory.into(), session, channels,
             file: None, segments: vec![], active_samples: 0, active_frames: 0, active_bytes: 0, active_started_ns: unix_ns(),
             total_samples: 0, total_frames: 0, segment_limit_samples: limit.min(byte_limit).max(1),
-            started_ns: unix_ns(), last_checkpoint: Instant::now(), end: None, closed: false, provenance };
+            started_ns: unix_ns(), last_checkpoint: Instant::now(), checkpoint_blocked_since: None,
+            end: None, closed: false, provenance };
         writer.open_segment()?;
-        writer.manifest()?;
+        writer.manifest().map_err(|error| writer.manifest_error(error))?;
         Ok(writer)
     }
     fn is_binary(&self) -> bool { self.session.acquisition.recording.format == RecordingFormat::Binary }
@@ -150,8 +169,10 @@ impl RecordingWriter {
     }
     fn open_segment(&mut self) -> Result<()> {
         self.active_samples = 0; self.active_frames = 0; self.active_bytes = 0; self.active_started_ns = unix_ns();
+        let path = self.directory.join(self.active_name());
         let mut file = BufWriter::with_capacity(1024 * 1024,
-            OpenOptions::new().create_new(true).write(true).open(self.directory.join(self.active_name()))?);
+            OpenOptions::new().create_new(true).write(true).open(&path)
+                .map_err(|error| file_error("创建分段", &path, error))?);
         if !self.is_binary() {
             let columns: Vec<_> = ["time_s", "unix_ns", "frame_index", "sample_index"].into_iter()
                 .chain(self.channels.iter().map(String::as_str)).collect();
@@ -164,18 +185,20 @@ impl RecordingWriter {
                 "daq_provenance": self.provenance,
             });
             let text = format!("# Python VNA continuous DAT\n# header_json={header}\n{}\n", columns.join("\t"));
-            file.write_all(text.as_bytes())?;
+            file.write_all(text.as_bytes()).map_err(|error| file_error("写入分段文件头", &path, error))?;
             self.active_bytes = text.len() as u64;
         }
         self.file = Some(file);
         Ok(())
     }
     fn close_segment(&mut self) -> Result<()> {
+        let name = self.active_name();
         if let Some(file) = self.file.as_mut() {
-            file.flush()?; file.get_ref().sync_all()?;
+            file.flush().and_then(|()| file.get_ref().sync_all())
+                .map_err(|error| file_error("保存分段", &self.directory.join(&name), error))?;
             drop(self.file.take());
             self.segments.push(json!({
-                "index": self.segments.len() + 1, "path": self.active_name(), "raw_path": self.active_name(),
+                "index": self.segments.len() + 1, "path": name, "raw_path": name,
                 "start_unix_ns": self.active_started_ns, "frames": self.active_frames,
                 "samples": self.active_samples, "bytes": self.active_bytes,
                 "raw_bytes": self.active_bytes, "segment_start_sample": self.total_samples - self.active_samples,
@@ -186,9 +209,18 @@ impl RecordingWriter {
         Ok(())
     }
     pub fn write(&mut self, frame: &Frame) -> Result<()> {
+        if self.end.is_some() {
+            return Err(Error::Invalid("连续记录已结束，无法继续写入".into()));
+        }
         let n = frame.validate()?;
-        if self.end.is_some() || frame.channel_names != self.channels || frame.sample_rate != self.session.acquisition.sample_rate {
-            return Err(Error::Invalid("Recording channel/rate mismatch or closed writer".into()));
+        if frame.channel_names != self.channels {
+            return Err(Error::Invalid(format!("连续记录的通道名称或顺序发生变化：预期 {:?}，收到 {:?}",
+                self.channels, frame.channel_names)));
+        }
+        let rate = self.session.acquisition.sample_rate;
+        if frame.sample_rate != rate {
+            return Err(Error::Invalid(format!("连续记录的采样率发生变化：预期 {rate} Hz，收到 {} Hz",
+                frame.sample_rate)));
         }
         let mut start = 0;
         let binary = self.is_binary();
@@ -234,10 +266,11 @@ impl RecordingWriter {
                     let (mut handle, _) = self.file.take().unwrap().into_parts();
                     let recovered = handle.set_len(initial_bytes).and_then(|()| handle.seek(SeekFrom::Start(initial_bytes)));
                     self.file = Some(BufWriter::with_capacity(1024 * 1024, handle));
+                    let error = file_error("写入分段", &self.directory.join(self.active_name()), error);
                     if let Err(recovery) = recovered {
-                        return Err(Error::Invalid(format!("记录写入失败：{error}。无法截断未完成数据：{recovery}")));
+                        return Err(Error::Invalid(format!("{error}。无法截断未完成数据：{recovery}")));
                     }
-                    return Err(error.into());
+                    return Err(error);
                 }
             }
             self.active_samples += count as u64; self.total_samples += count as u64;
@@ -248,11 +281,28 @@ impl RecordingWriter {
         // Readers see only samples already flushed to disk.
         if self.total_frames == 1 || self.segments.len() != segment_count
             || self.last_checkpoint.elapsed() >= MANIFEST_INTERVAL {
-            self.manifest()?;
+            self.checkpoint()?;
         }
         Ok(())
     }
-    fn manifest(&mut self) -> Result<()> {
+    fn manifest_error(&self, error: Error) -> Error {
+        file_error("更新清单", &self.directory.join("manifest.json"), error)
+    }
+    fn checkpoint(&mut self) -> Result<()> {
+        self.last_checkpoint = Instant::now();
+        match self.manifest() {
+            Ok(()) => self.checkpoint_blocked_since = None,
+            Err(error) if manifest_busy(&error) => {
+                // Leave the previous manifest readable. Retry on a later packet without blocking capture.
+                if self.checkpoint_blocked_since.get_or_insert_with(Instant::now).elapsed() >= MANIFEST_LOCK_GRACE {
+                    return Err(self.manifest_error(error));
+                }
+            }
+            Err(error) => return Err(self.manifest_error(error)),
+        }
+        Ok(())
+    }
+    fn manifest(&self) -> Result<()> {
         let active = self.file.as_ref().map(|_| json!({
             "index": self.segments.len() + 1, "path": self.active_name(),
             "start_unix_ns": self.active_started_ns, "frames": self.active_frames,
@@ -282,15 +332,22 @@ impl RecordingWriter {
         }
         atomic_write(&self.directory.join("manifest.json"), |file| {
             serde_json::to_writer_pretty(file, &payload)?; Ok(())
-        })?;
-        self.last_checkpoint = Instant::now();
-        Ok(())
+        })
     }
     pub fn finish(&mut self, error: Option<&str>) -> Result<()> {
         if self.closed { return Ok(()); }
         self.end.get_or_insert_with(|| RecordingEnd { unix_ns: unix_ns(), error: error.map(str::to_owned) });
         self.close_segment()?;
-        self.manifest()?;
+        let deadline = Instant::now() + MANIFEST_FINISH_GRACE;
+        loop {
+            match self.manifest() {
+                Ok(()) => break,
+                Err(error) if manifest_busy(&error) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => return Err(self.manifest_error(error)),
+            }
+        }
         self.closed = true;
         Ok(())
     }
@@ -805,6 +862,54 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn locked_recording_manifest_does_not_interrupt_writes_across_a_rollover() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("recording");
+        let mut session = SessionConfig::default();
+        session.acquisition.sample_rate = 1000.;
+        let mut writer = RecordingWriter::create(&path, session, vec!["ai0".into()], 0.005).unwrap();
+        let frame = |index, values| Frame { sample_rate: 1000., channel_names: vec!["ai0".into()],
+            volts: vec![values], frame_index: index, start_unix_ns: 0, metadata: Default::default() };
+        writer.write(&frame(0, vec![1., 2., 3.])).unwrap();
+        let manifest_path = path.join("manifest.json");
+        let lock = || OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&manifest_path).unwrap();
+        let locked = lock();
+        let error = writer.manifest().unwrap_err();
+        assert!(manifest_busy(&error), "{error}");
+        println!("Windows manifest replacement with a non-delete-sharing handle: {error}");
+
+        writer.write(&frame(1, vec![4., 5., 6.])).unwrap();
+        assert_eq!(writer.total_samples(), 6);
+        assert!(writer.checkpoint_blocked_since.is_some());
+        assert_eq!(RecordingReader::open(&path).unwrap().total_samples, 3);
+        drop(locked);
+
+        writer.last_checkpoint = Instant::now() - MANIFEST_INTERVAL;
+        writer.write(&frame(2, vec![7., 8.])).unwrap();
+        assert!(writer.checkpoint_blocked_since.is_none());
+        assert_eq!(RecordingReader::open(&path).unwrap().total_samples, 8);
+
+        let locked = lock();
+        let unlock = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(locked);
+        });
+        writer.finish(None).unwrap();
+        unlock.join().unwrap();
+        let manifest: Value = serde_json::from_reader(File::open(manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest["completed"], true);
+        assert_eq!(manifest["total_samples"], 8);
+        assert_eq!(manifest["segments"][0]["samples"], 5);
+        assert_eq!(manifest["segments"][1]["samples"], 3);
+        assert_eq!(load_recording(&path, None).unwrap().values[0], [1., 2., 3., 4., 5., 6., 7., 8.]);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn recording_finish_retries_after_a_locked_manifest() {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
@@ -821,7 +926,8 @@ mod tests {
         let locked = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .open(&manifest_path).unwrap();
 
-        assert!(writer.finish(None).is_err());
+        let error = writer.finish(None).unwrap_err().to_string();
+        assert!(error.contains("更新清单失败") && error.contains("manifest.json"), "{error}");
         assert!(writer.write(&frame).is_err());
         drop(locked);
         writer.finish(Some("retry after write failure")).unwrap();

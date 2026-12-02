@@ -743,6 +743,7 @@ struct Processing {
     quality: vna_core::quality::Statistics,
     dc_stream: Option<vna_core::dc_stream::DcStream>,
     average_complete: bool,
+    finished: bool,
 }
 impl Processing {
     fn new(session: SessionConfig, mode: Mode, directory: Option<PathBuf>, backend: String) -> Result<Self> {
@@ -755,7 +756,7 @@ impl Processing {
             processor: vna_core::impact::AcquisitionProcessor::new(session.clone(), mode == Mode::Average)?,
             trigger,
             quality: vna_core::quality::Statistics::new(backend, &session.ai_channels),
-            ring: vec![VecDeque::new(); enabled.len()], session, mode, average_complete: false,
+            ring: vec![VecDeque::new(); enabled.len()], session, mode, average_complete: false, finished: false,
             recorder: None, record_directory: directory, started: Instant::now(), samples: 0, dc_stream: None,
         })
     }
@@ -788,11 +789,12 @@ impl Processing {
     }
     fn consume(&mut self, mut frame: Frame, state: &Arc<Mutex<Snapshot>>,
         baselines: &mut vna_core::dc_baselines::Memory, rolling_preview: bool) -> Result<bool> {
-        if self.average_complete { return Ok(false); }
+        if self.average_complete || self.finished { return Ok(false); }
         let started = Instant::now();
         frame.validate()?;
         if frame.sample_rate != self.session.acquisition.sample_rate {
-            return Err(Error::Invalid("Device sample rate changed during acquisition".into()));
+            return Err(Error::Invalid(format!("采集帧采样率不一致：预期 {} Hz，收到 {} Hz",
+                self.session.acquisition.sample_rate, frame.sample_rate)));
         }
         if frame.volts.len() != self.ring.len() { return Err(Error::Invalid("Device channel count changed".into())); }
         let usb = self.quality.backend() == "usb";
@@ -921,6 +923,8 @@ impl Processing {
         }
     }
     fn finish(&mut self, error: Option<&str>) -> Result<()> {
+        // A failed run can still receive queued frames while the host stops.
+        self.finished = true;
         if let Some(recorder) = &mut self.recorder { recorder.finish(error)?; }
         Ok(())
     }
@@ -2431,7 +2435,9 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                                 view.busy = true;
                             });
                             if let Some(value) = &mut processing { value.finish(None)?; }
-                            update(&state, |view| view.status = "已停止".into());
+                            update(&state, |view| {
+                                if view.error.is_none() { view.status = "已停止".into(); }
+                            });
                         }
                         HostMessage::Event(Event::Closed) => { remove = true; }
                         HostMessage::Event(Event::Error { message, device_state_uncertain }) => {
@@ -4343,8 +4349,46 @@ mod host_import_tests {
 }
 
 #[cfg(test)]
-mod preview_refresh_tests {
+mod acquisition_processing_tests {
     use super::*;
+
+    #[test]
+    fn failed_recording_ignores_queued_frames_and_keeps_its_original_error() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("recording");
+        let mut session = SessionConfig::default();
+        session.ai_channels.truncate(1);
+        session.acquisition.frame_size = 16;
+        let mut processing = Processing::new(session.clone(), Mode::Record, Some(path.clone()), "simulated".into()).unwrap();
+        let state = Arc::new(Mutex::new(Snapshot::default()));
+        let mut baselines = vna_core::dc_baselines::Memory::default();
+        let frame = |index, name: &str| Frame {
+            sample_rate: session.acquisition.sample_rate,
+            channel_names: vec![name.into()],
+            volts: vec![vec![index as f64; 16]],
+            frame_index: index,
+            start_unix_ns: 0,
+            metadata: Default::default(),
+        };
+        processing.consume(frame(1, "ai0"), &state, &mut baselines, false).unwrap();
+        let error = processing.consume(frame(2, "ai1"), &state, &mut baselines, false)
+            .unwrap_err().to_string();
+        assert!(error.contains("通道名称或顺序") && error.contains("ai0") && error.contains("ai1"));
+        processing.finish(Some(&error)).unwrap();
+        let revision = state.lock().unwrap().revision;
+
+        assert!(!processing.consume(frame(3, "ai0"), &state, &mut baselines, false).unwrap());
+        processing.finish(None).unwrap();
+        assert_eq!(state.lock().unwrap().revision, revision);
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(path.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["error"], error);
+        assert_eq!(manifest["completed"], false);
+        assert_eq!(manifest["total_samples"], 16);
+        let mut reader = vna_formats::recording::RecordingReader::open(&path).unwrap();
+        assert_eq!(reader.read(32).unwrap().unwrap().volts, vec![vec![1.; 16]]);
+        assert!(reader.read(32).unwrap().is_none());
+    }
 
     #[test]
     fn preview_refresh_keeps_complete_frames_by_default_and_can_roll_between_them() {
