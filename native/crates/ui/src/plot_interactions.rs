@@ -103,7 +103,7 @@ fn store_presentation(presentation: &mut Presentation, source: &str, entry: Curv
     if entry == CurvePresentation::default() {
         presentation.remove(source);
     } else if source.trim().is_empty() || source.len() > 2048
-        || (!presentation.contains_key(source) && presentation.len() >= 1024) {
+        || (!presentation.contains_key(source) && presentation.len() >= vna_core::workspace::MAX_WORKSPACE_CURVES) {
         return Err(Error::Invalid("图窗曲线编辑已达上限".into()));
     } else {
         presentation.insert(source.to_owned(), entry);

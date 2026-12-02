@@ -1903,7 +1903,7 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                         });
                     }
                     Request::PreviewWorkspaceResult { expected, ids, options } => {
-                        if host.is_some() || offline.is_some() || ids.len() > 1024 { return Ok(()); }
+                        if host.is_some() || offline.is_some() || ids.len() > vna_core::workspace::MAX_WORKSPACE_CURVES { return Ok(()); }
                         let snapshot = state.lock().unwrap_or_else(|error| error.into_inner());
                         if !Arc::ptr_eq(&snapshot.workspace, &expected) { return Ok(()); }
                         let bases = snapshot.derivation_psd.clone();

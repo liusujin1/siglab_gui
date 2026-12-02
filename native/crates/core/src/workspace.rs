@@ -17,7 +17,8 @@ pub mod power_operation;
 
 const RESULT_PSD_CONTROL: &str = "result_psd_control_points";
 const RESULT_PSD_LABEL: &str = "result_psd_profile_label";
-const MAX_WORKSPACE_CURVES: usize = 1024;
+// Allow 128 imported sources with up to 256 curves each within the point budget.
+pub const MAX_WORKSPACE_CURVES: usize = 32_768;
 const MAX_WORKSPACE_POINTS: usize = 32_000_000;
 
 #[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
@@ -469,7 +470,9 @@ impl Workspace{
     fn prepare_curves(&self, curves: Vec<WorkspaceCurve>) -> Result<(Document, Vec<u64>)> {
         if curves.is_empty(){return Err(Error::Invalid("没有待导入曲线".into()));}
         if self.document.curves.len().saturating_add(curves.len()) > MAX_WORKSPACE_CURVES {
-            return Err(Error::Invalid("工作区最多保存 1024 条曲线，请关闭不使用的数据源".into()));
+            return Err(Error::Invalid(format!(
+                "工作区最多保存 {MAX_WORKSPACE_CURVES} 条曲线，请关闭不使用的数据源"
+            )));
         }
         if Self::values(&self.document).saturating_add(curves.iter().map(WorkspaceCurve::retained_points).sum::<usize>())
             > MAX_WORKSPACE_POINTS

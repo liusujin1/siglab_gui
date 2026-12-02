@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize, ser::SerializeStruct};
 use std::{collections::{BTreeMap, HashSet}, fs::File, io::{BufReader, Read, Write}, path::{Path, PathBuf},
     sync::{Arc, atomic::{AtomicBool, Ordering}}};
 use vna_core::{analysis::AnalysisOptions, coupling::{Evaluation, Model}, logs, traces::{TraceKind, ValueMode},
-    workspace, Dataset, Error, Result, SessionConfig};
+    workspace::{self, MAX_WORKSPACE_CURVES}, Dataset, Error, Result, SessionConfig};
 
 const MAX_EXPANDED: u64 = 2 * 1024 * 1024 * 1024;
 const ENTRY: &str = "project.json";
@@ -39,7 +39,7 @@ impl ProjectImport {
         if table.headers.is_empty() || table.headers.len() > 4096
             || table.rows.len().checked_mul(table.headers.len()).map_or(true, |n| n > 8_000_000)
             || table.rows.iter().any(|row| row.len() != table.headers.len())
-            || source.curves.len() > 1024 {
+            || source.curves.len() > MAX_WORKSPACE_CURVES {
             return Err(Error::Invalid("Invalid project source table".into()));
         }
         for row in &table.rows {
@@ -437,7 +437,7 @@ impl Display {
                 step.grid.validate()?;
                 if step.curve_keys.as_ref().is_some_and(|keys| {
                     keys.is_empty() || keys.iter().any(|key| !valid_curve_key(key))
-                }) || step.psd_labels.len() > 1024 || step.psd_labels.iter().any(|(key, label)| {
+                }) || step.psd_labels.len() > MAX_WORKSPACE_CURVES || step.psd_labels.iter().any(|(key, label)| {
                     !valid_curve_key(key) || !step.applies_to(key) || label.trim().is_empty() || label.len() > 4096
                 }) {
                     return Err(Error::Invalid("工程中的插值曲线标识无效".into()));
@@ -451,17 +451,17 @@ impl Display {
                             || v.abs() > ANNOTATION_OFFSET_LIMIT))) {
                 return Err(Error::Invalid("Invalid project cursor/annotation".into()));
             }
-            if view.removed_curves.len() > 1024 || view.removed_curves.iter().any(|key| !valid_curve_key(key)) {
+            if view.removed_curves.len() > MAX_WORKSPACE_CURVES || view.removed_curves.iter().any(|key| !valid_curve_key(key)) {
                 return Err(Error::Invalid("工程中的已删除图窗曲线标识无效".into()));
             }
-            if view.curve_styles.len() > 1024 || view.curve_styles.iter().any(|(name, style)| {
+            if view.curve_styles.len() > MAX_WORKSPACE_CURVES || view.curve_styles.iter().any(|(name, style)| {
                 name.trim().is_empty() || name.len() > 2048 || style.palette_index >= 8 || !(1..=4).contains(&style.width)
                     || style.width_hundredths.is_some_and(|value| !(50..=500).contains(&value))
             }) {
                 return Err(Error::Invalid("工程中含有无效的曲线样式".into()));
             }
             let mut labels = std::collections::BTreeSet::new();
-            if view.curve_presentation.len() > 1024 || view.curve_presentation.iter().any(|(name, curve)| {
+            if view.curve_presentation.len() > MAX_WORKSPACE_CURVES || view.curve_presentation.iter().any(|(name, curve)| {
                 name.trim().is_empty() || name.len() > 2048
                     || curve.label.as_ref().is_some_and(|label| !valid_curve_label(label) || !labels.insert(label))
             }) {
@@ -761,8 +761,11 @@ impl Document {
         self.display.validate()?;
         let curve_ids: HashSet<_> = self.workspace.curves.iter().map(|c| c.id).collect();
         let check_curves = |ids: &[u64]| -> Result<()> {
+            if ids.len() > curve_ids.len() {
+                return Err(Error::Invalid("Project references a missing/duplicate curve".into()));
+            }
             let distinct: HashSet<_> = ids.iter().collect();
-            if ids.len() > 1024 || distinct.len() != ids.len() || ids.iter().any(|id| !curve_ids.contains(id)) {
+            if distinct.len() != ids.len() || ids.iter().any(|id| !curve_ids.contains(id)) {
                 return Err(Error::Invalid("Project references a missing/duplicate curve".into()));
             }
             Ok(())
@@ -824,7 +827,7 @@ impl Document {
             check_curves(&entry.attached_lower)?;
             check_curves(&entry.vna_curves)?;
             check_curves(&entry.archived_spectra)?;
-            if entry.source_curve_ids.len() > 1024
+            if entry.source_curve_ids.len() > MAX_WORKSPACE_CURVES
                 || entry.source_curve_ids.iter().collect::<HashSet<_>>().len() != entry.source_curve_ids.len()
                 || entry.source_curve_ids.iter().any(|&id| id == 0 || id >= self.workspace.next_id) {
                 return Err(Error::Invalid("工程中的原始曲线标识无效".into()));

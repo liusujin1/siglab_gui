@@ -2283,7 +2283,7 @@ unsafe fn plot_menu(app:&mut App,position:LPARAM)->Result<()>{
             if let Some((name, color, _)) = curves.get(index) {
                 let styles = &mut app.views[slot].curve_styles;
                 if choice % STYLE_STRIDE == 15 { styles.remove(name); }
-                else if styles.contains_key(name) || styles.len() < 1024 {
+                else if styles.contains_key(name) || styles.len() < vna_core::workspace::MAX_WORKSPACE_CURVES {
                     let style = styles.entry(name.clone()).or_insert_with(|| default_curve_style(*color, index >= primary_count));
                     match choice % STYLE_STRIDE {
                         i @ 0..=7 => style.palette_index = i as u8,

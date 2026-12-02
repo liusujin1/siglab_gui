@@ -1522,18 +1522,22 @@ fn data_folder_loads_measurements_and_grouped_dasp_with_report_and_releases_sour
 
 #[test]
 fn analysis_source_deletion_and_clear_all_free_curve_capacity_for_reimport() {
+    use vna_formats::project::{CurveStyle, Display};
+
+    const FILES: usize = 20;
+    const CURVES_PER_FILE: usize = 64;
+    const CURVES: usize = FILES * CURVES_PER_FILE;
     let folder = tempfile::tempdir().unwrap();
-    let paths: Vec<_> = (0..16).map(|file| {
+    let paths: Vec<_> = (0..FILES).map(|file| {
         let path = folder.path().join(format!("spectrum-{file}.csv"));
-        let columns = if file == 15 { 63 } else { 64 };
         let mut text = String::from("# plot_kind=psd\nfrequency_hz");
-        for column in 0..columns {
+        for column in 0..CURVES_PER_FILE {
             text.push_str(&format!(",PSD_{column}[V²/Hz]"));
         }
         for frequency in 1..=3 {
             text.push_str(&format!("\n{frequency}"));
-            for column in 0..columns {
-                text.push_str(&format!(",{}", frequency + column));
+            for column in 0..CURVES_PER_FILE {
+                text.push_str(&format!(",{}", frequency + column + file));
             }
         }
         std::fs::write(&path, text).unwrap();
@@ -1555,24 +1559,42 @@ fn analysis_source_deletion_and_clear_all_free_curve_capacity_for_reimport() {
         })));
         let independent_id = added.workspace.curves[0].id;
         let load = |paths| if host { Request::LoadHostFiles { paths } } else { Request::LoadMany { paths } };
-        let full = request(load(paths.clone()));
-        assert_eq!(full.tables.len(), 16, "host={host}: {} {:?}\n{}", full.status, full.error,
+        let initial = request(load(paths[..16].to_vec()));
+        assert_eq!(initial.workspace.curves.len(), 1 + 16 * CURVES_PER_FILE);
+        let full = request(load(paths[16..].to_vec()));
+        assert_eq!(full.tables.len(), FILES, "host={host}: {} {:?}\n{}", full.status, full.error,
             full.load_report.as_ref().unwrap().detail_text());
-        assert_eq!(full.workspace.curves.len(), 1024);
-        let failed = request(load(vec![paths[0].clone()]));
-        let report = failed.load_report.as_ref().unwrap();
-        assert!(report.outcomes[0].result.as_ref().unwrap_err().contains("1024"));
-        assert_eq!(failed.workspace.curves.len(), 1024);
+        assert_eq!(full.workspace.curves.len(), 1 + CURVES);
+        let ids: Vec<_> = full.workspace.curves.iter().filter(|curve| curve.id != independent_id)
+            .map(|curve| curve.id).collect();
+        let plotted = request(Request::Workspace(WorkspaceRequest::Plot { ids: ids.clone(), slot: PlotSlot::Lower }));
+        assert_eq!(plotted.workspace_lower, ids);
 
-        let first = vec![full.tables[0].id];
+        let mut display = Display::default();
+        let style = CurveStyle {
+            palette_index: 0, width: 1, pattern: Default::default(), color_rgba: None, width_hundredths: None,
+        };
+        display.views[1].curve_styles.extend(ids.iter().map(|id| (format!("ws#{id}"), style)));
+        let project = folder.path().join(format!("spectra-{host}.vnaproject"));
+        let saved = request(Request::SaveProject { path: project.clone(), display, modal_draft: None });
+        assert!(saved.error.is_none(), "{:?}", saved.error);
+        let restored = request(Request::Load { path: project });
+        assert!(restored.error.is_none(), "{:?}", restored.error);
+        assert_eq!(restored.workspace_lower, ids);
+        assert_eq!(restored.project_display.as_ref().unwrap().views[1].curve_styles.len(), CURVES);
+        assert_eq!(restored.workspace.curves.len(), 1 + CURVES);
+        assert!(restored.workspace.curves.iter().zip(&full.workspace.curves)
+            .all(|(restored, original)| restored.id == original.id && restored.data == original.data));
+
+        let first = vec![restored.tables[0].id];
         let removed = request(if host {
             Request::CloseHostFiles { tables: first, datasets: vec![], clear_plot: false }
         } else {
             Request::DeleteAnalysisSources { datasets: vec![], tables: first }
         });
-        assert_eq!(removed.workspace.curves.len(), 960);
-        assert_eq!(removed.tables.len(), 15);
-        assert_eq!(request(load(vec![paths[0].clone()])).workspace.curves.len(), 1024);
+        assert_eq!(removed.workspace.curves.len(), 1 + CURVES - CURVES_PER_FILE);
+        assert_eq!(removed.tables.len(), FILES - 1);
+        assert_eq!(request(load(vec![paths[0].clone()])).workspace.curves.len(), 1 + CURVES);
 
         let cleared = request(if host {
             Request::CloseHostFiles {
@@ -1591,8 +1613,8 @@ fn analysis_source_deletion_and_clear_all_free_curve_capacity_for_reimport() {
         }
 
         let reloaded = request(load(paths.clone()));
-        assert_eq!(reloaded.tables.len(), 16);
-        assert_eq!(reloaded.workspace.curves.len(), 1024);
+        assert_eq!(reloaded.tables.len(), FILES);
+        assert_eq!(reloaded.workspace.curves.len(), 1 + CURVES);
     }
 }
 

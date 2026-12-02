@@ -51,7 +51,7 @@ use vna_core::{
     resample::{self, InterpolationDefaults, PlotGrid, PlotInterpolation},
     traces::{self, PowerDisplay, TraceKind, ValueMode, XAxisUnit},
     vc,
-    workspace::{CurveData, PsdResult, WorkspaceCurve},
+    workspace::{CurveData, PsdResult, WorkspaceCurve, MAX_WORKSPACE_CURVES},
 };
 use vna_formats::project::{AnalysisChannelKey, Annotation, LegendSize, PlotAppearance, PlotLabels, PlotView};
 use vna_ui::{
@@ -1318,7 +1318,7 @@ impl PlotPanelState {
     }
 
     fn remove_curve(&mut self, curve: &DisplaySeries, series: &[DisplaySeries]) {
-        if curve.is_reference || self.removed_curves.len() >= 1024 {
+        if curve.is_reference || self.removed_curves.len() >= MAX_WORKSPACE_CURVES {
             return;
         }
         self.removed_curves.insert(curve.key.clone());
@@ -6711,7 +6711,7 @@ fn render_original_plot_menu(
             Command::Legend => open_legend_manager(ui, panel, panel.context_curve(series)),
             Command::Delete => {
                 let selected = panel.context_curve(series).filter(|curve| !curve.is_reference);
-                let clicked = ui.add_enabled(selected.is_some() && panel.removed_curves.len() < 1024,
+                let clicked = ui.add_enabled(selected.is_some() && panel.removed_curves.len() < MAX_WORKSPACE_CURVES,
                     egui::Button::new(label)).clicked();
                 if let Some(curve) = selected.filter(|_| clicked) {
                     panel.remove_curve(curve, series);
@@ -6778,7 +6778,7 @@ fn curve_commands(ui: &mut egui::Ui, panel: &mut PlotPanelState, series: &[Displ
         }
         ui.close_menu();
     }
-    if panel.allow_curve_removal && ui.add_enabled(selected.is_some() && panel.removed_curves.len() < 1024,
+    if panel.allow_curve_removal && ui.add_enabled(selected.is_some() && panel.removed_curves.len() < MAX_WORKSPACE_CURVES,
         egui::Button::new("删除当前曲线")).clicked() {
         if let Some(curve) = selected {
             panel.remove_curve(curve, series);
@@ -12286,6 +12286,7 @@ pub(crate) mod tests {
 
     #[test]
     fn many_curves_have_distinct_colors_and_bounded_floating_legend() {
+        const CURVE_COUNT: usize = 1280;
         for dark in [false, true] {
             let colors: std::collections::HashSet<Color32> = (0..24)
                 .map(|index| theme::trace_color(index, dark))
@@ -12295,7 +12296,7 @@ pub(crate) mod tests {
 
         let mut ws = vna_core::workspace::Workspace::default();
         let x: Vec<f64> = (1..=32).map(|i| i as f64).collect();
-        let curves: Vec<_> = (0..24).map(|idx| vna_core::workspace::WorkspaceCurve {
+        let curves: Vec<_> = (0..CURVE_COUNT).map(|idx| vna_core::workspace::WorkspaceCurve {
             id: 0,
             name: format!("VeryLongSensorChannelName_Condition_{idx:02}"),
             trace: TraceKind::Psd,
@@ -12328,8 +12329,9 @@ pub(crate) mod tests {
             });
         }
         let series = panel.series(&snapshot, PlotSlot::Lower, &[], false);
+        assert_eq!(series.0.len(), CURVE_COUNT);
         let distinct_series_colors: std::collections::HashSet<Color32> =
-            series.0.iter().map(|c| c.color).collect();
+            series.0.iter().take(24).map(|c| c.color).collect();
         assert_eq!(distinct_series_colors.len(), 24, "all 24 plotted series must have unique colors");
         let legend = panel.painted_legend.expect("floating legend should be painted");
         let (plot_frame, _) = panel.painted_plot.expect("plot frame should be recorded");
