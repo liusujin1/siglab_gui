@@ -5862,8 +5862,14 @@ fn render_plot_with_collapse(
             }
         }
         let y_title_rect = numeric_axis.map(|axis| axis.finish(ui, *response.transform.frame(), p.axis));
+        let grid_palette = if panel.trace == TraceKind::Psd && chrome.context() == Some(context::ContextKind::Analysis) {
+            // The dense logarithmic grid should not tint the plot paper.
+            Palette { axis: Color32::from_gray(p.axis.g()), ..p }
+        } else {
+            p
+        };
         grid_view::paint(ui.painter(), grid_layer, &response.transform, [log_x, log_y],
-            [panel.appearance.show_grid, panel.appearance.show_grid && subplot_count.is_none()], p);
+            [panel.appearance.show_grid, panel.appearance.show_grid && subplot_count.is_none()], grid_palette);
         paint_spectral_fills_and_refs(
             ui.painter(),
             fill_layer,
@@ -8964,6 +8970,51 @@ pub(crate) mod tests {
                 assert_eq!(vertical.len(), if visible { 8 } else { 0 });
                 for (step, position) in (2..=9).zip(vertical) {
                     assert!((f64::from(position) - f64::from(step).log10()).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn loaded_analysis_psd_keeps_the_light_canvas_and_grid_neutral() {
+        let mut snapshot = Snapshot::default();
+        Arc::make_mut(&mut snapshot.workspace).curves.push(WorkspaceCurve {
+            id: 1, name: "Recorded PSD".into(), trace: TraceKind::Psd, unit: "V^2/Hz".into(),
+            data: CurveData::Real {
+                x: vec![1., 10., 100., 1000.],
+                y: vec![Some(0.000_01), Some(0.001), Some(0.000_1), Some(0.000_01)],
+            },
+            provenance: Default::default(), nonpositive_clipped: false,
+        });
+        snapshot.workspace_lower.push(1);
+        let palette = Palette::of(false);
+        for chrome in [PlotChrome::AnalysisHeaderBar, PlotChrome::DetachedAnalysis] {
+            let ctx = egui::Context::default();
+            let mut panel = PlotPanelState::new("psd_canvas", "PSD", TraceKind::Psd);
+            panel.log_x = true;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.))),
+                ..Default::default()
+            };
+            let paint = |ctx: &egui::Context, panel: &mut PlotPanelState| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_plot(ui, panel, &snapshot, PlotSlot::Lower, &[], palette,
+                        350., None, &mut None, false, chrome);
+                });
+            };
+            let _ = ctx.run(input.clone(), |ctx| paint(ctx, &mut panel));
+            let output = ctx.run(input, |ctx| paint(ctx, &mut panel));
+            assert_eq!(panel.series(&snapshot, PlotSlot::Lower, &[], false).0[0].x.len(), 4);
+            let grid = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Vec(layers) if matches!(layers.first(),
+                    Some(egui::Shape::Rect(canvas)) if canvas.fill == Color32::WHITE) => Some(layers),
+                _ => None,
+            }).expect("white plot canvas");
+            assert!(grid.len() > 20, "loaded PSD should show its logarithmic grid");
+            for shape in grid {
+                if let egui::Shape::LineSegment { stroke, .. } = shape {
+                    let [r, g, b, _] = stroke.color.to_array();
+                    assert_eq!([r, g, b], [g; 3], "{chrome:?}: tinted PSD grid");
                 }
             }
         }
