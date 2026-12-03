@@ -674,7 +674,8 @@ impl VnaEguiApp {
         for ((slot, panel), previous) in PlotSlot::ALL.into_iter()
             .zip([&mut self.upper, &mut self.lower, &mut self.third]).zip(&mut self.workspace_plots)
         {
-            sync_workspace_plot(panel, slot, self.snapshot.plot_curves(slot), previous, &self.snapshot);
+            sync_workspace_plot(panel, slot, self.snapshot.plot_curves(slot), previous, &self.snapshot,
+                self.product == Product::Analysis);
         }
         if let Some(display) = self.snapshot.project_display.clone() {
             if restored_project {
@@ -4296,14 +4297,18 @@ fn has_assigned_xy(snapshot: &Snapshot, ids: &[u64]) -> bool {
     snapshot.workspace.curves.iter().any(|curve| curve.trace == TraceKind::Xy && ids.contains(&curve.id))
 }
 
-fn sync_workspace_plot(panel: &mut PlotPanelState, slot: PlotSlot, ids: &[u64], previous: &mut Vec<u64>, state: &Snapshot) {
+fn sync_workspace_plot(panel: &mut PlotPanelState, slot: PlotSlot, ids: &[u64], previous: &mut Vec<u64>,
+    state: &Snapshot, analysis: bool) {
     if ids == previous { return; }
     previous.clear();
     previous.extend_from_slice(ids);
     if let Some(curve) = ids.first().and_then(|id| state.workspace.curves.iter().find(|curve| curve.id == *id)) {
         panel.replace_trace(curve.trace);
         panel.assigned_xy = has_assigned_xy(state, ids);
-        if slot == PlotSlot::Third && curve.trace == TraceKind::Frf {
+        if analysis {
+            panel.log_x = matches!(curve.trace, TraceKind::Psd | TraceKind::Cumulative | TraceKind::Frf | TraceKind::Coherence);
+        }
+        if curve.trace == TraceKind::Frf && (analysis || slot == PlotSlot::Third) {
             panel.log_x = true;
             panel.value_mode = ValueMode::Db;
         }
@@ -4783,6 +4788,54 @@ pub(crate) mod tests {
         assert_eq!(table.kind, vna_formats::external_import::Kind::Frf);
         assert_eq!(table.options.as_ref().unwrap().analysis_kind, Some(AnalysisKind::Transfer));
         assert!(!table.curves[0].has_transfer_phase());
+    }
+
+    #[test]
+    fn analysis_file_import_applies_transfer_axes_in_the_lower_plot() {
+        let ctx = egui::Context::default();
+        let mut app = VnaEguiApp::new_with_context(&ctx, Options {
+            product: Product::Analysis, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+            report: None, window_size: None,
+        }, Instant::now());
+        let directory = std::env::temp_dir().join(format!("vna-transfer-axes-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        for (index, metadata) in [
+            "# plot_kind=transfer\n",
+            "# plot_kind=unknown\n# title=Trans\n",
+            "# plot_kind=transfer\n# log_x=false\n# log_y=false\n",
+        ].into_iter().enumerate() {
+            let path = directory.join(format!("plot-{index}.csv"));
+            std::fs::write(&path, format!("# python_vna_plot_export=1\n{metadata}Response_x,Response_y\n1,-20\n10,0\n100,20\n")).unwrap();
+            app.runtime.request(Request::LoadAnalysisFiles { paths: vec![path.clone()], kind: AnalysisKind::Auto });
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                app.sync_snapshot();
+                if !app.snapshot.busy && app.snapshot.tables.len() == index + 1 { break; }
+                assert!(Instant::now() < deadline, "{}: {:?}", app.snapshot.status, app.snapshot.error);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(app.lower.trace, TraceKind::Frf);
+            assert_eq!(app.lower.value_mode, ValueMode::Db);
+            assert_eq!(app.lower.log_axes(), [true, false]);
+            assert_eq!(app.snapshot.plot_curves(PlotSlot::Lower).len(), 1);
+            let mut csv = Vec::new();
+            app.lower.write_csv(&app.snapshot, PlotSlot::Lower, &app.visible_channels, app.dark, &mut csv).unwrap();
+            let points = csv::Reader::from_reader(csv.as_slice()).records()
+                .map(|row| row.unwrap().iter().map(|value| value.parse::<f64>().unwrap()).collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            assert_eq!(points, [vec![1., -20.], vec![10., 0.], vec![100., 20.]]);
+            std::fs::remove_file(path).unwrap();
+        }
+        let old_export = directory.join("Trans.csv");
+        std::fs::write(&old_export, "Response_x (kHz),Response_y\n0.001,-20\n0.01,0\n0.1,20\n").unwrap();
+        let imported = vna_formats::external_import::load(&old_export,
+            &vna_formats::external_import::Options { analysis_kind: Some(AnalysisKind::Auto), ..Default::default() },
+            &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert_eq!(imported.curves[0].trace, TraceKind::Frf);
+        assert_eq!(imported.curves[0].data.axis(), [1., 10., 100.]);
+        std::fs::remove_file(old_export).unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 
     #[test]

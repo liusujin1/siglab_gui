@@ -19,7 +19,8 @@ const RESULT_PSD_CONTROL: &str = "result_psd_control_points";
 const RESULT_PSD_LABEL: &str = "result_psd_profile_label";
 // Allow 128 imported sources with up to 256 curves each within the point budget.
 pub const MAX_WORKSPACE_CURVES: usize = 32_768;
-const MAX_WORKSPACE_POINTS: usize = 32_000_000;
+pub const MAX_WORKSPACE_POINTS: usize = 32_000_000;
+pub const MAX_WORKSPACE_CURVE_POINTS: usize = 2_097_152;
 
 #[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
 #[serde(tag="kind",rename_all="snake_case")]
@@ -41,7 +42,7 @@ impl CurveData{
             Self::Real{y,..}=>y.len()==x.len()&&y.iter().flatten().all(|v|v.is_finite()),
             Self::Complex{y,..}=>y.len()==x.len()&&y.iter().flatten().count()>=1&&y.iter().flatten().all(|v|v.re.is_finite()&&v.im.is_finite()),
         };
-        if x.is_empty()||x.len()>2_097_152||x.iter().any(|v|!v.is_finite())||
+        if x.is_empty()||x.len()>MAX_WORKSPACE_CURVE_POINTS||x.iter().any(|v|!v.is_finite())||
             x.windows(2).any(|v|v[1]<=v[0])||!valid_values{
             return Err(Error::Invalid("Invalid workspace curve values or axis".into()));
         }

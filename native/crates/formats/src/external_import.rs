@@ -136,10 +136,11 @@ fn import_legacy_plot(path: &Path, table: &Table, options: &Options, cancel: &At
     }
     if options.analysis_kind == Some(AnalysisKind::Time) { return Ok(None); }
     let pairs: Vec<_> = table.headers.iter().enumerate().filter_map(|(column, header)| {
-        let name = header.to_lowercase();
-        let label = name.strip_suffix("_x")?;
-        let value = table.headers.iter().position(|header| header.eq_ignore_ascii_case(&format!("{label}_y")))?;
-        Some((column, value, &header[..header.len()-2]))
+        let label = header.strip_suffix("_x").or_else(|| header.strip_suffix("_X"))
+            .or_else(|| decorated_plot_axis(header).map(|(label, _)| label))?;
+        let value_name = format!("{label}_y");
+        let value = table.headers.iter().position(|header| header.eq_ignore_ascii_case(&value_name))?;
+        Some((column, value, label))
     }).collect();
     if pairs.is_empty() || exported && pairs.len() * 2 != table.headers.len() {
         if exported && table.headers.iter().any(|name| name.ends_with("_x") || name.ends_with("_y")) {
@@ -147,13 +148,45 @@ fn import_legacy_plot(path: &Path, table: &Table, options: &Options, cancel: &At
         }
         return Ok(None);
     }
+    if pairs.len() > 256 {
+        return Err(Error::Invalid("旧版绘图导出超过 256 条曲线".into()));
+    }
     let explicit = table.metadata.get("plot_kind").map(String::as_str);
+    let old_detached_kind = if exported && explicit == Some("unknown") {
+        // Older independent graph windows wrote the kind as unknown but kept the standard title.
+        match table.metadata.get("title").map(|title| title.trim().to_lowercase()).as_deref() {
+            Some("trans" | "\u{4f20}\u{9012}\u{7387}") => Some("transfer"),
+            Some("psd") => Some("psd"),
+            Some("cumpsd") => Some("cumulative"),
+            Some("coherence") => Some("coherence"),
+            Some("time") => Some("time"),
+            _ => None,
+        }
+    } else { None };
+    let decorated = pairs.iter().any(|&(axis, _, _)| decorated_plot_axis(&table.headers[axis]).is_some());
     let inferred = match options.analysis_kind {
         Some(AnalysisKind::Psd) => Some("psd"),
         Some(AnalysisKind::Transfer) => Some("transfer"),
-        Some(AnalysisKind::Auto) if !exported && explicit.is_none() => legacy_plot_kind(path, table, &pairs),
-        _ => explicit,
+        Some(AnalysisKind::Auto) if !exported && explicit.is_none() => {
+            if decorated {
+                let is_frequency = pairs.iter().all(|&(axis, _, _)| {
+                    decorated_plot_axis(&table.headers[axis]).is_some_and(|(_, label)| {
+                        let label = label.to_lowercase();
+                        label.contains("hz") || label.contains("rpm") || label.contains("频率")
+                    })
+                });
+                is_frequency.then(|| named_plot_kind(path, table)).flatten().or(Some("xy"))
+            } else {
+                legacy_plot_kind(path, table, &pairs)
+            }
+        }
+        _ => old_detached_kind.or(explicit),
     };
+    if exported && options.analysis_kind == Some(AnalysisKind::Auto)
+        && matches!(inferred, Some("cumulative" | "coherence"))
+    {
+        return legacy_derived_text(path, table, options, cancel).map(Some);
+    }
     let (kind, trace) = match inferred {
         Some("time") => (Kind::Time, TraceKind::Time),
         Some("psd") => (Kind::Psd, TraceKind::Psd),
@@ -161,18 +194,24 @@ fn import_legacy_plot(path: &Path, table: &Table, options: &Options, cancel: &At
         Some("cumulative") => (Kind::Xy, TraceKind::Cumulative),
         Some("foundation") => (Kind::Xy, TraceKind::ThirdOctave),
         Some("coherence") => (Kind::Xy, TraceKind::Coherence),
+        Some("xy") => (Kind::Xy, TraceKind::Xy),
         _ if exported => (Kind::Xy, TraceKind::Xy),
         _ => return Ok(None),
     };
-    if pairs.len() > 256 {
-        return Err(Error::Invalid("旧版绘图导出超过 256 条曲线".into()));
-    }
+    let align_frequency = options.analysis_kind.is_some() && matches!(kind, Kind::Frf | Kind::Psd);
     let source = path.to_string_lossy().into_owned();
     let mut curves = Vec::new();
     let mut warnings = Vec::new();
     for (axis_column, value_column, label) in pairs {
         cancelled(cancel)?;
         let (name, mut unit) = label_unit(label);
+        let axis_label = decorated_plot_axis(&table.headers[axis_column]).map(|(_, label)| label);
+        let axis_unit = match axis_label.unwrap_or_default() {
+            "kHz" => vna_core::traces::XAxisUnit::Kilohertz,
+            "rpm" => vna_core::traces::XAxisUnit::Rpm,
+            "krpm" => vna_core::traces::XAxisUnit::Krpm,
+            _ => vna_core::traces::XAxisUnit::Native,
+        };
         let mut x = Vec::new();
         let mut y = Vec::new();
         for row in &table.rows {
@@ -180,49 +219,193 @@ fn import_legacy_plot(path: &Path, table: &Table, options: &Options, cancel: &At
             let value = row[value_column].number();
             match (axis, value) {
                 (Some(axis), value) => {
-                    x.push(axis);
+                    x.push(if matches!(kind, Kind::Frf | Kind::Psd) { axis_unit.canonical(axis) } else { axis });
                     y.push(value);
                 }
                 (None, None) => {}
-                (None, Some(_)) => return Err(Error::Invalid(format!("曲线 {name} 的数据行缺少横轴"))),
+                (None, Some(_)) if !align_frequency =>
+                    return Err(Error::Invalid(format!("曲线 {name} 的数据行缺少横轴"))),
+                (None, Some(_)) => {}
             }
         }
         if x.is_empty() { continue; }
-        if matches!(kind, Kind::Frf | Kind::Psd) && x.iter().any(|value| *value < 0.) {
+        if !align_frequency && matches!(kind, Kind::Frf | Kind::Psd) && x.iter().any(|value| *value < 0.) {
             return Err(Error::Invalid(format!("曲线 {name} 的频率不能为负数")));
         }
         let mut provenance = Provenance {
-            description: "旧版绘图导出".into(), source_files: vec![source.clone()],
+            description: "绘图数据导出".into(), source_files: vec![source.clone()],
             metadata: BTreeMap::from([("source_metadata".into(), json!(table.metadata))]),
             ..Default::default()
         };
-        let data = if trace == TraceKind::Frf {
+        if let Some(label) = axis_label {
+            provenance.metadata.insert("axis_label".into(), json!(label));
+        }
+        if trace == TraceKind::Frf {
             provenance.metadata.insert("frf_encoding".into(), json!(FrfEncoding::MagnitudeOnlyDb));
             if unit.eq_ignore_ascii_case("dB") { unit.clear(); }
-            let y = y.into_iter().map(|value| value.map(|db| Complex64::from(10f64.powf(db / 20.)))).collect();
-            CurveData::Complex { x, y }
         } else {
-            if trace == TraceKind::Psd && y.iter().flatten().any(|value| *value < 0.) {
+            if !align_frequency && trace == TraceKind::Psd && y.iter().flatten().any(|value| *value < 0.) {
                 return Err(Error::Invalid(format!("曲线 {name} 的 PSD 需要非负密度值")));
             }
             if trace == TraceKind::ThirdOctave && unit.is_empty() { unit = "um/s".into(); }
-            CurveData::Real { x, y }
-        };
-        data.validate()?;
+        }
         curves.push(WorkspaceCurve { id: 0, name, trace,
-            unit: if options.unit.is_empty() { unit } else { options.unit.clone() }, data, provenance,
+            unit: if options.unit.is_empty() { unit } else { options.unit.clone() },
+            data: CurveData::Real { x, y }, provenance,
             nonpositive_clipped: false });
+    }
+    if align_frequency && !curves.is_empty() {
+        align_legacy_frequencies(&mut curves, trace == TraceKind::Psd, cancel)?;
+    }
+    if trace == TraceKind::Frf {
+        for curve in &mut curves {
+            let CurveData::Real { x, y } = &mut curve.data else { unreachable!() };
+            let magnitude: Vec<_> = std::mem::take(y).into_iter().map(|value| {
+                value.map(|db| 10f64.powf(db / 20.)).filter(|value| value.is_finite()).map(Complex64::from)
+            }).collect();
+            curve.data = CurveData::Complex { x: std::mem::take(x), y: magnitude };
+        }
+        if align_frequency {
+            curves.retain(|curve| matches!(&curve.data, CurveData::Complex { y, .. }
+                if y.iter().any(Option::is_some)));
+        }
+        warnings.push(MAGNITUDE_ONLY_WARNING.into());
     }
     if curves.is_empty() {
         return Err(Error::Invalid("旧版绘图导出中没有有效曲线".into()));
     }
-    if trace == TraceKind::Frf {
-        warnings.push(MAGNITUDE_ONLY_WARNING.into());
+    for curve in &curves {
+        curve.data.validate()?;
     }
     Ok(Some((kind, curves, warnings)))
 }
 
-fn legacy_plot_kind(path: &Path, table: &Table, pairs: &[(usize, usize, &str)]) -> Option<&'static str> {
+fn align_legacy_frequencies(curves: &mut [WorkspaceCurve], positive_values: bool, cancel: &AtomicBool) -> Result<()> {
+    use vna_core::{ground::RealCurve, workspace::{MAX_WORKSPACE_CURVE_POINTS, MAX_WORKSPACE_POINTS}};
+
+    let mut axes = Vec::new();
+    for curve in curves.iter() {
+        cancelled(cancel)?;
+        let CurveData::Real { x, y } = &curve.data else { continue; };
+        let axis: Vec<_> = x.iter().copied().zip(y).filter_map(|(value, sample)| {
+            (value > 0. && sample.is_some()).then_some(value)
+        }).collect();
+        if axis.len() >= 2 {
+            axes.push(axis);
+        }
+    }
+    let first = axes.first().ok_or_else(|| Error::Invalid("绘图导出中没有有效的正频率轴".into()))?;
+    let mut frequency = if axes.iter().all(|axis| axis.len() == first.len() && first.iter().zip(axis)
+        .all(|(a, b)| (a - b).abs() <= 1e-12 + 1e-8 * a.abs()))
+    {
+        first.clone()
+    } else {
+        axes.into_iter().flatten().collect::<Vec<_>>()
+    };
+    frequency.sort_unstable_by(f64::total_cmp);
+    frequency.dedup();
+    if frequency.len() > MAX_WORKSPACE_CURVE_POINTS
+        || frequency.len().saturating_mul(curves.len()) > MAX_WORKSPACE_POINTS
+    {
+        return Err(Error::Invalid("合并频率轴后超出工作区点数上限".into()));
+    }
+
+    for curve in curves {
+        cancelled(cancel)?;
+        let CurveData::Real { x, y } = &mut curve.data else { continue; };
+        let mut points: Vec<_> = x.iter().copied().zip(std::mem::take(y)).filter_map(|(x, y)| {
+            y.filter(|value| !positive_values || *value > 0.).map(|y| (x, y))
+        }).collect();
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        points.dedup_by(|a, b| a.0 == b.0);
+        let (source_x, source_y) = points.into_iter().unzip();
+        let source = RealCurve { x: source_x, y: source_y };
+        if source.x.len() < 2 {
+            *y = vec![None; frequency.len()];
+        } else {
+            let band = source.x[0]..=source.x[source.x.len() - 1];
+            for (index, &target) in frequency.iter().enumerate() {
+                if index % 4096 == 0 { cancelled(cancel)?; }
+                y.push(band.contains(&target).then(|| vna_core::curves::interpolate(&source, target, false)));
+            }
+        }
+        x.clone_from(&frequency);
+    }
+    Ok(())
+}
+
+fn legacy_derived_text(path: &Path, table: &Table, options: &Options, cancel: &AtomicBool)
+    -> Result<(Kind, Vec<WorkspaceCurve>, Vec<String>)>
+{
+    use std::io::Read;
+
+    // Python falls back to the headered time-table reader for these exported plot kinds.
+    let columns = 0..table.headers.len();
+    let time_column = columns.clone().filter(|&index| axis_kind(&table.headers[index]) == Some(Kind::Time))
+        .chain(columns.clone()).find(|&column| {
+            let axis: Vec<_> = table.rows.iter().filter_map(|row| row[column].number()).collect();
+            if axis.len() < 3 { return false; }
+            let count = (axis.len() - 1) as f64;
+            let mean = (axis[axis.len() - 1] - axis[0]) / count;
+            if !mean.is_finite() || axis.windows(2).any(|pair| pair[1] <= pair[0]) { return false; }
+            let variance = axis.windows(2).map(|pair| (pair[1] - pair[0] - mean).powi(2)).sum::<f64>() / count;
+            variance.sqrt() <= (0.05 * mean).max(1e-12)
+        });
+    let csv = path.extension().is_some_and(|value| value.eq_ignore_ascii_case("csv"));
+    let mut provenance = Provenance {
+        description: "普通文本导入".into(), source_files: vec![path.to_string_lossy().into_owned()],
+        ..Default::default()
+    };
+    let mut curves = Vec::new();
+    if let Some(axis) = time_column {
+        let rows: Vec<_> = table.rows.iter().filter_map(|row| row[axis].number().map(|x| (x, row))).collect();
+        let x: Vec<_> = rows.iter().map(|(x, _)| *x).collect();
+        provenance.metadata.insert("axis_label".into(), json!(table.headers[axis]));
+        for column in columns.filter(|&column| column != axis) {
+            cancelled(cancel)?;
+            let y: Vec<_> = rows.iter().map(|(_, row)| row[column].number()).collect();
+            if y.iter().any(Option::is_some) {
+                curves.push((table.headers[column].clone(), x.clone(), y));
+            }
+        }
+    } else if csv {
+        let mut bom = [0; 3];
+        if std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut bom)).is_ok()
+            && bom == [0xef, 0xbb, 0xbf]
+        {
+            return Err(Error::Invalid("累积谱和相干性不支持直接自动导入，普通 CSV 文本回退无法读取带 BOM 的文件".into()));
+        }
+        let rows: Vec<_> = table.rows.iter().filter(|row| row.iter().any(|cell| cell.number().is_some())).collect();
+        let x: Vec<_> = (0..rows.len()).map(|index| index as f64 / options.sample_rate).collect();
+        for column in columns {
+            cancelled(cancel)?;
+            curves.push((format!("Ch {}", column + 1), x.clone(), rows.iter().map(|row| row[column].number()).collect()));
+        }
+    } else {
+        // The legacy DAT fallback uses whitespace as its separator. A comma-paired export is an empty time channel.
+        let length = table.rows.len() + 1;
+        let x = (0..length).map(|index| index as f64 / options.sample_rate).collect();
+        curves.push(("Ch 1".into(), x, vec![None; length]));
+    }
+    let mut imported = Vec::new();
+    for (name, x, y) in curves {
+        let data = CurveData::Real { x, y };
+        data.validate()?;
+        imported.push(WorkspaceCurve { id: 0, name, trace: TraceKind::Time,
+            unit: options.unit.clone(), data, provenance: provenance.clone(), nonpositive_clipped: false });
+    }
+    if imported.is_empty() {
+        return Err(Error::Invalid("普通文本导入中没有可用数据列".into()));
+    }
+    Ok((Kind::Time, imported, Vec::new()))
+}
+
+fn decorated_plot_axis(header: &str) -> Option<(&str, &str)> {
+    let (name, axis) = header.strip_suffix(')')?.rsplit_once("_x (")?;
+    Some((name, axis))
+}
+
+fn named_plot_kind(path: &Path, table: &Table) -> Option<&'static str> {
     let names = std::iter::once(path.file_stem().unwrap_or_default().to_string_lossy().into_owned())
         .chain(table.headers.iter().cloned()).collect::<Vec<_>>().join(" ").to_lowercase();
     if ["transfer", "trans", "frf", "传递率", "傳遞率"].iter().any(|name| names.contains(name)) {
@@ -231,6 +414,11 @@ fn legacy_plot_kind(path: &Path, table: &Table, pairs: &[(usize, usize, &str)]) 
     if ["psd", "autospectrum", "spectrum", "功率谱", "功率譜"].iter().any(|name| names.contains(name)) {
         return Some("psd");
     }
+    None
+}
+
+fn legacy_plot_kind(path: &Path, table: &Table, pairs: &[(usize, usize, &str)]) -> Option<&'static str> {
+    if let Some(kind) = named_plot_kind(path, table) { return Some(kind); }
     let mut all_frequency = true;
     for &(axis, value, _) in pairs {
         let mut points = table.rows.iter().filter_map(|row| row[axis].number().zip(row[value].number()));
@@ -815,6 +1003,24 @@ mod tests{
         assert!(time.dataset.is_none());
         assert_eq!(time.curves[0].trace, TraceKind::Time);
         assert_eq!(time.curves[0].data.axis(), &[0.5, 1.0]);
+    }
+    #[test]
+    fn analysis_auto_import_uses_the_legacy_text_fallback_for_derived_exports() {
+        let root = tempfile::tempdir().unwrap();
+        let options = Options { analysis_kind: Some(AnalysisKind::Auto), ..Default::default() };
+        let cancel = AtomicBool::new(false);
+        for kind in ["cumulative", "coherence"] {
+            let text = format!("# python_vna_plot_export=1\n# plot_kind={kind}\nResponse_x,Response_y\n1,0.8\n10,1\n100,0.9\n");
+            let csv = root.path().join(format!("{kind}.csv"));
+            std::fs::write(&csv, format!("\u{feff}{text}")).unwrap();
+            assert!(load(&csv, &options, &cancel).unwrap_err().to_string().contains("普通 CSV 文本回退"));
+            let dat = root.path().join(format!("{kind}.dat"));
+            std::fs::write(&dat, text).unwrap();
+            let imported = load(&dat, &options, &cancel).unwrap();
+            assert_eq!(imported.kind, Kind::Time);
+            assert_eq!(imported.curves[0].name, "Ch 1");
+            assert!(matches!(&imported.curves[0].data, CurveData::Real { y, .. } if y == &[None; 4]));
+        }
     }
     #[test]
     fn time_import_uses_all_rows_and_retains_origin_while_irregular_logs_are_not_fft_data(){

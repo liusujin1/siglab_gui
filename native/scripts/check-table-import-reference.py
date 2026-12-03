@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import warnings
 
 import numpy as np
 import openpyxl
@@ -83,6 +84,45 @@ def main():
                 else:
                     np.testing.assert_allclose(actual[:, 0] + 1j * actual[:, 1], next(iter(baseline.frf.values())), rtol=1e-6, atol=1e-10)
                     assert curve["provenance"]["metadata"]["frf_encoding"] == "magnitude_only_db"
+                checks += 1
+
+        for mode in ("psd", "transfer"):
+            source = root/f"uneven-{mode}.csv"
+            source.write_text(
+                f"# python_vna_plot_export=1\n# plot_kind={mode}\n"
+                "A_x,A_y,B_x,B_y\n0,8,2,4\n1,2,4,16\n3,,6,36\n5,10,,\n",
+                encoding="utf-8-sig",
+            )
+            baseline = load_analysis_path(source)
+            imported = invoke("--import-table", source, options={"analysis_kind": "auto"})
+            expected = baseline.autospectrum if mode == "psd" else baseline.frf
+            for curve, values in zip(imported["curves"], expected.values(), strict=True):
+                np.testing.assert_array_equal(curve["data"]["x"], baseline.frequency_hz)
+                if mode == "psd":
+                    actual = np.array(curve["data"]["y"], dtype=float)
+                else:
+                    actual = np.array([pair[0] if pair is not None else np.nan for pair in curve["data"]["y"]])
+                    values = values.real
+                np.testing.assert_allclose(actual, values, rtol=1e-6, atol=1e-10)
+            checks += 1
+
+        for mode in ("cumulative", "coherence"):
+            for frequencies in ([1., 10., 100.], [1., 2., 3.]):
+                source = root/f"legacy-{mode}.dat"
+                source.write_text(
+                    f"# python_vna_plot_export=1\n# plot_kind={mode}\nResponse_x,Response_y\n"
+                    + "".join(f"{x},{y}\n" for x, y in zip(frequencies, [0.8, 1., 0.9])),
+                    encoding="utf-8",
+                )
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    baseline = load_analysis_path(source)
+                imported = invoke("--import-table", source, options={"analysis_kind": "auto"})
+                assert imported["kind"] == "time"
+                for curve, (name, values) in zip(imported["curves"], baseline.channels.items(), strict=True):
+                    assert curve["trace"] == "time" and curve["name"] == name
+                    np.testing.assert_array_equal(curve["data"]["x"], baseline.time_s)
+                    np.testing.assert_allclose(np.array(curve["data"]["y"], dtype=float), values)
                 checks += 1
 
         psd = root/"中文密度.csv"

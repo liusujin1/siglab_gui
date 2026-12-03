@@ -3033,6 +3033,7 @@ impl PlotPanelState {
             (TraceKind::Cumulative, _) => Some("cumulative"),
             (TraceKind::Frf, ValueMode::Db) => Some("transfer"),
             (TraceKind::Coherence, _) => Some("coherence"),
+            (TraceKind::Xy, _) => Some("xy"),
             _ => None,
         }
     }
@@ -3086,7 +3087,6 @@ impl PlotPanelState {
 
     fn write_analysis_plot(&self, path: &std::path::Path, series: &[DisplaySeries], kind: &str) -> vna_core::Result<()> {
         let bom = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csv"));
-        let kind = if self.analysis_detached_id.is_some() { "unknown" } else { kind };
         vna_formats::session::atomic_write(path, |file| {
             vna_formats::processing_export::write_paired_plot(
                 file, self.visible_title(), kind, bom, self.axis_unit(), self.paired_export_curves(series),
@@ -6503,7 +6503,7 @@ fn render_plot_with_collapse(
         panel.choose_for_analysis();
         if let Some(source) = recording.as_deref_mut().filter(|_| panel.trace == TraceKind::Time) {
             source.request_export();
-        } else if main_plot {
+        } else if main_plot || chrome == PlotChrome::DetachedAnalysis {
             panel.export_analysis_csv(snapshot, slot, visible_channels, p.dark, status_toast);
         } else {
             panel.export_csv(snapshot, slot, visible_channels, p.dark, status_toast);
@@ -10717,6 +10717,60 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn analysis_exports_roundtrip_using_the_original_import_rules() {
+        use std::sync::atomic::AtomicBool;
+        use vna_formats::external_import::{self, AnalysisKind, Options};
+
+        let directory = std::env::temp_dir().join(format!("vna-plot-roundtrip-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let snapshot = Snapshot::default();
+        let options = Options { analysis_kind: Some(AnalysisKind::Auto), ..Default::default() };
+        let cancel = AtomicBool::new(false);
+        for (index, (trace, mode, logs, x, y)) in [
+            (TraceKind::Frf, ValueMode::Db, [true, false], [0., 10., 100., 1000.], [-20., 0., f64::NAN, 20.]),
+            (TraceKind::Psd, ValueMode::Power, [false, true], [0., 10., 100., 1000.], [1., 4., 9., 16.]),
+            (TraceKind::Time, ValueMode::Real, [false, false], [0., 0.1, 0.2, 0.3], [-1., 2., 0., 3.]),
+        ].into_iter().enumerate() {
+            let mut main = PlotPanelState::new("roundtrip", "Roundtrip", trace);
+            main.value_mode = mode;
+            [main.log_x, main.log_y] = logs;
+            main.open_detached(&snapshot, PlotSlot::Lower, &[], None);
+            let detached = main.detached[0].lock().unwrap();
+            let curves: Vec<_> = (0..2).map(|curve| DisplaySeries {
+                key: curve.to_string(), label: "Response".into(), x: x.to_vec(), y: y.to_vec(),
+                color: Color32::WHITE, palette_slot: None, stroke: StrokeKind::Solid, width: 1., is_reference: false,
+            }).collect();
+            for (panel, extension) in [(&main, "csv"), (&detached.panel, "dat")] {
+                let path = directory.join(format!("plot-{index}.{extension}"));
+                let kind = panel.analysis_export_kind(&snapshot, PlotSlot::Lower).unwrap();
+                panel.write_analysis_plot(&path, &curves, kind).unwrap();
+                let text = std::fs::read_to_string(&path).unwrap();
+                assert!(!text.contains("# log_x=") && !text.contains("# log_y="));
+                let imported = external_import::load(&path, &options, &cancel).unwrap();
+                assert_eq!(imported.curves.len(), 2);
+                for curve in imported.curves {
+                    assert_eq!(curve.trace, trace);
+                    let (axis, values): (&[f64], &[f64]) = match trace {
+                        TraceKind::Frf => (&[10., 1000.], &[0., 20.]),
+                        TraceKind::Psd => (&x[1..], &y[1..]),
+                        _ => (&x, &y),
+                    };
+                    assert_eq!(curve.data.axis(), axis);
+                    let rendered = vna_ui::plot_data::workspace_curve(&curve, &PowerDisplay { mode, ..Default::default() });
+                    for (actual, expected) in rendered.y.into_iter().zip(values) {
+                        assert!((actual - expected).abs() < 1e-10);
+                    }
+                    if trace == TraceKind::Frf {
+                        assert!(!curve.has_transfer_phase());
+                    }
+                }
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
     fn frequency_interpolation_exports_the_displayed_grid_from_main_and_detached_windows() {
         let mut snapshot = Snapshot::default();
         let start = 1000_f64;
@@ -10755,7 +10809,7 @@ pub(crate) mod tests {
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(dat_path).unwrap();
         assert!(csv.starts_with("\u{feff}# python_vna_plot_export=1\n# plot_kind=psd\n"));
-        assert!(dat.starts_with("# python_vna_plot_export=1\n# plot_kind=unknown\n"));
+        assert!(dat.starts_with("# python_vna_plot_export=1\n# plot_kind=psd\n"));
         assert_eq!(csv.lines().skip(3).collect::<Vec<_>>(), dat.lines().skip(3).collect::<Vec<_>>());
         let points: Vec<_> = csv.lines().skip(4).map(|line| {
             let (x, y) = line.split_once(',').unwrap();
@@ -11789,7 +11843,7 @@ pub(crate) mod tests {
         std::fs::remove_file(csv).unwrap();
         let detached_route = route();
         let kind = text.lines().find_map(|line| line.strip_prefix("# plot_kind=")).unwrap();
-        assert_eq!(kind, "unknown");
+        assert_eq!(kind, "time");
         assert!(text.contains("Reference") && text.contains("Response"));
         let ctx = egui::Context::default();
         foundation.detached[0].lock().unwrap().closed = true;

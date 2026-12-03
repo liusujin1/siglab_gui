@@ -29,11 +29,20 @@ pub fn write_paired_plot<'a>(
 ) -> Result<()> {
     use vna_core::units::format_significant;
 
+    let mut used_labels = std::collections::HashSet::new();
     let mut columns: Vec<_> = curves.into_iter().filter_map(|curve| {
-        let mut points = curve.x.iter().copied().zip(curve.y.iter().copied())
-            .filter(|(x, y)| x.is_finite() && y.is_finite()).peekable();
-        points.peek()?;
-        Some((header(curve.label), points))
+        let points = curve.x.iter().copied().zip(curve.y.iter().copied());
+        if !points.clone().any(|(x, y)| x.is_finite() && y.is_finite()) {
+            return None;
+        }
+        let base = header(curve.label);
+        let mut label = base.clone();
+        let mut suffix = 2;
+        while !used_labels.insert(label.to_lowercase()) {
+            label = format!("{base} ({suffix})");
+            suffix += 1;
+        }
+        Some((label, points.filter(|(x, _)| x.is_finite()).peekable()))
     }).collect();
     if columns.is_empty() {
         return Err(Error::Invalid("当前图窗没有可导出的可见曲线".into()));
@@ -52,7 +61,11 @@ pub fn write_paired_plot<'a>(
         for (_, points) in &mut columns {
             if let Some((x, y)) = points.next() {
                 row.push_field(&format_significant(x_unit.canonical(x), 17));
-                row.push_field(&format_significant(y, 17));
+                if y.is_finite() {
+                    row.push_field(&format_significant(y, 17));
+                } else {
+                    row.push_field("");
+                }
             } else {
                 row.push_field("");
                 row.push_field("");
