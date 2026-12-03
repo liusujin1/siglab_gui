@@ -52,19 +52,26 @@ impl Problem<'_> {
         p.iter().enumerate().map(|(i,v)|self.lower[i]+(self.upper[i]-self.lower[i])*(v.tanh()+1.)*0.5).collect()
     }
     fn residual(&self,p:&DVector<f64>)->Result<DVector<f64>> {
-        cancelled(self.cancel)?;
-        let values=self.physical(p);let count=values.len()/2;
-        let fit=lsfd(&self.data.frequency_hz,&self.data.receptance,&values[..count],&values[count..])?;
-        let mut real=vec![];let mut imaginary=vec![];
-        for (row,&f) in self.data.frequency_hz.iter().enumerate() {
-            for column in 0..self.scale.len() {
-                let error=(fit.reconstructed[row][column]-self.data.receptance[row][column])
-                    *(2.*PI*f).powi(2)/self.scale[column];
-                real.push(error.re);imaginary.push(error.im);
-            }
-        }
-        real.extend(imaginary);Ok(DVector::from_vec(real))
+        residual(self.data, &self.scale, &self.physical(p), self.cancel)
     }
+}
+fn residual(data: &Input, scale: &[f64], values: &[f64], cancel: &AtomicBool) -> Result<DVector<f64>> {
+    cancelled(cancel)?;
+    let count = values.len() / 2;
+    let fit = lsfd(&data.frequency_hz, &data.receptance, &values[..count], &values[count..])?;
+    let size = data.frequency_hz.len() * scale.len();
+    let mut errors = DVector::zeros(2 * size);
+    for (row, &frequency) in data.frequency_hz.iter().enumerate() {
+        let acceleration = (2. * PI * frequency).powi(2);
+        for (column, &scale) in scale.iter().enumerate() {
+            let error = (fit.reconstructed[row][column] - data.receptance[row][column])
+                * acceleration / scale;
+            let index = row * data.measurements.len() + column;
+            errors[index] = error.re;
+            errors[index + size] = error.im;
+        }
+    }
+    Ok(errors)
 }
 impl LeastSquaresProblem<f64,Dyn,Dyn> for Problem<'_> {
     type ParameterStorage=Owned<f64,Dyn>;
@@ -159,22 +166,22 @@ pub fn fit_selected(data:&Input,poles:&[Pole],cancel:&AtomicBool,progress:&mut i
         lower.push((f[0]*1.000001).max(pole.frequency_hz-width));
         upper.push((f[f.len()-1]*0.999999).min(pole.frequency_hz+width));
     }
-    // tanh can round to either endpoint. Keep returned modes valid as refit seeds.
-    lower.extend(std::iter::repeat(f64::from_bits(MIN_DAMPING.to_bits() + 1)).take(n));
-    upper.extend(std::iter::repeat(f64::from_bits(MAX_DAMPING.to_bits() - 1)).take(n));
-    let initial:Vec<_>=poles.iter().map(|p|p.frequency_hz).chain(poles.iter().map(|p|p.damping_ratio)).collect();
-    let parameters=DVector::from_iterator(2*n,initial.iter().enumerate().map(|(i,p)|{
-        ((2.*(p-lower[i])/(upper[i]-lower[i])-1.).clamp(-0.999999,0.999999)).atanh()
-    }));
+    lower.extend(std::iter::repeat(MIN_DAMPING).take(n));
+    upper.extend(std::iter::repeat(MAX_DAMPING).take(n));
+    if lower.iter().zip(&upper).any(|(lower, upper)| lower >= upper) {
+        return Err(Error::Invalid("模态精修的频率约束区间为空，请扩大识别频段".into()));
+    }
+    let initial = DVector::from_iterator(2 * n,
+        poles.iter().map(|pole| pole.frequency_hz).chain(poles.iter().map(|pole| pole.damping_ratio)));
     let scale:Vec<_>=(0..data.measurements.len()).map(|column|f.iter().zip(&data.receptance)
         .map(|(f,row)|(row[column]*(2.*PI*f).powi(2)).norm_sqr()).sum::<f64>().sqrt().max(f64::MIN_POSITIVE)).collect();
-    let problem=Problem{data,parameters,lower,upper,scale:scale.clone(),cancel,evaluations:Cell::new(0),progress:RefCell::new(progress)};
-    let (problem,report)=LevenbergMarquardt::new().with_ftol(1e-10).with_xtol(1e-10).with_gtol(1e-10)
-        .with_patience(80/(2*n+1).max(1)+1).minimize(problem);
+    progress(70, "联合拟合模态留数与带外残余项");
+    let (physical, converged) = super::fit_bounded::refine(
+        initial, &DVector::from_vec(lower), &DVector::from_vec(upper),
+        |parameters| residual(data, &scale, parameters.as_slice(), cancel), progress,
+    )?;
     cancelled(cancel)?;
-    let physical=problem.physical(&problem.parameters);
-    let converged=report.termination.was_successful();drop(problem);
-    let frequencies=&physical[..n];let damping=&physical[n..];
+    let (frequencies, damping) = physical.as_slice().split_at(n);
     let fit=lsfd(f,&data.receptance,frequencies,damping)?;
     let errors:Vec<_>=(0..data.measurements.len()).map(|column|f.iter().enumerate().map(|(row,f)|
         ((fit.reconstructed[row][column]-data.receptance[row][column])*(2.*PI*f).powi(2)).norm_sqr()

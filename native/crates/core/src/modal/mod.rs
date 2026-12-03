@@ -1,6 +1,7 @@
 mod input;
 mod identify;
 mod fit;
+mod fit_bounded;
 pub mod shape;
 pub mod candidates;
 

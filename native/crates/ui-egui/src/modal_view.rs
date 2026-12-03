@@ -117,6 +117,7 @@ pub struct ModalViewState {
     fit_check: FitCheck,
     recon_quantity: ResponseQuantity,
     pub preview_shape: Option<Shape>,
+    refresh_restored_frequency_preview: bool,
     pub camera: Camera,
     skeleton: Option<Shape>,
     skeleton_camera: Option<Camera>,
@@ -186,6 +187,7 @@ impl Default for ModalViewState {
             fit_check: FitCheck::Magnitude,
             recon_quantity: ResponseQuantity::Displacement,
             preview_shape: None,
+            refresh_restored_frequency_preview: false,
             camera: Camera {
                 center: [0.0; 3],
                 distance: 4.0,
@@ -616,6 +618,7 @@ impl ModalViewState {
             .or_else(|| legacy_camera.cloned().filter(|_| !views.mode_selected))
             .or_else(|| self.skeleton_camera.take());
         self.preview_shape = if let Some(preview) = &views.single_frequency {
+            self.refresh_restored_frequency_preview = preview.historical_fit.is_none();
             self.single_frequency = Some(preview.clone());
             Some(preview.shape.clone())
         } else {
@@ -795,6 +798,7 @@ impl ModalViewState {
             historical_fit: None,
             quality,
         });
+        self.refresh_restored_frequency_preview = false;
         self.preview_result = None;
         if !self.has_mode_camera {
             self.camera = camera::fit(&shape, [angles.0, angles.1]);
@@ -826,8 +830,12 @@ impl ModalViewState {
             if !matches!(self.preview_result, Some(PreviewResult::Fitted(_))) {
                 return Err(Error::Invalid("没有可导出的模态振型".into()));
             }
-        } else if self.preview_shape.is_none() || self.amplitude_only_preview() {
-            self.extract_frequency_shape(snapshot)?;
+        } else {
+            let refresh_from_measurements = self.refresh_restored_frequency_preview && self.single_frequency.is_some()
+                && self.rows.iter().any(|row| row.enabled && !row.measurement.values.is_empty());
+            if self.preview_shape.is_none() || self.amplitude_only_preview() || refresh_from_measurements {
+                self.extract_frequency_shape(snapshot)?;
+            }
         }
         if self.amplitude_only_preview() {
             return Err(Error::Invalid("当前频点只有自谱幅值，动画和 GIF 需要复数 FRF".into()));

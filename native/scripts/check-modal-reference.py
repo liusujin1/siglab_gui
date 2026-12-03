@@ -174,7 +174,17 @@ def main():
                 np.testing.assert_allclose(rust[..., 0] + 1j * rust[..., 1], expected["reconstructed"],
                                            rtol=2e-4, atol=1e-10)
             else:
-                assert expected["modes"] and all(mode["mass_kg"] is None for mode in expected["modes"])
+                assert len(native["modes"]) == len(expected["modes"]) == 2
+                np.testing.assert_allclose(
+                    [mode["frequency_hz"] for mode in native["modes"]],
+                    [mode["frequency_hz"] for mode in expected["modes"]], rtol=0, atol=2e-5,
+                )
+                np.testing.assert_allclose(
+                    [mode["damping_ratio"] for mode in native["modes"]],
+                    [mode["damping_ratio"] for mode in expected["modes"]], rtol=0, atol=1e-8,
+                )
+                np.testing.assert_allclose(native["channel_errors"], expected["channel_errors"], rtol=1e-8)
+                assert all(mode["mass_kg"] is None for mode in expected["modes"])
                 assert all(1e-5 < mode["damping_ratio"] < .5 for mode in native["modes"])
                 assert any("阻尼拟合到达约束边界" in mode["status"] for mode in native["modes"])
             cases += 1

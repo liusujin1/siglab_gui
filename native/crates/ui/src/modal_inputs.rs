@@ -187,16 +187,28 @@ pub fn file_preview_transfer(
     let curve = transfers.clone().find(|curve| response(curve) == Some(channel as u64))
         .or_else(|| transfers.clone().nth(channel.checked_sub(2)?).filter(|curve| response(curve).is_none()))?;
     let reference = pair_number(curve, "source_reference_number", "vna_reference_number");
-    if bound.is_some_and(|measurement| {
+    let recorded = entry.recorded_vna.as_ref().and_then(|archive| {
+        let reference = usize::try_from(reference?).ok()?;
+        archive.modal_transfer(reference, channel)
+    }).filter(|(frequency, _)| frequency == curve.data.axis());
+    let matching_bound = bound.filter(|measurement| {
         reference == number(&measurement.force_key)
             && response(curve) == number(&measurement.response_key)
             && measurement.label == curve.name
             && measurement.frequency_hz == curve.data.axis()
-    }) {
+    });
+    if recorded.is_none() && matching_bound.is_some() {
         return None;
     }
-    measurements_from_curves(curves.filter(|other| !other.has_transfer_phase() || other.id == curve.id))
-        .into_iter().next()
+    let mut preview = matching_bound.cloned().or_else(|| {
+        measurements_from_curves(curves.filter(|other| !other.has_transfer_phase() || other.id == curve.id))
+            .into_iter().next()
+    })?;
+    if let Some((_, values)) = recorded {
+        // Single-frequency preview applies only the point-map coefficient to the stored FRF.
+        preview.values = values;
+    }
+    Some(preview)
 }
 
 pub fn file_autospectra<'a>(

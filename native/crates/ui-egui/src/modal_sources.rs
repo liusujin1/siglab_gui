@@ -313,7 +313,6 @@ impl ModalViewState {
 
     pub(super) fn preview_rows(&self, snapshot: &Snapshot) -> Vec<PreviewRow<'_>> {
         let sources = self.mapping_sources(snapshot);
-        let reference_axis = self.identification_axis();
         self.point_mappings().filter(|(row, _)| row.enabled).map(|(mapping, location)| {
             let aliases = mapping_aliases(&sources, &mapping.file_name);
             let requested = key(&mapping.file_name);
@@ -328,12 +327,8 @@ impl ModalViewState {
             let identity = entry.map_or_else(|| key(path), |entry| key(&entry.source.to_string_lossy()));
             let options = self.file_options.get(&identity);
             let configured_force = options.and_then(|options| options.force_key.as_deref());
-            let expected = std::array::from_fn(|axis| {
-                let force_axis = options.and_then(|options| options.force_axis)
-                    .or_else(|| location.indices[axis].and_then(|index| self.rows[index].measurement.force_axis));
-                mapping.channels[axis] != 0 && !identity.is_empty()
-                    && force_axis.map_or(true, |axis| axis == reference_axis)
-            });
+            // A single-frequency preview uses every mapped response. The force group applies to peak search and identification.
+            let expected = std::array::from_fn(|axis| mapping.channels[axis] != 0 && !identity.is_empty());
             let axes = std::array::from_fn(|axis| {
                 if !expected[axis] { return None; }
                 let channel = mapping.channels[axis];
@@ -342,8 +337,9 @@ impl ModalViewState {
                 let embedded = embedded.and_then(|path| self.embedded_transfers(path).find(|source|
                     point_map::channel_number(&source.response_key) == Some(channel)
                         && force.map_or(true, |force| force == source.force_key)));
-                let shared = entry.and_then(|entry| file_preview_transfer(snapshot, entry, channel, bound, configured_force));
-                if let Some(transfer) = embedded.map(Cow::Borrowed).or_else(|| shared.map(Cow::Owned))
+                let shared = entry.filter(|entry| embedded.is_none() || entry.recorded_vna.is_some())
+                    .and_then(|entry| file_preview_transfer(snapshot, entry, channel, bound, configured_force));
+                if let Some(transfer) = shared.map(Cow::Owned).or_else(|| embedded.map(Cow::Borrowed))
                     .or_else(|| bound.filter(|source| force.map_or(true, |force| force == source.force_key)).map(Cow::Borrowed)) {
                     return Some(PreviewAxis::Transfer(transfer));
                 }
@@ -1020,6 +1016,54 @@ mod tests {
     }
 
     #[test]
+    fn recorded_vna_preview_uses_stored_frf_and_identification_keeps_calibration() {
+        let base = std::env::temp_dir().join(format!("vna-modal-calibrated-{}", std::process::id()));
+        let source = base.with_extension("vna");
+        let mapping = base.with_extension("csv");
+        let mut session = vna_core::SessionConfig::default();
+        session.ai_channels.truncate(3);
+        session.ai_channels[0].engineering_unit = "N".into();
+        session.ai_channels[0].sensitivity = 2.;
+        for (channel, sensitivity) in session.ai_channels[1..].iter_mut().zip([4., 10.]) {
+            channel.engineering_unit = "m/s^2".into();
+            channel.sensitivity = sensitivity;
+        }
+        session.acquisition.sample_rate = 200.;
+        session.acquisition.frame_size = 20;
+        let frame = vna_core::Frame {
+            sample_rate: 200.,
+            channel_names: session.ai_channels.iter().map(|channel| channel.name.clone()).collect(),
+            volts: vec![vec![1.; 20]; 3], frame_index: 0, start_unix_ns: 0, metadata: Default::default(),
+        };
+        let mut measured = vna_core::dsp::Processor::new(session.clone(), true).unwrap().process(&frame).unwrap();
+        measured.frequencies = (0..11).map(|bin| f64::from(bin) * 10.).collect();
+        let stored = Complex64::new(2., -1.);
+        measured.frf = vec![vec![stored; 11]; 3];
+        vna_formats::legacy_vna::write(&source, &session, &frame, Some(&measured)).unwrap();
+        point_map::save(&mapping, &[Row {
+            point: "P1".into(), file_name: source.to_string_lossy().into_owned(),
+            channels: [2, 3, 0], factors: [1., -1., 1.], coordinates: [0.; 3],
+            blank_coordinates: [false; 3], enabled: true,
+        }]).unwrap();
+        let runtime = Runtime::start_three_plot_analysis();
+        runtime.request(Request::LoadModalFiles { files: FilesToLoad::Paths(vec![source.clone()]) });
+        let snapshot = wait(&runtime, 0);
+        let mut state = ModalViewState::default();
+        state.sync_modal_sources(&snapshot);
+        state.load_mapping(&mapping, &snapshot).unwrap();
+        std::fs::remove_file(mapping).unwrap();
+        std::fs::remove_file(source).unwrap();
+        state.frequency_draft_hz = 30.;
+        state.extract_frequency_shape(&snapshot).unwrap();
+        assert_eq!(state.preview_shape.as_ref().unwrap().points[0].displacement,
+            [1., -1., 0.].map(|re| Complex64::new(re, 0.)));
+        let request = state.active_modal_request().unwrap();
+        assert_eq!(request.measurements[0].values[3], Some(stored * 2.));
+        assert_eq!(request.measurements[1].values[3], Some(stored * 5.));
+        assert_eq!(request.measurements[1].response_factor, -1.);
+    }
+
+    #[test]
     fn modal_autospectrum_vna_can_preview_again_after_source_free_session_and_project() {
         let folder = std::env::temp_dir();
         let name = format!("vna-modal-autospectrum-{}", std::process::id());
@@ -1444,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn modal_peak_search_and_animation_share_the_selected_axis_of_a_sixty_file_mapping() {
+    fn modal_peak_search_groups_force_references_and_animation_uses_all_mapped_directions() {
         let (runtime, initial, path) = sample_snapshot();
         let prefix = std::env::temp_dir().join(format!("vna-modal-direction-groups-{}", std::process::id()));
         let mut paths = Vec::with_capacity(59);
@@ -1492,6 +1536,7 @@ mod tests {
             state.set_reference_axis(axis);
             assert!(state.preview_shape.is_none());
             assert_eq!(state.candidate_request().curves.len(), 20);
+            assert_eq!(state.active_modal_request().unwrap().measurements.len(), 20);
             state.check_file_references(&snapshot, false).unwrap();
             state.submit_candidate_search(&runtime);
             snapshot = wait(&runtime, snapshot.revision);
@@ -1504,10 +1549,9 @@ mod tests {
             assert!(preview.quality.is_empty());
             assert_eq!(preview.shape.points.len(), 20);
             for point in &preview.shape.points {
-                let mut expected = [Complex64::default(); 3];
-                expected[axis] = Complex64::new(if point.label == "P2" { -2. } else { 1. }, 0.);
-                for (actual, expected) in point.displacement.iter().zip(expected) {
-                    assert!((*actual - expected).norm() < 1e-12);
+                let expected = Complex64::new(if point.label == "P2" { -2. } else { 1. }, 0.);
+                for actual in point.displacement {
+                    assert!((actual - expected).norm() < 1e-12);
                 }
             }
         }
@@ -1515,6 +1559,18 @@ mod tests {
         state.single_frequency.as_mut().unwrap().quality.amplitude_only = true;
         state.start_animation(&snapshot).unwrap();
         assert!(state.single_frequency.as_ref().unwrap().quality.is_empty());
+
+        // A saved preview from v0.1.17 may contain only the selected force direction.
+        let preview = state.single_frequency.as_mut().unwrap();
+        for point in &mut preview.shape.points {
+            point.displacement[0] = Complex64::default();
+            point.displacement[1] = Complex64::default();
+        }
+        state.preview_shape = Some(preview.shape.clone());
+        state.refresh_restored_frequency_preview = true;
+        state.start_animation(&snapshot).unwrap();
+        let point = &state.single_frequency.as_ref().unwrap().shape.points[0];
+        assert!(point.displacement.iter().all(|value| (*value - 1.).norm() < 1e-12));
     }
 
     #[test]

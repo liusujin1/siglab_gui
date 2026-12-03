@@ -334,6 +334,18 @@ impl RecordedSpectra {
 
     pub fn modal_autospectrum(&self, channel: usize) -> Option<(Vec<f64>, Vec<Option<num_complex::Complex64>>)> {
         let bins = self.singles.get(channel.checked_sub(1)?)?.get(1)?;
+        self.modal_spectrum(bins)
+    }
+
+    pub fn modal_transfer(&self, reference: usize, response: usize) -> Option<(Vec<f64>, Vec<Option<num_complex::Complex64>>)> {
+        let reference = reference.checked_sub(1)?;
+        let response = response.checked_sub(1)?;
+        let pair = self.references.iter().find(|entry| entry.slot == reference)?;
+        let (_, bins) = pair.responses.iter().find(|(slot, _)| *slot == response)?;
+        self.modal_spectrum(&bins[0])
+    }
+
+    fn modal_spectrum(&self, bins: &Bins) -> Option<(Vec<f64>, Vec<Option<num_complex::Complex64>>)> {
         let count = bins.real.len().min(self.frequencies.real.len());
         if count == 0 { return None; }
         let frequency: Vec<_> = self.frequencies.real[..count].iter().copied().map(f64::from_bits).collect();
