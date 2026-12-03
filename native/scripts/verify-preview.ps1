@@ -3,6 +3,7 @@
     [string]$CheckerPath = '',
     [string]$ReportRoot = '',
     [string]$ExamplesDirectory = '',
+    [string]$ExpectedUpdateManifestUrl = '',
     [switch]$SkipWindowSmoke
 )
 $ErrorActionPreference = 'Stop'
@@ -228,6 +229,9 @@ try {
             $result = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($result.frontend -ne 'egui' -or $result.error -or $result.frames_painted -lt 1 -or $result.samples_received -lt 1) {
                 throw "$product did not load valid data: $($result | ConvertTo-Json -Compress)"
+            }
+            if ($ExpectedUpdateManifestUrl -and $result.built_in_update_manifest -cne $ExpectedUpdateManifestUrl) {
+                throw "$product loaded an unexpected built-in update manifest: $($result.built_in_update_manifest)"
             }
             if (-not $result.main_layout_fits) {
                 throw "$product controls or plots did not fit the actual window: $($result | ConvertTo-Json -Compress)"

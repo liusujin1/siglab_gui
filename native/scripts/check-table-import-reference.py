@@ -9,9 +9,11 @@ import tempfile
 
 import numpy as np
 import openpyxl
+from scipy.io import savemat
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from python_vna.diagnostic.data import load_trace_analysis_file, load_vibration_analysis_file
+from python_vna.analysis_data import load_analysis_path
 
 
 def main():
@@ -46,6 +48,42 @@ def main():
                 for row in rows:
                     sheet.append(row)
             book.save(path)
+
+        source = root/"numeric.csv"
+        source.write_text("0,2\n0.01,4\n0.02,1\n", encoding="utf-8")
+        baseline = load_analysis_path(source)
+        imported = invoke("--import-table", source, options={"analysis_kind": "auto"})
+        dataset = imported["dataset"]
+        assert dataset["sample_rate"] == baseline.sample_rate
+        np.testing.assert_array_equal(dataset["values"], list(baseline.channels.values()))
+        checks += 1
+
+        for mode, imported_kind, values in (
+            ("psd", "psd", [4., 9., 16.]),
+            ("transfer", "frf", [-20., 0., 20.]),
+        ):
+            for extension, paired in [("csv", True), ("dat", False), ("mat", False)]:
+                source = root/f"signal.{extension}"
+                frequency = [1., 2., 3.]
+                if extension == "mat":
+                    savemat(source, {"frequency": frequency, "Signal": values})
+                else:
+                    header = "Signal_x,Signal_y\n" if paired else ""
+                    separator = "," if paired else " "
+                    source.write_text(header + "".join(f"{x}{separator}{y}\n" for x, y in zip(frequency, values)), encoding="utf-8")
+                requested = None if paired else mode
+                baseline = load_analysis_path(source, import_kind=requested)
+                imported = invoke("--import-table", source, options={"analysis_kind": requested or "auto"})
+                assert imported["kind"] == imported_kind
+                curve = imported["curves"][0]
+                np.testing.assert_array_equal(curve["data"]["x"], baseline.frequency_hz)
+                actual = np.array(curve["data"]["y"])
+                if mode == "psd":
+                    np.testing.assert_allclose(actual, next(iter(baseline.autospectrum.values())), rtol=1e-6, atol=1e-10)
+                else:
+                    np.testing.assert_allclose(actual[:, 0] + 1j * actual[:, 1], next(iter(baseline.frf.values())), rtol=1e-6, atol=1e-10)
+                    assert curve["provenance"]["metadata"]["frf_encoding"] == "magnitude_only_db"
+                checks += 1
 
         psd = root/"中文密度.csv"
         psd.write_text("# plot_kind=psd\nfrequency_hz,地面[(m/s^2)^2/Hz]\n1,4\n2,\n3,9\n", encoding="gb18030")

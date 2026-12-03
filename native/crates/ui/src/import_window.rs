@@ -158,7 +158,7 @@ impl State{
         Ok(Options{kind,sample_rate:rate,sheet:if snapshot.import_sheets.is_empty(){None}else{Some(table.name.clone())},
             axis_column:if axis>=2{Some(axis as usize-2)}else{None},infer_axis:axis==0,value_columns:columns,
             unit:controls::content(self.control(UNIT)).trim().into(),frf_encoding:encoding,
-            phase_degrees:SendMessageW(self.control(PHASE),CB_GETCURSEL,0,0)==0,sdm_sampling:None,host_analysis:false})
+            phase_degrees:SendMessageW(self.control(PHASE),CB_GETCURSEL,0,0)==0,..Default::default()})
     }
     unsafe fn build(&mut self){
         self.add("STATIC",&self.path.file_name().unwrap_or_default().to_string_lossy(),0,0,16,14,700,24);

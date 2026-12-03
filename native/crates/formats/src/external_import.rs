@@ -5,10 +5,22 @@ use serde_json::json;
 use std::{collections::BTreeMap,path::Path,sync::{Arc,atomic::{AtomicBool,Ordering}}};
 use vna_core::{analysis::Calibration,traces::TraceKind,workspace::{CurveData,Provenance,WorkspaceCurve},Dataset,Error,Result};
 
+#[path = "analysis_mat_import.rs"]
+mod analysis_mat_import;
+
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum Kind{Auto,Time,Psd,Frf,Xy,Log}
 impl Default for Kind{fn default()->Self{Self::Auto}}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisKind {
+    #[default]
+    Auto,
+    Time,
+    Psd,
+    Transfer,
+}
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum FrfEncoding{RealImag,MagnitudePhase,DecibelsPhase,MagnitudeOnlyDb}
@@ -22,10 +34,12 @@ pub struct Options{
     pub sdm_sampling:Option<crate::sdm::Sampling>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub host_analysis: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analysis_kind: Option<AnalysisKind>,
 }
 impl Default for Options{
     fn default()->Self{Self{kind:Kind::Auto,sample_rate:1000.,sheet:None,axis_column:None,infer_axis:true,value_columns:vec![],
-        unit:String::new(),frf_encoding:Default::default(),phase_degrees:true,sdm_sampling:None,host_analysis:false}}
+        unit:String::new(),frf_encoding:Default::default(),phase_degrees:true,sdm_sampling:None,host_analysis:false,analysis_kind:None}}
 }
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Imported{
@@ -115,44 +129,55 @@ pub(crate) fn uniform_rate(axis:&[f64])->Result<f64>{
 fn import_legacy_plot(path: &Path, table: &Table, options: &Options, cancel: &AtomicBool)
     -> Result<Option<(Kind, Vec<WorkspaceCurve>, Vec<String>)>>
 {
-    if table.metadata.get("python_vna_plot_export").map(String::as_str) != Some("1")
-        || options.kind != Kind::Auto || options.axis_column.is_some()
+    let exported = table.metadata.get("python_vna_plot_export").map(String::as_str) == Some("1");
+    if (!exported && options.analysis_kind.is_none()) || options.kind != Kind::Auto || options.axis_column.is_some()
         || !options.value_columns.is_empty() || !options.infer_axis {
         return Ok(None);
     }
-    let (kind, trace) = match table.metadata.get("plot_kind").map(String::as_str) {
+    if options.analysis_kind == Some(AnalysisKind::Time) { return Ok(None); }
+    let pairs: Vec<_> = table.headers.iter().enumerate().filter_map(|(column, header)| {
+        let name = header.to_lowercase();
+        let label = name.strip_suffix("_x")?;
+        let value = table.headers.iter().position(|header| header.eq_ignore_ascii_case(&format!("{label}_y")))?;
+        Some((column, value, &header[..header.len()-2]))
+    }).collect();
+    if pairs.is_empty() || exported && pairs.len() * 2 != table.headers.len() {
+        if exported && table.headers.iter().any(|name| name.ends_with("_x") || name.ends_with("_y")) {
+            return Err(Error::Invalid("旧版绘图导出需要成对的 _x / _y 列".into()));
+        }
+        return Ok(None);
+    }
+    let explicit = table.metadata.get("plot_kind").map(String::as_str);
+    let inferred = match options.analysis_kind {
+        Some(AnalysisKind::Psd) => Some("psd"),
+        Some(AnalysisKind::Transfer) => Some("transfer"),
+        Some(AnalysisKind::Auto) if !exported && explicit.is_none() => legacy_plot_kind(path, table, &pairs),
+        _ => explicit,
+    };
+    let (kind, trace) = match inferred {
         Some("time") => (Kind::Time, TraceKind::Time),
         Some("psd") => (Kind::Psd, TraceKind::Psd),
         Some("transfer") => (Kind::Frf, TraceKind::Frf),
         Some("cumulative") => (Kind::Xy, TraceKind::Cumulative),
         Some("foundation") => (Kind::Xy, TraceKind::ThirdOctave),
         Some("coherence") => (Kind::Xy, TraceKind::Coherence),
-        _ => (Kind::Xy, TraceKind::Xy),
+        _ if exported => (Kind::Xy, TraceKind::Xy),
+        _ => return Ok(None),
     };
-    let is_pair = |pair: &[String]| {
-        pair.len() == 2 && pair[0].strip_suffix("_x").is_some_and(|label| pair[1].strip_suffix("_y") == Some(label))
-    };
-    if !table.headers.chunks(2).all(is_pair) {
-        if table.headers.iter().any(|name| name.ends_with("_x") || name.ends_with("_y")) {
-            return Err(Error::Invalid("旧版绘图导出需要成对的 _x / _y 列".into()));
-        }
-        return Ok(None);
-    }
-    if table.headers.len() > 512 {
+    if pairs.len() > 256 {
         return Err(Error::Invalid("旧版绘图导出超过 256 条曲线".into()));
     }
     let source = path.to_string_lossy().into_owned();
     let mut curves = Vec::new();
     let mut warnings = Vec::new();
-    for (index, headers) in table.headers.chunks_exact(2).enumerate() {
+    for (axis_column, value_column, label) in pairs {
         cancelled(cancel)?;
-        let label = headers[0].strip_suffix("_x").unwrap();
         let (name, mut unit) = label_unit(label);
         let mut x = Vec::new();
         let mut y = Vec::new();
         for row in &table.rows {
-            let axis = row[index * 2].number();
-            let value = row[index * 2 + 1].number();
+            let axis = row[axis_column].number();
+            let value = row[value_column].number();
             match (axis, value) {
                 (Some(axis), value) => {
                     x.push(axis);
@@ -197,6 +222,31 @@ fn import_legacy_plot(path: &Path, table: &Table, options: &Options, cancel: &At
     Ok(Some((kind, curves, warnings)))
 }
 
+fn legacy_plot_kind(path: &Path, table: &Table, pairs: &[(usize, usize, &str)]) -> Option<&'static str> {
+    let names = std::iter::once(path.file_stem().unwrap_or_default().to_string_lossy().into_owned())
+        .chain(table.headers.iter().cloned()).collect::<Vec<_>>().join(" ").to_lowercase();
+    if ["transfer", "trans", "frf", "传递率", "傳遞率"].iter().any(|name| names.contains(name)) {
+        return Some("transfer");
+    }
+    if ["psd", "autospectrum", "spectrum", "功率谱", "功率譜"].iter().any(|name| names.contains(name)) {
+        return Some("psd");
+    }
+    let mut all_frequency = true;
+    for &(axis, value, _) in pairs {
+        let mut points = table.rows.iter().filter_map(|row| row[axis].number().zip(row[value].number()));
+        let Some((first, first_value)) = points.next() else { return None; };
+        let (last, count, ordered, nonpositive) = points.fold(
+            (first, 1, true, first_value <= 0.), |(previous, count, ordered, nonpositive), (x, y)| {
+                (x, count + 1, ordered && x > previous, nonpositive || y <= 0.)
+            },
+        );
+        let is_frequency = count >= 3 && ordered && first > 0. && last > 1.;
+        if is_frequency && nonpositive { return Some("transfer"); }
+        all_frequency &= is_frequency;
+    }
+    all_frequency.then_some("psd")
+}
+
 pub fn infer_columns(table: &Table, options: &Options) -> (Kind, Option<usize>) {
     let inferred = table.headers.iter().enumerate()
         .find_map(|(index, header)| axis_kind(&label_unit(header).0).map(|kind| (index, kind)));
@@ -229,6 +279,38 @@ pub fn from_table(path:&Path,table:Table,options:&Options,cancel:&AtomicBool)->R
     let mut imported = interpret_table(path, table, options, cancel)?;
     imported.options = Some(options.clone());
     Ok(imported)
+}
+
+fn analysis_table_options(table: &Table, mode: AnalysisKind, options: &Options) -> Options {
+    let mut result = options.clone();
+    if options.kind != Kind::Auto {
+        return result;
+    }
+    if matches!(mode, AnalysisKind::Psd | AnalysisKind::Transfer) {
+        result.kind = if mode == AnalysisKind::Psd { Kind::Psd } else { Kind::Frf };
+        result.axis_column = Some(0);
+        if mode == AnalysisKind::Transfer {
+            result.frf_encoding = FrfEncoding::MagnitudeOnlyDb;
+        }
+        return result;
+    }
+    if mode == AnalysisKind::Auto && (table.metadata.contains_key("plot_kind") || inferred_axis(table).is_some()) {
+        return result;
+    }
+    result.kind = Kind::Time;
+    let named_time = table.headers.iter().position(|header| axis_kind(&label_unit(header).0) == Some(Kind::Time));
+    let numeric_header = table.headers.iter().enumerate().all(|(index, header)| *header == format!("CH{}", index + 1));
+    // A numeric file without column labels can only use its first column as time.
+    let candidates = if numeric_header { 1 } else { table.headers.len() };
+    let time_like = |column: usize| {
+        table.rows.len() >= 3 && table.rows.iter().map(|row| row[column].number()).collect::<Option<Vec<_>>>()
+            .is_some_and(|axis| uniform_rate(&axis).is_ok())
+    };
+    result.axis_column = named_time.or_else(|| {
+        (table.headers.len() >= 2).then(|| (0..candidates).find(|&column| time_like(column))).flatten()
+    });
+    result.infer_axis = false;
+    result
 }
 
 fn interpret_table(path:&Path,mut table:Table,options:&Options,cancel:&AtomicBool)->Result<Imported>{
@@ -273,6 +355,8 @@ fn interpret_table(path:&Path,mut table:Table,options:&Options,cancel:&AtomicBoo
                 source:path.to_string_lossy().into(),table,dataset:None,curves:vec![curve],warnings:vec![],options:None});
         }
     }
+    let analysis_options = options.analysis_kind.map(|mode| analysis_table_options(&table, mode, options));
+    let options = analysis_options.as_ref().unwrap_or(options);
     let (kind, axis_column) = infer_columns(&table, options);
     let columns=if options.value_columns.is_empty(){(0..table.headers.len()).filter(|i|Some(*i)!=axis_column).collect::<Vec<_>>()}else{options.value_columns.clone()};
     if columns.is_empty()||columns.len()>256||columns.iter().collect::<std::collections::HashSet<_>>().len()!=columns.len()
@@ -415,8 +499,13 @@ fn read_source(path:&Path,options:&Options,cancel:&AtomicBool)->Result<Imported>
     if extension=="sdm"{return from_table(path,crate::sdm::table(path,cancel)?,options,cancel);}
     if extension == "mat" {
         let values = crate::mat::MatReader::open(path)?.read_all()?;
-        let table = crate::cangfu_mat::table(path, &values, cancel)?
-            .ok_or_else(|| Error::Invalid("常规 MAT 请使用打开数据".into()))?;
+        let table = if let Some(table) = crate::cangfu_mat::table(path, &values, cancel)? {
+            table
+        } else if matches!(options.analysis_kind, Some(AnalysisKind::Psd | AnalysisKind::Transfer)) {
+            analysis_mat_import::frequency_table(path, &values, cancel)?
+        } else {
+            return Err(Error::Invalid("常规 MAT 请使用打开数据".into()));
+        };
         return from_table(path, table, options, cancel);
     }
     let table=if tables::is_workbook(path){tables::inspect_workbook(path,options.sheet.as_deref(),None,cancel)?.0}

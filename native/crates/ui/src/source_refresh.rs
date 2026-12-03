@@ -134,7 +134,7 @@ fn refresh_dataset(mut entry: DatasetEntry, state: &Arc<Mutex<Snapshot>>, worksp
         };
         (Arc::new(dataset), Vec::new(), None, None)
     } else {
-        match read_data_source(&entry.source, state, cancel)? {
+        match read_data_source(&entry.source, state, cancel, None)? {
             AnalysisSource::Dataset(dataset) => (Arc::new(dataset), Vec::new(), None, None),
             AnalysisSource::Legacy(dataset, curves, recorded) => (Arc::new(dataset), curves, recorded, None),
             AnalysisSource::Cangfu(_) => return Err(Error::Invalid("原文件的数据类型已变化，请重新导入".into())),

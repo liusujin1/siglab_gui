@@ -46,10 +46,39 @@ pub const UPDATE_LOCK_NAME: &str = ".python_vna_update.lock";
 pub const UPDATE_LOG_NAME: &str = "UPDATE_LOG.txt";
 pub const UPDATE_STARTUP_LOG_NAME: &str = "UPDATE_STARTUP_LOG.txt";
 pub const UPDATE_REMOVED_FILES_NAME: &str = "UPDATE_REMOVED_FILES.txt";
-pub const DEFAULT_MANIFEST_URL: &str = match option_env!("VNA_BUILD_UPDATE_MANIFEST_URL") {
-    Some(url) => url,
-    None => "https://vna.liusujin.de:8443/vna-rust/manifest.json",
-};
+pub const DEFAULT_MANIFEST_URL: &str = "https://vna.liusujin.de:8443/vna-rust/manifest.json";
+
+pub fn built_in_manifest_url() -> String {
+    release_manifest_url().unwrap_or_else(|| DEFAULT_MANIFEST_URL.to_owned())
+}
+
+fn release_manifest_url() -> Option<String> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        FindResourceW, GetModuleHandleExW, LoadResource, LockResource, SizeofResource,
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
+
+    // The packager adds this RCDATA resource to the release copy of vna_app.dll.
+    // Look in the module containing this function, since the launchers do not own it.
+    unsafe {
+        let mut module = 0;
+        if GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            release_manifest_url as *const u16,
+            &mut module,
+        ) == 0 {
+            return None;
+        }
+        let resource = FindResourceW(module, 2401usize as *const u16, 10usize as *const u16);
+        if resource == 0 { return None; }
+        let size = SizeofResource(module, resource) as usize;
+        let data = LoadResource(module, resource);
+        if data.is_null() || size == 0 { return None; }
+        let bytes = LockResource(data).cast::<u8>();
+        if bytes.is_null() { return None; }
+        std::str::from_utf8(std::slice::from_raw_parts(bytes, size)).ok().map(str::to_owned)
+    }
+}
 pub const DEFAULT_CHANNEL: &str = "stable";
 pub const DEFAULT_TIMEOUT_MS: i32 = 8_000;
 pub const DOWNLOAD_TIMEOUT_MS: i32 = 30_000;
@@ -235,7 +264,7 @@ pub fn load_update_settings(root: &Path) -> Result<Option<UpdateSettings>> {
         return parse_update_config_text(&text);
     }
     Ok(Some(UpdateSettings {
-        manifest_url: DEFAULT_MANIFEST_URL.to_owned(),
+        manifest_url: built_in_manifest_url(),
         channel: DEFAULT_CHANNEL.to_owned(),
     }))
 }

@@ -59,6 +59,8 @@ use vna_ui::{
     runtime::{DatasetEntry, PlotSlot, Snapshot, WorkspacePowerSource},
 };
 
+const ASSIGNED_XY_LABEL: &str = "XY 曲线";
+
 pub const ALL_TRACES: &[(TraceKind, &str)] = &[
     (TraceKind::Time, "时域波形"),
     (TraceKind::Psd, "功率谱密度 (PSD)"),
@@ -247,6 +249,7 @@ pub struct PlotPanelState {
     pub xy_channel: usize,
     pub xy_x_mode: ValueMode,
     pub fft_channel_plane: bool,
+    pub(crate) assigned_xy: bool,
     pub channel_selection: Option<Vec<String>>,
     pub show_vna_spectra: bool,
     pub analysis_scale: f64,
@@ -435,7 +438,7 @@ struct PlotKey {
     channel_selection: Option<Vec<String>>,
     x_channel: usize,
     x_mode: ValueMode,
-    fft_plane: bool,
+    channel_plane: bool,
     stored: bool,
     reference: Option<String>,
     correction: Option<bool>,
@@ -513,6 +516,7 @@ impl PlotPanelState {
             xy_channel: 0,
             xy_x_mode: ValueMode::Real,
             fft_channel_plane: false,
+            assigned_xy: false,
             channel_selection: None,
             show_vna_spectra: false,
             analysis_psd_from_time: None,
@@ -602,7 +606,8 @@ impl PlotPanelState {
     }
 
     pub fn channel_plane(&self) -> bool {
-        self.trace == TraceKind::Xy || (self.trace == TraceKind::Fft && self.fft_channel_plane)
+        (self.trace == TraceKind::Xy && !self.assigned_xy)
+            || (self.trace == TraceKind::Fft && self.fft_channel_plane)
     }
 
     pub fn can_link_x_with(&self, other: &Self) -> bool {
@@ -612,7 +617,7 @@ impl PlotPanelState {
         enum AxisDomain { Time, Lag, Frequency }
 
         let axis_domain = |panel: &Self| {
-            if panel.channel_plane() || traces::is_nyquist(panel.trace, panel.value_mode) {
+            if panel.trace == TraceKind::Xy || panel.channel_plane() || traces::is_nyquist(panel.trace, panel.value_mode) {
                 return None;
             }
             Some(match panel.trace {
@@ -950,7 +955,7 @@ impl PlotPanelState {
             analysis_channels: self.analysis_channels.clone(),
             integration: self.integration_index, channels: channels.to_vec(),
             channel_selection: self.channel_selection.clone(), x_channel: self.xy_channel,
-            x_mode: self.xy_x_mode, fft_plane: self.fft_channel_plane, stored: self.show_vna_spectra,
+            x_mode: self.xy_x_mode, channel_plane: self.channel_plane(), stored: self.show_vna_spectra,
             reference: self.vna_reference.clone(), correction: self.legacy_window_correction,
             original_units: self.legacy_display_units, vc: self.show_vc, dark,
             palette_revision: theme::trace_palette_revision(),
@@ -1167,7 +1172,7 @@ impl PlotPanelState {
         let Some((key, series)) = self.cache.take() else { return Ok(()); };
         let display = PowerDisplay { mode: key.mode, integration_index: if matches!(key.trace,
             TraceKind::Fft | TraceKind::Frf | TraceKind::CrossSpectrum) { key.integration } else { 1 }, ..Default::default() };
-        let xy_axis = if key.trace == TraceKind::Xy || (key.trace == TraceKind::Fft && key.fft_plane) {
+        let xy_axis = if key.channel_plane {
             series.3.get(key.x_channel).map(|name| (name.clone(), key.x_mode))
         } else {
             None
@@ -2368,6 +2373,8 @@ fn collect_source_series(
     };
     let mut x_label = if panel.channel_plane() {
         plot_channels.get(panel.xy_channel).map_or_else(|| "X 通道".into(), |name| label_for(name))
+    } else if panel.trace == TraceKind::Xy {
+        "X".into()
     } else if traces::is_nyquist(panel.trace, panel.value_mode) {
         "实部 (Real)".to_string()
     } else if let Some(sym) = x_unit.symbol() {
@@ -2508,6 +2515,11 @@ fn collect_source_series(
                     continue;
                 }
                 let color = theme::trace_color(idx, dark);
+                if panel.assigned_xy && panel.trace == TraceKind::Xy && series.is_empty() {
+                    if let Some(label) = curve.provenance.metadata.get("axis_label").and_then(serde_json::Value::as_str) {
+                        x_label = label.into();
+                    }
+                }
                 series.push(if entry.is_some_and(|entry| entry.vna_curves.contains(id)) {
                     archived_series(curve, color)
                 } else {
@@ -3911,7 +3923,7 @@ impl PlotPanelState {
     }
 
     pub(crate) fn workspace_can_interpolate(&self) -> bool {
-        !self.workspace_axis_mixed && !self.channel_plane()
+        !self.workspace_axis_mixed && self.trace != TraceKind::Xy && !self.channel_plane()
     }
 
     pub(crate) fn apply_workspace_plot_action(&mut self, action: WorkspacePlotAction, dark: bool, status: &mut Option<String>) {
@@ -4387,7 +4399,10 @@ fn change_plot_trace(panel: &mut PlotPanelState, snapshot: &Snapshot, kind: Trac
 
 fn render_trace_combo(ui: &mut egui::Ui, panel: &mut PlotPanelState, snapshot: &Snapshot,
     width: f32, enabled: bool, analysis: bool, common_only: bool) {
-    let label = |kind, fallback| if analysis {
+    let assigned_xy = panel.assigned_xy;
+    let label = |kind, fallback| if kind == TraceKind::Xy && assigned_xy {
+        ASSIGNED_XY_LABEL
+    } else if analysis {
         analysis_trace_name(kind).unwrap_or(fallback)
     } else {
         fallback
@@ -6590,7 +6605,11 @@ impl PlotPanelState {
             if analysis {
                 ui.add_enabled_ui(log.is_none(), |ui| ui.menu_button("曲线类型", |ui| {
                     for &(kind, fallback) in ALL_TRACES {
-                        let label = analysis_trace_name(kind).unwrap_or(fallback);
+                        let label = if kind == TraceKind::Xy && self.assigned_xy {
+                            ASSIGNED_XY_LABEL
+                        } else {
+                            analysis_trace_name(kind).unwrap_or(fallback)
+                        };
                         if ui.selectable_label(self.trace == kind, label).clicked() {
                             if self.trace != kind {
                                 change_plot_trace(self, snapshot, kind, true);

@@ -6,7 +6,7 @@ use vna_core::{dsp::Processor, protocol::{self, Command, Device, Event},
     analysis::{self, AnalysisOptions, AnalysisResult},
     workspace::batch::BatchStep,
     trigger::TriggerBuffer, Dataset, Error, Frame, Measurement, Result, SessionConfig};
-use vna_formats::{project::{ProjectImport, TableEntry, MAX_DATA_SOURCES, MAX_STANDALONE_TABLE_CELLS}, recording::RecordingWriter};
+use vna_formats::{external_import::AnalysisKind, project::{ProjectImport, TableEntry, MAX_DATA_SOURCES, MAX_STANDALONE_TABLE_CELLS}, recording::RecordingWriter};
 #[path = "project_runtime.rs"]
 mod project;
 #[path = "analysis_transfer.rs"]
@@ -502,6 +502,7 @@ pub enum Request {
     ReceiveAnalysis,
     OpenInAnalysis { display: vna_formats::project::Display, notes: String },
     LoadMany { paths: Vec<PathBuf> },
+    LoadAnalysisFiles { paths: Vec<PathBuf>, kind: AnalysisKind },
     LoadHostFiles { paths: Vec<PathBuf> },
     LoadModalFiles { files: crate::modal_inputs::FilesToLoad },
     SelectDataset {id:u64},
@@ -1244,7 +1245,8 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                                 update(&state, |view| view.status = "正在读取数据目录…".into());
                                 load_folder(&path, &state, &workspace, &cancel)
                             } else {
-                                let result = load_source(&path, &state, &workspace, &cancel, product == Product::Test);
+                                let kind = (product == Product::Analysis).then_some(AnalysisKind::Auto);
+                                let result = load_source(&path, &state, &workspace, &cancel, product == Product::Test, kind);
                                 if product == Product::Test && result.is_err() && !cancel.load(Ordering::Relaxed)
                                     && open_test_configuration(&path, &state, &cancel)?
                                 {
@@ -1289,7 +1291,8 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                             Ok(())
                         }));
                     }
-                    Request::LoadMany { ref paths } | Request::LoadHostFiles { ref paths } => {
+                    Request::LoadMany { ref paths } | Request::LoadHostFiles { ref paths }
+                    | Request::LoadAnalysisFiles { ref paths, .. } => {
                         if host.is_some() || offline.is_some() {
                             return Err(Error::Invalid("请先停止当前任务".into()));
                         }
@@ -1298,8 +1301,13 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                         let workspace = workspace.clone();
                         let paths = paths.clone();
                         let host_files = matches!(request, Request::LoadHostFiles { .. });
+                        let kind = match request {
+                            Request::LoadAnalysisFiles { kind, .. } => Some(kind),
+                            Request::LoadMany { .. } if product == Product::Analysis => Some(AnalysisKind::Auto),
+                            _ => None,
+                        };
                         offline = Some(OfflineTask::spawn(move |cancel| {
-                            load_many(paths, &state, &workspace, &cancel, host_files)
+                            load_many(paths, &state, &workspace, &cancel, host_files, kind)
                         }));
                     }
                     Request::LoadModalFiles { files } => {
@@ -1324,7 +1332,7 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                                 update(&state, |view| view.status = "所选模态文件已加载".into());
                                 return Ok(());
                             }
-                            load_many(paths, &state, &workspace, &cancel, false)
+                            load_many(paths, &state, &workspace, &cancel, false, None)
                         }));
                     }
                     Request::SelectDataset{id}=>{
@@ -3302,7 +3310,7 @@ fn analyze_offline(dataset: &Dataset, options: &AnalysisOptions, state: &Arc<Mut
 fn load_many(
     paths: Vec<PathBuf>, state: &Arc<Mutex<Snapshot>>,
     workspace: &Arc<Mutex<vna_core::workspace::Workspace>>, cancel: &Arc<AtomicBool>,
-    host_files: bool,
+    host_files: bool, kind: Option<AnalysisKind>,
 ) -> Result<()> {
     if !(1..=MAX_DATA_SOURCES).contains(&paths.len()) {
         return Err(Error::Invalid(format!("每批支持 1 到 {MAX_DATA_SOURCES} 个数据源")));
@@ -3334,7 +3342,7 @@ fn load_many(
             let options = vna_formats::external_import::Options { host_analysis: true, ..Default::default() };
             import_table(&path, &options, state, workspace, cancel)
         } else {
-            load(&path, state, workspace, cancel)
+            load_source(&path, state, workspace, cancel, false, kind)
         };
         if cancel.load(Ordering::Relaxed) {
             let committed = {
@@ -3427,15 +3435,15 @@ fn load_folder(
         return load(path, state, workspace, cancel);
     }
     inputs.sort();
-    load_many(inputs, state, workspace, cancel, false)
+    load_many(inputs, state, workspace, cancel, false, Some(AnalysisKind::Auto))
 }
 
 fn load(path: &Path, state: &Arc<Mutex<Snapshot>>,workspace:&Arc<Mutex<vna_core::workspace::Workspace>>, cancel: &Arc<AtomicBool>) -> Result<()> {
-    load_source(path, state, workspace, cancel, false)
+    load_source(path, state, workspace, cancel, false, None)
 }
 
 fn load_source(path: &Path, state: &Arc<Mutex<Snapshot>>, workspace: &Arc<Mutex<vna_core::workspace::Workspace>>,
-    cancel: &Arc<AtomicBool>, restore_acquisition: bool) -> Result<()> {
+    cancel: &Arc<AtomicBool>, restore_acquisition: bool, kind: Option<AnalysisKind>) -> Result<()> {
     if path.extension().and_then(|v|v.to_str()).map_or(false,|v|v.eq_ignore_ascii_case("vnaproject")){
         return project::load(path,state,workspace,cancel.clone());
     }
@@ -3448,7 +3456,7 @@ fn load_source(path: &Path, state: &Arc<Mutex<Snapshot>>, workspace: &Arc<Mutex<
     }) {
         vna_formats::mat::load_for_test(path, 1000., cancel)?
     } else {
-        (read_data_source(path, state, cancel)?, None)
+        (read_data_source(path, state, cancel, kind)?, None)
     };
     match source {
         AnalysisSource::Dataset(dataset) =>
@@ -3460,7 +3468,7 @@ fn load_source(path: &Path, state: &Arc<Mutex<Snapshot>>, workspace: &Arc<Mutex<
     }
 }
 
-fn read_data_source(path: &Path, state: &Arc<Mutex<Snapshot>>, cancel: &AtomicBool) -> Result<vna_formats::mat::AnalysisSource> {
+fn read_data_source(path: &Path, state: &Arc<Mutex<Snapshot>>, cancel: &AtomicBool, kind: Option<AnalysisKind>) -> Result<vna_formats::mat::AnalysisSource> {
     use vna_formats::mat::AnalysisSource;
     if vna_formats::recording::is_recording_source(path)? {
         return vna_formats::recording::load_recording_preview(path, cancel,
@@ -3468,6 +3476,15 @@ fn read_data_source(path: &Path, state: &Arc<Mutex<Snapshot>>, cancel: &AtomicBo
             .map(AnalysisSource::Dataset);
     }
     let extension = path.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
+    let table_kind = match extension.as_str() {
+        "mat" if matches!(kind, Some(AnalysisKind::Psd | AnalysisKind::Transfer)) => kind,
+        "csv" | "dat" | "txt" => kind,
+        _ => None,
+    };
+    if let Some(analysis_kind) = table_kind {
+        let options = vna_formats::external_import::Options { analysis_kind: Some(analysis_kind), ..Default::default() };
+        return vna_formats::external_import::load(path, &options, cancel).map(AnalysisSource::Cangfu);
+    }
     match extension.as_str() {
         "csv" | "txt" | "dat" | "rpt" | "para" | "sdm" | "xlsx" | "xls" | "xlsb" | "ods" =>
             vna_formats::external_import::load(path, &Default::default(), cancel).map(AnalysisSource::Cangfu),
@@ -4432,7 +4449,7 @@ mod host_import_tests {
             kind: vna_formats::external_import::Kind::Log, ..Default::default()
         };
         import_table(&shared, &options, &state, &workspace, &cancel).unwrap();
-        load_many(vec![first.clone(), missing.clone(), last.clone()], &state, &workspace, &cancel, true).unwrap();
+        load_many(vec![first.clone(), missing.clone(), last.clone()], &state, &workspace, &cancel, true, None).unwrap();
         let (ids, loaded_document) = {
             let view = state.lock().unwrap();
             let report = view.load_report.as_ref().unwrap();
@@ -4461,7 +4478,7 @@ mod host_import_tests {
             document.curves.iter().all(|curve| curve.provenance.source_files
                 == [shared.to_string_lossy().as_ref()])
         }));
-        load_many(vec![first, last], &state, &workspace, &cancel, true).unwrap();
+        load_many(vec![first, last], &state, &workspace, &cancel, true, None).unwrap();
         let view = state.lock().unwrap();
         assert_eq!(view.tables.len(), 3);
         assert_eq!(view.workspace.log_sources.len(), 3);

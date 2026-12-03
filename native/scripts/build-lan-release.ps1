@@ -9,7 +9,9 @@ param(
     [string]$PublicBaseUrl = 'https://vna.liusujin.de:8443/vna-rust',
 
     [ValidateRange(1,49000000)]
-    [long]$PartSizeBytes = 49000000
+    [long]$PartSizeBytes = 49000000,
+
+    [switch]$ServerOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -59,63 +61,69 @@ try {
     } finally { $hashAlgorithm.Dispose() }
 } finally { $archive.Dispose() }
 
-$sevenZip = $null
-foreach ($candidate in @(
-    (Join-Path $env:ProgramFiles '7-Zip\7z.exe'),
-    (Join-Path ${env:ProgramFiles(x86)} '7-Zip\7z.exe'),
-    '7z.exe'
-)) {
-    $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
-    if ($cmd -and (Test-Path -LiteralPath $cmd.Source -PathType Leaf)) {
-        $sevenZip = $cmd.Source
-        break
-    }
-}
-if (-not $sevenZip) { throw '7-Zip is required to build the LAN client .7z package.' }
-
-# 1. Build LAN client package
-$lanClientName = "VNA_Native_v${version}_LAN"
-$lanClientDir = Join-Path $distRoot $lanClientName
-$lanClient7z = Join-Path $distRoot "$lanClientName.7z"
 $deliveryDir = Join-Path $distRoot "LAN_VNA_v${version}_delivery"
 $manifestPath = Join-Path (Split-Path -Parent $release) "vna_rust_v${version}_lan_source.json"
-foreach ($path in @($lanClientDir, $lanClient7z, $deliveryDir, $manifestPath)) {
+foreach ($path in @($deliveryDir, $manifestPath)) {
     if (Test-Path -LiteralPath $path) { throw "Output already exists: $path" }
 }
-[void][IO.Directory]::CreateDirectory($lanClientDir)
-foreach ($name in $requiredFiles) {
-    Copy-Item -LiteralPath (Join-Path $release $name) -Destination (Join-Path $lanClientDir $name)
-}
-foreach ($name in $requiredFiles) {
-    if ((Get-Sha256 (Join-Path $release $name)) -ne (Get-Sha256 (Join-Path $lanClientDir $name))) {
-        throw "LAN client binary mismatch: $name"
-    }
-}
-& $sevenZip a -t7z -mx=9 -m0=LZMA2 -md=64m -mfb=273 -ms=on $lanClient7z $lanClientDir | Out-Host
-if ($LASTEXITCODE -ne 0) { throw "7z creation failed: $LASTEXITCODE" }
-$clientBytes = (Get-Item -LiteralPath $lanClient7z).Length
-if ($clientBytes -ge 50000000) { throw "LAN client 7z exceeds 50 MB limit: $clientBytes bytes" }
-& $sevenZip t $lanClient7z | Out-Host
-if ($LASTEXITCODE -ne 0) { throw "LAN client 7z integrity check failed: $LASTEXITCODE" }
 
-# Verify extracted 7z matches every file byte-for-byte
-$verifyParent = [IO.Path]::GetTempPath()
-$verifyExtract = Join-Path $verifyParent ('VNA-Delivery-' + [guid]::NewGuid().ToString('N'))
-[void][IO.Directory]::CreateDirectory($verifyExtract)
-try {
-    & $sevenZip x -y "-o$verifyExtract" $lanClient7z | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "LAN client 7z extract verification failed: $LASTEXITCODE" }
-    $extractedRoot = Join-Path $verifyExtract $lanClientName
-    if (@(Get-ChildItem -LiteralPath $extractedRoot -Recurse -File -Force).Count -ne $requiredFiles.Count) {
-        throw 'Unexpected LAN client archive file count.'
-    }
-    foreach ($name in $requiredFiles) {
-        if ((Get-Sha256 (Join-Path $lanClientDir $name)) -ne (Get-Sha256 (Join-Path $extractedRoot $name))) {
-            throw "Extracted LAN client file hash mismatch: $name"
+if (-not $ServerOnly) {
+    $sevenZip = $null
+    foreach ($candidate in @(
+        (Join-Path $env:ProgramFiles '7-Zip\7z.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} '7-Zip\7z.exe'),
+        '7z.exe'
+    )) {
+        $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+        if ($cmd -and (Test-Path -LiteralPath $cmd.Source -PathType Leaf)) {
+            $sevenZip = $cmd.Source
+            break
         }
     }
-} finally {
-    Remove-LanDeliveryWork $verifyExtract $verifyParent
+    if (-not $sevenZip) { throw '7-Zip is required to build the LAN client .7z package.' }
+
+    # 1. Build LAN client package
+    $lanClientName = "VNA_Native_v${version}_LAN"
+    $lanClientDir = Join-Path $distRoot $lanClientName
+    $lanClient7z = Join-Path $distRoot "$lanClientName.7z"
+    foreach ($path in @($lanClientDir, $lanClient7z)) {
+        if (Test-Path -LiteralPath $path) { throw "Output already exists: $path" }
+    }
+    [void][IO.Directory]::CreateDirectory($lanClientDir)
+    foreach ($name in $requiredFiles) {
+        Copy-Item -LiteralPath (Join-Path $release $name) -Destination (Join-Path $lanClientDir $name)
+    }
+    foreach ($name in $requiredFiles) {
+        if ((Get-Sha256 (Join-Path $release $name)) -ne (Get-Sha256 (Join-Path $lanClientDir $name))) {
+            throw "LAN client binary mismatch: $name"
+        }
+    }
+    & $sevenZip a -t7z -mx=9 -m0=LZMA2 -md=64m -mfb=273 -ms=on $lanClient7z $lanClientDir | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "7z creation failed: $LASTEXITCODE" }
+    $clientBytes = (Get-Item -LiteralPath $lanClient7z).Length
+    if ($clientBytes -ge 50000000) { throw "LAN client 7z exceeds 50 MB limit: $clientBytes bytes" }
+    & $sevenZip t $lanClient7z | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "LAN client 7z integrity check failed: $LASTEXITCODE" }
+
+    # Verify extracted 7z matches every file byte-for-byte
+    $verifyParent = [IO.Path]::GetTempPath()
+    $verifyExtract = Join-Path $verifyParent ('VNA-Delivery-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($verifyExtract)
+    try {
+        & $sevenZip x -y "-o$verifyExtract" $lanClient7z | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "LAN client 7z extract verification failed: $LASTEXITCODE" }
+        $extractedRoot = Join-Path $verifyExtract $lanClientName
+        if (@(Get-ChildItem -LiteralPath $extractedRoot -Recurse -File -Force).Count -ne $requiredFiles.Count) {
+            throw 'Unexpected LAN client archive file count.'
+        }
+        foreach ($name in $requiredFiles) {
+            if ((Get-Sha256 (Join-Path $lanClientDir $name)) -ne (Get-Sha256 (Join-Path $extractedRoot $name))) {
+                throw "Extracted LAN client file hash mismatch: $name"
+            }
+        }
+    } finally {
+        Remove-LanDeliveryWork $verifyExtract $verifyParent
+    }
 }
 
 # 2. Build the source manifest and compact LAN server delivery bundle
@@ -141,7 +149,9 @@ if ($LASTEXITCODE -ne 0) { throw "LAN server delivery export failed: $LASTEXITCO
 [void](Test-LanDelivery $deliveryDir)
 
 Write-Host ''
-Write-Host "LAN Client Folder : $lanClientDir"
-Write-Host "LAN Client 7z     : $lanClient7z ($clientBytes bytes)"
+if (-not $ServerOnly) {
+    Write-Host "LAN Client Folder : $lanClientDir"
+    Write-Host "LAN Client 7z     : $lanClient7z ($clientBytes bytes)"
+}
 Write-Host "LAN Server Bundle : $deliveryDir"
 Get-ChildItem -LiteralPath $deliveryDir -File | Select-Object Name, Length | Format-Table -AutoSize | Out-Host

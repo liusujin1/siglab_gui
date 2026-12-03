@@ -23,7 +23,7 @@ use vna_core::{
     traces::{self, TraceKind, ValueMode},
     SessionConfig,
 };
-use vna_formats::project::AnalysisChannelKey;
+use vna_formats::{external_import::AnalysisKind, project::AnalysisChannelKey};
 use vna_ui::{
     acquisition_defaults,
     runtime::{AveragePhase, LogPlot, MimoRequest, Mode, PlotSlot, Request, Runtime, Snapshot, WorkspaceRequest},
@@ -174,6 +174,7 @@ pub struct VnaEguiApp {
     active_plot: PlotSlot,
     test_left_mode: TestLeftMode,
     analysis_data_open: bool,
+    analysis_import_prompt: Option<(Vec<PathBuf>, AnalysisKind)>,
     analysis_proc_open: bool,
     show_analysis_advanced: bool,
     show_readme_panel: bool,
@@ -336,6 +337,7 @@ impl VnaEguiApp {
             active_plot: PlotSlot::Upper,
             test_left_mode: TestLeftMode::Controls,
             analysis_data_open: true,
+            analysis_import_prompt: None,
             analysis_proc_open: true,
             show_analysis_advanced: false,
             time_window_edit: TimeWindowEdit::default(),
@@ -819,8 +821,9 @@ impl VnaEguiApp {
             (&mut self.upper, display.top, &display.views[0], display.overlays.slots[0].as_slice()),
             (&mut self.lower, display.bottom, &display.views[1], display.overlays.slots[1].as_slice()),
         ];
-        for (panel, trace, view, overlays) in panels.into_iter().chain(third) {
+        for ((panel, trace, view, overlays), slot) in panels.into_iter().chain(third).zip(PlotSlot::ALL) {
             panel.replace_trace(trace);
+            panel.assigned_xy = has_assigned_xy(&self.snapshot, self.snapshot.plot_curves(slot));
             if restore_hold {
                 panel.held_curves.clone_from(&view.held_curves);
                 panel.styles.clear();
@@ -1160,6 +1163,7 @@ impl VnaEguiApp {
                 .filter_map(|(index, name)| self.channel_visible(index, name).then_some(name)).collect::<Vec<_>>(),
             "plots": ([&self.upper, &self.lower].map(|panel| panel.smoke_report(plot::channels_for_plot(view, panel)))),
         });
+        document["built_in_update_manifest"] = vna_formats::updater::built_in_manifest_url().into();
         document["native_dpi"] = serde_json::json!(ctx.input(|input|
             input.viewport().native_pixels_per_point).map(|scale| scale * 96.0));
         document["egui_zoom_factor"] = serde_json::json!(ctx.zoom_factor());
@@ -1212,6 +1216,55 @@ impl VnaEguiApp {
                 egui::FontId::proportional(20.0),
                 Color32::WHITE,
             );
+        }
+    }
+
+    fn choose_analysis_import(&mut self, paths: Vec<PathBuf>) {
+        if paths.iter().any(|path| path.extension().is_some_and(|extension|
+            ["csv", "mat", "dat"].iter().any(|value| extension.eq_ignore_ascii_case(value))))
+        {
+            self.analysis_import_prompt = Some((paths, AnalysisKind::Auto));
+        } else {
+            self.load_user_paths(paths);
+        }
+    }
+
+    fn render_analysis_import_prompt(&mut self, ctx: &egui::Context) {
+        let Some((paths, kind)) = self.analysis_import_prompt.as_mut() else { return; };
+        let mut open = true;
+        let mut accepted = false;
+        let mut cancelled = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        theme::dialog_window(ctx, "导入数据类型").open(&mut open).show(ctx, |ui| {
+            ui.label(if paths.len() == 1 {
+                paths[0].file_name().unwrap_or(paths[0].as_os_str()).to_string_lossy().into_owned()
+            } else {
+                format!("已选 {} 个文件", paths.len())
+            });
+            ui.horizontal(|ui| {
+                for (mode, label) in [(AnalysisKind::Auto, "自动识别"), (AnalysisKind::Time, "时域数据"),
+                    (AnalysisKind::Psd, "PSD 数据"), (AnalysisKind::Transfer, "传递率数据")]
+                {
+                    ui.selectable_value(kind, mode, label);
+                }
+            });
+            ui.horizontal(|ui| {
+                accepted = ui.button("导入").clicked();
+                cancelled |= ui.button("取消").clicked();
+            });
+        });
+        if !open || cancelled {
+            self.analysis_import_prompt = None;
+        } else if accepted {
+            let (paths, kind) = self.analysis_import_prompt.take().unwrap();
+            if kind == AnalysisKind::Auto {
+                self.load_user_paths(paths);
+            } else {
+                if let Some(path) = paths.last() {
+                    self.analysis_plot_mode.remember_input(path);
+                }
+                self.begin_manual_analysis_import();
+                self.runtime.request(Request::LoadAnalysisFiles { paths, kind });
+            }
         }
     }
 
@@ -2347,7 +2400,7 @@ impl VnaEguiApp {
                             egui::Button::new(egui::RichText::new("加载文件").color(Color32::WHITE).strong()).fill(p.accent)).clicked()
                         {
                             let paths = dialogs::open_files("打开振动/频谱数据文件", dialogs::DATA_FILTERS, true);
-                            self.load_user_paths(paths);
+                            self.choose_analysis_import(paths);
                         }
                         if cols[1].add_sized([cols[1].available_width(), control_height],
                             egui::Button::new("加载文件夹").wrap(true)).clicked() {
@@ -4239,17 +4292,32 @@ fn display_from_legacy(
     display
 }
 
+fn has_assigned_xy(snapshot: &Snapshot, ids: &[u64]) -> bool {
+    snapshot.workspace.curves.iter().any(|curve| curve.trace == TraceKind::Xy && ids.contains(&curve.id))
+}
+
 fn sync_workspace_plot(panel: &mut PlotPanelState, slot: PlotSlot, ids: &[u64], previous: &mut Vec<u64>, state: &Snapshot) {
     if ids == previous { return; }
     previous.clear();
     previous.extend_from_slice(ids);
     if let Some(curve) = ids.first().and_then(|id| state.workspace.curves.iter().find(|curve| curve.id == *id)) {
         panel.replace_trace(curve.trace);
+        panel.assigned_xy = has_assigned_xy(state, ids);
         if slot == PlotSlot::Third && curve.trace == TraceKind::Frf {
             panel.log_x = true;
             panel.value_mode = ValueMode::Db;
         }
         panel.reset_view_once = true;
+    } else if panel.assigned_xy {
+        if panel.trace == TraceKind::Xy {
+            panel.replace_trace(match slot {
+                PlotSlot::Upper => TraceKind::Time,
+                PlotSlot::Lower => TraceKind::Psd,
+                PlotSlot::Third => TraceKind::Frf,
+            });
+        } else {
+            panel.assigned_xy = false;
+        }
     }
 }
 
@@ -4667,6 +4735,120 @@ pub(crate) mod tests {
         }
         std::fs::remove_file(sample).unwrap();
         std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn analysis_file_prompt_imports_the_selected_data_type() {
+        let ctx = egui::Context::default();
+        let mut app = VnaEguiApp::new_with_context(&ctx, Options {
+            product: Product::Analysis, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+            report: None, window_size: None,
+        }, Instant::now());
+        let path = std::env::temp_dir().join(format!("vna-import-type-{}.csv", std::process::id()));
+        std::fs::write(&path, "1,-20\n2,0\n3,20\n").unwrap();
+        app.choose_analysis_import(vec![path.clone()]);
+        assert_eq!(app.analysis_import_prompt.as_ref().unwrap().1, AnalysisKind::Auto);
+        let paint = |app: &mut VnaEguiApp, events| ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.))),
+            events, ..Default::default()
+        }, |ctx| app.render_analysis_import_prompt(ctx));
+        let click = |app: &mut VnaEguiApp, label| {
+            paint(app, vec![]);
+            let rendered = paint(app, vec![]);
+            let pos = crate::plot::tests::shape_label(&rendered.shapes, label).unwrap();
+            let mouse = |pressed| egui::Event::PointerButton { pos, pressed,
+                button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            paint(app, vec![egui::Event::PointerMoved(pos), mouse(true)]);
+            paint(app, vec![mouse(false)]);
+        };
+        click(&mut app, "取消");
+        assert!(app.analysis_import_prompt.is_none() && app.runtime.snapshot().tables.is_empty());
+        app.choose_analysis_import(vec![path.clone()]);
+        click(&mut app, "传递率数据");
+        assert_eq!(app.analysis_import_prompt.as_ref().unwrap().1, AnalysisKind::Transfer);
+        click(&mut app, "导入");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let snapshot = loop {
+            let snapshot = app.runtime.snapshot();
+            if !snapshot.busy && snapshot.load_report.as_ref().is_some_and(|report| report.finished) {
+                break snapshot;
+            }
+            assert!(Instant::now() < deadline, "{}", snapshot.status);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        std::fs::remove_file(path).unwrap();
+        assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+        let table = &snapshot.tables[0].imported.0;
+        assert_eq!(table.kind, vna_formats::external_import::Kind::Frf);
+        assert_eq!(table.options.as_ref().unwrap().analysis_kind, Some(AnalysisKind::Transfer));
+        assert!(!table.curves[0].has_transfer_phase());
+    }
+
+    #[test]
+    fn analysis_plot_switches_from_imported_xy_to_time_without_using_lissajous() {
+        let ctx = egui::Context::default();
+        let mut app = VnaEguiApp::new_with_context(&ctx, Options {
+            product: Product::Analysis, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+            report: None, window_size: None,
+        }, Instant::now());
+        let wait = |app: &mut VnaEguiApp, ready: fn(&Snapshot) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                app.sync_snapshot();
+                if !app.snapshot.busy && ready(&app.snapshot) { break; }
+                assert!(Instant::now() < deadline, "{}: {:?}", app.snapshot.status, app.snapshot.error);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let base = std::env::temp_dir().join(format!("vna-plot-source-type-{}", std::process::id()));
+        let xy = base.with_extension("csv");
+        let time = base.with_extension("txt");
+        std::fs::write(&xy, "Frequency,Signal\n1,4\n2,15\n5,7\n").unwrap();
+        std::fs::write(&time, "0 2\n0.01 4\n0.02 1\n").unwrap();
+        app.runtime.request(Request::LoadAnalysisFiles { paths: vec![xy.clone()], kind: AnalysisKind::Auto });
+        wait(&mut app, |snapshot| snapshot.active_table.is_some());
+        assert_eq!(app.upper.trace, TraceKind::Xy);
+        assert!(!app.upper.channel_plane());
+        let display = app.current_display();
+        app.apply_display(&display, true);
+        assert!(!app.upper.channel_plane());
+        let mut csv = Vec::new();
+        app.upper.write_csv(&app.snapshot, PlotSlot::Upper, &app.visible_channels, app.dark, &mut csv).unwrap();
+        let points = csv::Reader::from_reader(csv.as_slice()).records()
+            .map(|row| row.unwrap().iter().map(|value| value.parse::<f64>().unwrap()).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(points, [vec![1., 4.], vec![2., 15.], vec![5., 7.]]);
+        let paint = |app: &mut VnaEguiApp, events| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.))),
+                events, ..Default::default()
+            }, |ctx| { app.render_main_area(ctx, Palette::of(false), false); }).shapes
+        };
+        paint(&mut app, vec![]);
+        let painted = paint(&mut app, vec![]);
+        assert!(plot::tests::shape_label(&painted, "XY 曲线").is_some());
+        assert!(plot::tests::shape_label(&painted, "XY 李萨如").is_none());
+        app.runtime.request(Request::LoadAnalysisFiles { paths: vec![time.clone()], kind: AnalysisKind::Auto });
+        wait(&mut app, |snapshot| snapshot.active_dataset.is_some());
+        assert_eq!(app.upper.trace, TraceKind::Time);
+        assert!(!app.upper.channel_plane());
+        assert_eq!(app.current_display().bottom, TraceKind::Psd);
+        let click = |app: &mut VnaEguiApp, label| {
+            let pos = plot::tests::shape_label(&paint(app, vec![]), label).unwrap();
+            let button = |pressed| egui::Event::PointerButton { pos, pressed,
+                button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            paint(app, vec![egui::Event::PointerMoved(pos), button(true)]);
+            paint(app, vec![button(false)]);
+        };
+        click(&mut app, "Time");
+        click(&mut app, "CumPSD");
+        assert_eq!(app.upper.trace, TraceKind::Cumulative);
+        app.sync_snapshot();
+        assert_eq!(app.upper.trace, TraceKind::Cumulative);
+        std::fs::remove_file(xy).unwrap();
+        std::fs::remove_file(time).unwrap();
     }
 
     #[test]
@@ -7622,6 +7804,7 @@ impl VnaEguiApp {
             self.page = NavPage::Modal;
         }
         self.render_device_dialog(ctx);
+        self.render_analysis_import_prompt(ctx);
         self.render_acquisition_setup(ctx, p);
         if let Some((session, path)) = self.acq_state.render_dasp_dialog(ctx, &self.session_draft, !working, p, &mut self.status_toast) {
             if let Some(directory) = path.parent().filter(|directory| !directory.as_os_str().is_empty()) {
