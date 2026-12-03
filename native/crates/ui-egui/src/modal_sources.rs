@@ -26,6 +26,7 @@ struct SharedSource {
 pub(super) struct PreviewRow<'a> {
     pub mapping: Row,
     pub axes: [Option<PreviewAxis<'a>>; 3],
+    pub expected: [bool; 3],
 }
 
 pub(super) enum PreviewAxis<'a> {
@@ -312,6 +313,7 @@ impl ModalViewState {
 
     pub(super) fn preview_rows(&self, snapshot: &Snapshot) -> Vec<PreviewRow<'_>> {
         let sources = self.mapping_sources(snapshot);
+        let reference_axis = self.identification_axis();
         self.point_mappings().filter(|(row, _)| row.enabled).map(|(mapping, location)| {
             let aliases = mapping_aliases(&sources, &mapping.file_name);
             let requested = key(&mapping.file_name);
@@ -324,11 +326,18 @@ impl ModalViewState {
                 .filter(|entry| embedded.is_none() && !exact
                     || key(&entry.source.to_string_lossy()) == key(path));
             let identity = entry.map_or_else(|| key(path), |entry| key(&entry.source.to_string_lossy()));
+            let options = self.file_options.get(&identity);
+            let configured_force = options.and_then(|options| options.force_key.as_deref());
+            let expected = std::array::from_fn(|axis| {
+                let force_axis = options.and_then(|options| options.force_axis)
+                    .or_else(|| location.indices[axis].and_then(|index| self.rows[index].measurement.force_axis));
+                mapping.channels[axis] != 0 && !identity.is_empty()
+                    && force_axis.map_or(true, |axis| axis == reference_axis)
+            });
             let axes = std::array::from_fn(|axis| {
+                if !expected[axis] { return None; }
                 let channel = mapping.channels[axis];
                 let bound = location.indices[axis].map(|index| &self.rows[index].measurement);
-                let configured_force = self.file_options.get(&identity)
-                    .and_then(|options| options.force_key.as_deref());
                 let force = configured_force.or_else(|| bound.map(|source| source.force_key.as_str()));
                 let embedded = embedded.and_then(|path| self.embedded_transfers(path).find(|source|
                     point_map::channel_number(&source.response_key) == Some(channel)
@@ -339,7 +348,6 @@ impl ModalViewState {
                     return Some(PreviewAxis::Transfer(transfer));
                 }
                 if ambiguous { return None; }
-                if channel == 0 || identity.is_empty() { return None; }
                 let embedded = self.sources.autospectra.iter().find(|source| {
                     source.channel == channel && key(&source.file_name) == identity
                 });
@@ -347,7 +355,7 @@ impl ModalViewState {
                     .or_else(|| entry.and_then(|entry| file_autospectrum(snapshot, entry, channel)).map(Cow::Owned))?;
                 Some(PreviewAxis::Spectrum(spectrum))
             });
-            PreviewRow { mapping, axes }
+            PreviewRow { mapping, axes, expected }
         }).collect()
     }
 
@@ -1436,39 +1444,77 @@ mod tests {
     }
 
     #[test]
-    fn single_frequency_preview_requires_a_common_reference_across_files() {
-        let (runtime, snapshot, path) = sample_snapshot();
-        let mut state = ModalViewState::default();
-        state.sync_modal_sources(&snapshot);
-        let mut source = state.rows[0].measurement.clone();
-        let source_key = key(&source.file_name);
-        source.point = "P2".into();
-        source.coordinates = [2., 0., 0.];
-        source.file_name = "separate-file.vna".into();
-        let second_key = key(&source.file_name);
-        state.rows.push(ModalRow { measurement: source.clone(), enabled: true });
-        state.sources.embedded = Arc::new(vec![source]);
-        state.frequency_draft_hz = 10.;
-        state.extract_frequency_shape(&snapshot).unwrap();
-        assert!(state.amplitude_only_preview());
-        assert!(state.start_animation(&snapshot).is_err());
-        for id in [source_key, second_key] {
-            state.file_options.insert(id, FileOptions {
-                phase_reference: Some("hammer P1 +X".into()), ..Default::default()
-            });
+    fn modal_peak_search_and_animation_share_the_selected_axis_of_a_sixty_file_mapping() {
+        let (runtime, initial, path) = sample_snapshot();
+        let prefix = std::env::temp_dir().join(format!("vna-modal-direction-groups-{}", std::process::id()));
+        let mut paths = Vec::with_capacity(59);
+        let mut mappings = Vec::with_capacity(60);
+        for (axis, direction) in ["X", "Y", "Z"].into_iter().enumerate() {
+            for point in 1..=20 {
+                let source = if axis == 0 && point == 1 {
+                    path.clone()
+                } else {
+                    let file = prefix.with_extension(format!("{direction}-P{point}.vna"));
+                    std::fs::copy(&path, &file).unwrap();
+                    paths.push(file.clone());
+                    file
+                };
+                let mut channels = [0; 3];
+                let mut factors = [1.; 3];
+                channels[axis] = 2;
+                if point == 2 {
+                    factors[axis] = -2.;
+                }
+                mappings.push(Row {
+                    point: format!("P{point}"), file_name: source.to_string_lossy().into_owned(),
+                    channels, factors, blank_coordinates: [false; 3],
+                    coordinates: [f64::from(point - 1), 0., 0.], enabled: true,
+                });
+            }
         }
-        state.extract_frequency_shape(&snapshot).unwrap();
-        assert!(!state.amplitude_only_preview());
+        runtime.request(Request::LoadModalFiles { files: FilesToLoad::Paths(paths.clone()) });
+        let loaded = wait(&runtime, initial.revision);
+        for path in paths {
+            std::fs::remove_file(path).unwrap();
+        }
+        assert_eq!(loaded.datasets.len(), 60);
+        let mut state = ModalViewState::default();
+        state.sync_modal_sources(&loaded);
+        let table = prefix.with_extension("csv");
+        point_map::save(&table, &mappings).unwrap();
+        let mapped = state.load_mapping(&table, &loaded);
+        std::fs::remove_file(table).unwrap();
+        let (responses, missing, conflicts) = mapped.unwrap();
+        assert_eq!(responses, 60);
+        assert!(missing.is_empty() && conflicts.is_empty());
+        let mut snapshot = loaded;
+        for axis in 0..3 {
+            state.set_reference_axis(axis);
+            assert!(state.preview_shape.is_none());
+            assert_eq!(state.candidate_request().curves.len(), 20);
+            state.check_file_references(&snapshot, false).unwrap();
+            state.submit_candidate_search(&runtime);
+            snapshot = wait(&runtime, snapshot.revision);
+            state.sync_from_snapshot(&snapshot);
+            assert!(!state.automatic_candidates().is_empty());
+            assert_eq!(state.target_freq_hz, state.automatic_candidates()[0]);
+            state.start_animation(&snapshot).unwrap();
+            assert!(state.playing && state.can_export_gif());
+            let preview = state.single_frequency.as_ref().unwrap();
+            assert!(preview.quality.is_empty());
+            assert_eq!(preview.shape.points.len(), 20);
+            for point in &preview.shape.points {
+                let mut expected = [Complex64::default(); 3];
+                expected[axis] = Complex64::new(if point.label == "P2" { -2. } else { 1. }, 0.);
+                for (actual, expected) in point.displacement.iter().zip(expected) {
+                    assert!((*actual - expected).norm() < 1e-12);
+                }
+            }
+        }
+        // An old draft may already hold an amplitude-only preview.
+        state.single_frequency.as_mut().unwrap().quality.amplitude_only = true;
         state.start_animation(&snapshot).unwrap();
-        let session = path.with_file_name(format!("phase-reference-{}.vnamodal", std::process::id()));
-        runtime.request(Request::SaveModalSession {
-            path: session.clone(), draft: state.for_project().unwrap(), lines: vec![], source_paths: state.file_paths(),
-        });
-        wait(&runtime, snapshot.revision);
-        let restored = vna_formats::modal::load(&session).unwrap();
-        std::fs::remove_file(session).unwrap();
-        assert_eq!(restored.file_options, state.file_options);
-        assert!(!restored.preview_views.single_frequency.unwrap().quality.amplitude_only);
+        assert!(state.single_frequency.as_ref().unwrap().quality.is_empty());
     }
 
     #[test]

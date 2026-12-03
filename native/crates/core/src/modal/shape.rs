@@ -18,9 +18,7 @@ pub struct PreviewSpectrum<'a> {
     pub frequency: &'a [f64],
     pub values: &'a [Option<Complex64>],
     pub coherence: &'a [Option<f64>],
-    pub reference: Option<(&'a str, &'a str)>,
     pub autospectrum: bool,
-    pub shared_phase_reference: Option<&'a str>,
 }
 
 impl<'a> From<&'a Measurement> for PreviewSpectrum<'a> {
@@ -29,7 +27,7 @@ impl<'a> From<&'a Measurement> for PreviewSpectrum<'a> {
             point: &measurement.point, coordinates: measurement.coordinates, axis: measurement.axis,
             factor: measurement.response_factor, force_factor: measurement.force_factor,
             frequency: &measurement.frequency_hz, values: &measurement.values, coherence: &measurement.coherence,
-            reference: Some((&measurement.file_name, &measurement.force_key)), autospectrum: false, shared_phase_reference: None,
+            autospectrum: false,
         }
     }
 }
@@ -108,23 +106,16 @@ impl Shape {
                 actual_frequency = grid[nearest_spectrum_bin(grid, target_hz).unwrap()];
             }
         }
-        #[derive(PartialEq, Eq)]
-        enum Reference<'a> {
-            File(String, &'a str),
-            Shared(&'a str),
-        }
-        struct Sample<'a> {
+        struct Sample {
             value: Complex64,
             sign: f64,
             coherence: Option<f64>,
-            reference: Option<Reference<'a>>,
-            file_reference: Option<(String, &'a str)>,
             autospectrum: bool,
         }
         struct Group<'a> {
             label: &'a str,
             coordinates: [f64; 3],
-            components: [Option<Sample<'a>>; 3],
+            components: [Option<Sample>; 3],
         }
         let mut groups: Vec<Group<'a>> = Vec::new();
         let mut by_point = HashMap::new();
@@ -172,13 +163,9 @@ impl Shape {
             if !value.re.is_finite() || !value.im.is_finite() {
                 return Err(Error::Invalid(format!("{label}：单频点换算溢出或数据无效")));
             }
-            let file_reference = source.reference.filter(|(file, force)| !file.trim().is_empty() && !force.trim().is_empty())
-                .map(|(file, force)| (file.trim().replace('\\', "/").to_lowercase(), force));
-            let reference = file_reference.as_ref().map(|(file, force)| source.shared_phase_reference
-                .map_or_else(|| Reference::File(file.clone(), force), Reference::Shared));
             let component = &mut group.components[axis];
-            if component.as_ref().map_or(true, |old| (!source.autospectrum, reference.is_some(), coherence) > (!old.autospectrum, old.reference.is_some(), old.coherence)) {
-                *component = Some(Sample { value, sign: source.factor.signum(), coherence, reference, file_reference, autospectrum: source.autospectrum });
+            if component.as_ref().map_or(true, |old| (!source.autospectrum, coherence) > (!old.autospectrum, old.coherence)) {
+                *component = Some(Sample { value, sign: source.factor.signum(), coherence, autospectrum: source.autospectrum });
             }
         }
         struct RowGroup {
@@ -221,11 +208,7 @@ impl Shape {
         let first = samples.clone().find(|sample| sample.value != Complex64::default()).ok_or_else(|| {
             Error::Invalid(format!("{actual_frequency} Hz 没有可用的非零谱数据，请检查频率覆盖和缺测方向"))
         })?;
-        let mut force_by_file = HashMap::new();
-        let multiple_references_in_file = samples.clone().filter_map(|sample| sample.file_reference.as_ref())
-            .any(|(file, force)| force_by_file.insert(file, force).is_some_and(|previous| previous != force));
-        let amplitude_only = multiple_references_in_file || first.reference.is_none()
-            || samples.clone().any(|sample| sample.reference != first.reference);
+        let amplitude_only = first.autospectrum;
         let reference = first.value * first.sign;
         let amplitude = samples.map(|sample| sample.value.norm()).fold(0.0_f64, f64::max);
         let mut quality = PreviewQuality { amplitude_only, ..Default::default() };

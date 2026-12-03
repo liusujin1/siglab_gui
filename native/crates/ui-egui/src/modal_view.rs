@@ -299,7 +299,11 @@ impl ModalViewState {
         }) {
             self.driving_index = index;
         }
-        self.candidates_stale = true;
+        self.aggregate_frf = None;
+        self.candidate_plot_data = None;
+        if self.single_frequency.is_some() {
+            self.drop_preview();
+        }
         self.mark_fit_changed();
     }
 
@@ -756,28 +760,26 @@ impl ModalViewState {
             .chain(self.rows.iter().map(|row| (row.measurement.point.as_str(), row.measurement.coordinates)));
         let rows = self.preview_rows(snapshot);
         let coordinates = point_map::resolved_coordinates(rows.iter().map(|row| &row.mapping));
-        let state = &*self;
         let samples = rows.iter().flat_map(|row| row.axes.iter().enumerate().filter_map(move |(axis, source)| {
             Some(match source.as_ref()? {
                 sources::PreviewAxis::Transfer(source) => shape::PreviewSpectrum {
                     // Engineering/reference calibration belongs to formal identification.
                     point: &row.mapping.point, coordinates: row.mapping.coordinates, axis,
                     factor: row.mapping.factors[axis], force_factor: 1.,
-                    shared_phase_reference: state.phase_reference_for(source),
                     ..source.as_ref().into()
                 },
                 sources::PreviewAxis::Spectrum(source) => shape::PreviewSpectrum {
                     point: &row.mapping.point, coordinates: row.mapping.coordinates, axis,
                     factor: row.mapping.factors[axis], force_factor: 1.,
                     frequency: &source.frequency_hz, values: &source.values, coherence: &[],
-                    reference: None, autospectrum: true, shared_phase_reference: None,
+                    autospectrum: true,
                 },
             })
         }));
         let point_rows = rows.iter().map(|row| shape::PreviewPointRow {
             point: &row.mapping.point,
             coordinates: coordinates.get(&row.mapping.point.trim().to_uppercase()).copied(),
-            expected: row.mapping.channels.map(|channel| channel != 0 && !row.mapping.file_name.trim().is_empty()),
+            expected: row.expected,
         }).collect::<Vec<_>>();
         let (shape, base_scale, quality) = Shape::from_frequency_rows(
             samples, self.target_freq_hz, geometry, &self.active_lines(), &point_rows,
@@ -807,12 +809,6 @@ impl ModalViewState {
         Ok(())
     }
 
-    fn phase_reference_for(&self, source: &Measurement) -> Option<&str> {
-        self.file_options.get(&vna_formats::modal::file_key(&source.file_name))
-            .filter(|options| options.force_key.as_ref().map_or(true, |key| key == &source.force_key))
-            .and_then(|options| options.phase_reference.as_deref())
-    }
-
     fn amplitude_only_preview(&self) -> bool {
         self.single_frequency.as_ref().is_some_and(|preview| preview.quality.amplitude_only)
     }
@@ -830,11 +826,11 @@ impl ModalViewState {
             if !matches!(self.preview_result, Some(PreviewResult::Fitted(_))) {
                 return Err(Error::Invalid("没有可导出的模态振型".into()));
             }
-        } else if self.preview_shape.is_none() {
+        } else if self.preview_shape.is_none() || self.amplitude_only_preview() {
             self.extract_frequency_shape(snapshot)?;
         }
         if self.amplitude_only_preview() {
-            return Err(Error::Invalid("当前只有幅值可用。动画和 GIF 需要共同相位参考的 FRF".into()));
+            return Err(Error::Invalid("当前频点只有自谱幅值，动画和 GIF 需要复数 FRF".into()));
         }
         if !self.can_export_gif() {
             return Err(Error::Invalid("结果待更新，请重新计算后预览".into()));
@@ -1908,7 +1904,7 @@ pub fn render_modal_page(
                             });
                         }
                         if theme::centered_button(&mut cols[2], size,
-                            (preview_enabled || state.preview_shape.is_some()) && !state.amplitude_only_preview(),
+                            preview_enabled || (state.preview_shape.is_some() && !state.amplitude_only_preview()),
                             egui::Button::new("动画预览")).clicked() {
                             *status_toast = Some(match state.start_animation(snapshot) {
                                 Ok(()) => "正在预览模态动画".into(),
@@ -1950,7 +1946,7 @@ pub fn render_modal_page(
 
                     if let Some(preview) = &state.single_frequency {
                         if preview.quality.amplitude_only {
-                            ui.label("相位参考无法核验或含自谱，仅显示幅值");
+                            ui.label("当前频点只有幅值");
                         }
                         let missing = &preview.quality.missing_directions;
                         if !missing.is_empty() {

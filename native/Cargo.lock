@@ -2339,7 +2339,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vna-app-runtime"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "vna-core",
  "vna-daq",
@@ -2351,7 +2351,7 @@ dependencies = [
 
 [[package]]
 name = "vna-apps"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "csv",
  "num-complex",
@@ -2367,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "vna-core"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "find_peaks",
  "levenberg-marquardt",
@@ -2384,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "vna-daq"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "serde",
  "serde_json",
@@ -2396,7 +2396,7 @@ dependencies = [
 
 [[package]]
 name = "vna-formats"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "calamine",
  "chrono",
@@ -2421,7 +2421,7 @@ dependencies = [
 
 [[package]]
 name = "vna-ui"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "clipboard-win",
  "csv",
@@ -2438,7 +2438,7 @@ dependencies = [
 
 [[package]]
 name = "vna-ui-egui"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "ab_glyph",
  "clipboard-win",

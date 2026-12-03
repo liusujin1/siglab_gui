@@ -13,8 +13,6 @@ pub struct FileOptions {
     pub response_unit: Option<String>,
     pub response_factor: f64,
     pub force_axis: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub phase_reference: Option<String>,
 }
 
 impl Default for FileOptions {
@@ -26,7 +24,6 @@ impl Default for FileOptions {
             response_unit: None,
             response_factor: 1.,
             force_axis: None,
-            phase_reference: None,
         }
     }
 }
@@ -57,7 +54,6 @@ pub(crate) fn validate_file_options(options: &FileOptionsMap) -> Result<()> {
             || entry.force_unit.as_ref().is_some_and(|unit| !matches!(unit.as_str(), "N" | "kN" | "mN"))
             || entry.response_unit.as_ref().is_some_and(|unit| vna_core::units::motion(unit).is_none())
             || !valid_factor(entry.force_factor) || !valid_factor(entry.response_factor)
-            || entry.phase_reference.as_ref().is_some_and(|id| id.trim().is_empty() || id.len() > 128)
             || entry.force_axis.is_some_and(|axis| axis > 2)
     }) {
         return Err(Error::Invalid("模态文件的校准参数或力参考无效".into()));

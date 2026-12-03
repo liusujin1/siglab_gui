@@ -139,7 +139,6 @@ pub(super) fn read(
             force_axis: ["X", "Y", "Z"]
                 .iter()
                 .position(|axis| stored["force_axis"] == *axis),
-            phase_reference: None,
         };
         if settings != FileOptions::default() {
             options.insert(file_key(path), settings);
