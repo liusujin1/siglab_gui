@@ -11,6 +11,7 @@ pub use fit::{lsfd,fit_selected,fit_local,remove_modes,LocalPreview};
 
 pub const ALGORITHM:&str="complex-zoom-lscf-v2";
 pub const MAX_MODAL_VALUES: usize = 16_000_000;
+pub const MAX_MAPPED_RESPONSES: usize = 384;
 pub(crate) fn cancelled(cancel:&std::sync::atomic::AtomicBool)->crate::Result<()> {
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         Err(crate::Error::Invalid("已取消模态识别".into()))

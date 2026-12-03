@@ -101,6 +101,8 @@ pub struct ModalViewState {
     line_table: LineTable,
     point_table: point_table::PointTable,
     sources: sources::ModalSources,
+    session_picker: Option<sources::SessionPicker>,
+    session_directory: Option<PathBuf>,
     pending_session_import: Option<(PathBuf, bool)>,
     mapping_report: Option<String>,
     file_options: FileOptionsMap,
@@ -171,6 +173,8 @@ impl Default for ModalViewState {
             line_table: LineTable::default(),
             point_table: point_table::PointTable::default(),
             sources: sources::ModalSources::default(),
+            session_picker: None,
+            session_directory: None,
             pending_session_import: None,
             mapping_report: None,
             file_options: FileOptionsMap::default(),
@@ -927,7 +931,9 @@ impl ModalViewState {
         if let Some(document) = &snapshot.modal_document {
             let identity = Arc::downgrade(document);
             if !self.last_document.as_ref().is_some_and(|previous| previous.ptr_eq(&identity)) {
+                let session_directory = self.session_directory.take();
                 *self = Self::default();
+                self.session_directory = session_directory;
                 self.sources.embedded.clone_from(&document.embedded_sources);
                 self.sources.autospectra.clone_from(&document.embedded_autospectra);
                 self.file_options.clone_from(&document.file_options);
@@ -1266,13 +1272,13 @@ fn render_3d_canvas(ui: &mut egui::Ui, state: &mut ModalViewState, p: Palette, h
                         Color32::from_rgba_unmultiplied(255, 255, 255, (120.0 + 70.0 * near) as u8),
                     );
                 }
-                if state.show_labels {
+                if state.showing_skeleton && state.show_labels {
                     painter.text(
                         center + Vec2::new(7.5, -7.5),
                         egui::Align2::LEFT_BOTTOM,
                         &pt.label,
-                        egui::FontId::proportional(if state.showing_skeleton { 11.5 } else { 10.5 }),
-                        if state.showing_skeleton { p.text } else { p.muted_text },
+                        egui::FontId::proportional(11.5),
+                        p.text,
                     );
                 }
             }
@@ -2599,6 +2605,29 @@ mod tests {
         let _ = paint(&mut state, vec![key(egui::Key::Home, Modifiers::CTRL)], Modifiers::CTRL);
         assert_eq!(state.result_rows.current, Some((0, 0)));
         assert_eq!(state.preview_result, Some(PreviewResult::Fitted(3)));
+    }
+
+    #[test]
+    fn modal_canvas_draws_point_numbers_only_in_the_structure_layout() {
+        let context = egui::Context::default();
+        let mut state = ModalViewState {
+            rows: vec![ModalRow { measurement: measurement("P0", 0.), enabled: true }],
+            ..Default::default()
+        };
+        state.rebuild_skeleton(false);
+        state.prepare_animation_shape(&Snapshot::default()).unwrap();
+        for showing_skeleton in [true, false] {
+            state.showing_skeleton = showing_skeleton;
+            let output = context.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 430.))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_3d_canvas(ui, &mut state, Palette::of(false), 220.);
+                });
+            });
+            assert_eq!(crate::plot::tests::shape_label(&output.shapes, "P0").is_some(), showing_skeleton);
+        }
     }
 
     #[test]

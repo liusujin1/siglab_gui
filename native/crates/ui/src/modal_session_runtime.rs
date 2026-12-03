@@ -1,6 +1,6 @@
 use super::{
-    activate_dataset, activate_table, clear_data_selection, prepare_entry, update, AnalysisOptions,
-    AtomicBool, DatasetEntry, Error, Mutex, Ordering, Path, Result, Snapshot,
+    activate_dataset, activate_table, clear_data_selection, prepare_entry, release_data_sources,
+    update, AnalysisOptions, AtomicBool, DatasetEntry, Error, Mutex, Ordering, Path, Result, Snapshot,
 };
 use std::{collections::BTreeSet, sync::Arc};
 use vna_core::{traces::TraceKind, workspace::Workspace};
@@ -18,14 +18,15 @@ pub(super) fn load(
         return Ok(());
     }
     let previous: BTreeSet<_> = previous_dataset_ids.iter().copied().collect();
-    let snapshot = state
+    let mut snapshot = state
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone();
     let mut remaining: Vec<_> = snapshot
         .datasets
-        .into_iter()
+        .iter()
         .filter(|entry| !previous.contains(&entry.id))
+        .cloned()
         .collect();
     let incoming_data = sources
         .iter()
@@ -42,15 +43,18 @@ pub(super) fn load(
             )
         },
     );
-    if sources.len() + remaining.len() > 64 || samples > 16_000_000 || bins > 16_000_000 {
-        return Err(Error::Invalid(
-            "导入后数据量超出限制，请先关闭不使用的数据集".into(),
-        ));
+    let limit = vna_formats::project::MAX_DATA_SOURCES;
+    if sources.len() + remaining.len() > limit {
+        return Err(Error::Invalid(format!("导入模态会话后将超过 {limit} 个数据源，请先关闭不使用的数据集")));
+    }
+    if samples > 16_000_000 || bins > 16_000_000 {
+        return Err(Error::Invalid("导入模态会话后，原始采样或归档频点将超过 1600 万，请先关闭不使用的数据集".into()));
     }
     let mut candidate = workspace
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone();
+    let (removed, _) = release_data_sources(&mut snapshot, &mut candidate, |entry| previous.contains(&entry.id), |_| false);
     let mut all_curves = Vec::new();
     let mut staged = Vec::with_capacity(sources.len());
     let mut next = snapshot.next_dataset_id;
@@ -132,7 +136,7 @@ pub(super) fn load(
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let published = changed.then(|| {
+    let published = (changed || removed > 0).then(|| {
         let document = Arc::clone(&candidate.document);
         let undo = candidate.can_undo();
         let redo = candidate.can_redo();
@@ -144,6 +148,16 @@ pub(super) fn load(
             view.workspace = workspace;
             view.workspace_can_undo = undo;
             view.workspace_can_redo = redo;
+        }
+        if removed > 0 {
+            view.workspace_upper = snapshot.workspace_upper;
+            view.workspace_lower = snapshot.workspace_lower;
+            view.workspace_third = snapshot.workspace_third;
+            view.workspace_result_plot = snapshot.workspace_result_plot;
+            view.log_upper = snapshot.log_upper;
+            view.log_lower = snapshot.log_lower;
+            view.log_third = snapshot.log_third;
+            view.log_page = snapshot.log_page;
         }
         view.datasets = remaining;
         view.next_dataset_id = next;

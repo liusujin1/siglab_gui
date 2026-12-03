@@ -525,9 +525,12 @@ pub(crate) fn validate_embedded_autospectra(sources: &[Autospectrum]) -> Result<
             || !finite(&source.frequency_hz)
             || source.frequency_hz.windows(2).any(|pair| pair[0] >= pair[1])
             || source.values.iter().flatten().any(|value| !value.re.is_finite() || !value.im.is_finite())
-            || identities.len() > 256 || bins > vna_core::modal::MAX_MODAL_VALUES {
-            return Err(invalid());
+        {
+            return Err(Error::Invalid(format!("{}：通道 {} 的内嵌自谱无效或重复", source.file_name, source.channel)));
         }
+    }
+    if bins > modal::MAX_MODAL_VALUES {
+        return Err(Error::Invalid("模态会话的内嵌自谱超过 1600 万个频点".into()));
     }
     Ok(())
 }
@@ -546,7 +549,7 @@ pub(crate) fn validate_embedded_sources(sources: &[Measurement]) -> Result<()> {
     }) {
         return Err(invalid());
     }
-    validate_draft(sources, &vec![true; sources.len()], 0, None)
+    validate_measurement_spectra(sources, "内嵌 FRF")
 }
 fn invalid()->Error{Error::Invalid("模态会话维度、数值或版本无效".into())}
 pub(crate) fn valid_local_frequency(value: f64) -> bool { value.is_finite() && value > 0. }
@@ -554,22 +557,31 @@ fn finite(values:&[f64])->bool{values.iter().all(|v|v.is_finite())}
 fn complex(values:&[Complex64])->bool{values.iter().all(|v|v.re.is_finite()&&v.im.is_finite())}
 pub(crate) fn validate_draft(measurements: &[Measurement], included: &[bool], driving: usize,
     camera: Option<&Camera>) -> Result<()> {
-        if measurements.is_empty() || measurements.len() > 256 || driving >= measurements.len()
-            || included.len() != measurements.len()
-            || measurements.iter().try_fold(0usize, |count, value| count.checked_add(value.values.len()))
-                .map_or(true, |count| count > vna_core::modal::MAX_MODAL_VALUES) {
-            return Err(invalid());
-        }
-        for m in measurements {
+    if measurements.is_empty() || measurements.len() > modal::MAX_MAPPED_RESPONSES
+        || driving >= measurements.len() || included.len() != measurements.len() {
+        return Err(Error::Invalid(format!("模态测点映射或驱动点无效，最多支持 {} 条测点响应", modal::MAX_MAPPED_RESPONSES)));
+    }
+    validate_measurement_spectra(measurements, "测点响应")?;
+    if let Some(camera) = camera { camera.project(&[[0.; 3]], 640., 480.)?; }
+    Ok(())
+}
+
+fn validate_measurement_spectra(measurements: &[Measurement], kind: &str) -> Result<()> {
+    if measurements.iter().fold(0usize, |count, value| count.saturating_add(value.values.len()))
+        > modal::MAX_MODAL_VALUES {
+        return Err(Error::Invalid(format!("模态会话的{kind}超过 1600 万个频点")));
+    }
+    for m in measurements {
             if m.axis>2||m.force_axis.is_some_and(|axis|axis>2)||!finite(&m.coordinates)||m.frequency_hz.len()!=m.values.len()||m.values.len()<2
                 ||!finite(&m.frequency_hz)||m.frequency_hz.windows(2).any(|p|p[1]<=p[0])
                 ||m.values.iter().flatten().any(|v|!v.re.is_finite()||!v.im.is_finite())
                 ||!m.response_factor.is_finite()||m.response_factor==0.||!m.force_factor.is_finite()||m.force_factor<=0.
                 ||(!m.coherence.is_empty()&&m.coherence.len()!=m.values.len())
-                ||m.coherence.iter().flatten().any(|v|!v.is_finite()||!(0.0..=1.0).contains(v)){return Err(invalid());}
+                ||m.coherence.iter().flatten().any(|v|!v.is_finite()||!(0.0..=1.0).contains(v)){
+            return Err(Error::Invalid(format!("{} · {}：{kind}的频率、标定或相干性无效", m.file_name, m.label)));
         }
-        if let Some(camera) = camera { camera.project(&[[0.; 3]], 640., 480.)?; }
-        Ok(())
+    }
+    Ok(())
 }
 impl Document{
     pub fn validate(&self)->Result<()>{
@@ -633,7 +645,7 @@ pub(crate) fn validate_results(identified: Option<&Identified>, candidates: Opti
             let n=result.frequency_hz.len();
             if n<8||!finite(&result.frequency_hz)||result.frequency_hz[0]<=0.||result.frequency_hz.windows(2).any(|p|p[1]<=p[0])
                 ||result.indicator_db.len()!=n||result.indicator_db.iter().flatten().any(|v|!v.is_finite())
-                ||result.labels.is_empty()||result.labels.len()>256||result.candidates.len()>200||result.poles.len()>100_000{return Err(invalid());}
+                ||result.labels.is_empty()||result.labels.len()>modal::MAX_MAPPED_RESPONSES||result.candidates.len()>200||result.poles.len()>100_000{return Err(invalid());}
             for row in &result.candidates{
                 if !finite(&[row.frequency_hz,row.score])||row.frequency_hz<result.frequency_hz[0]||row.frequency_hz>result.frequency_hz[n-1]
                     ||row.channels.iter().any(|i|*i>=result.labels.len())||row.methods.is_empty()||row.families.is_empty()
@@ -932,9 +944,12 @@ pub fn save_with_analysis(path: &Path, document: &Document, sources: &[AnalysisA
     if let Some(last_mode) = last_mode { state.insert("last_mode".into(), last_mode); }
     let encoded=encoder.object(state);
     let wire=json!({"format":"vianalysis-modal","version":1,"state":encoded});
+    let wire = serde_json::to_vec(&wire)?;
+    let total = encoder.arrays.iter().fold(wire.len() as u64, |bytes, (_, data)| bytes.saturating_add(data.len() as u64));
+    check_archive_limits(encoder.arrays.len() + 1, total, wire.len() as u64)?;
     session::atomic_write(path,|file|{
         let mut archive=zip::ZipWriter::new(file);let options=zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        archive.start_file("session.json",options).map_err(format_error)?;serde_json::to_writer(&mut archive,&wire)?;
+        archive.start_file("session.json",options).map_err(format_error)?;archive.write_all(&wire)?;
         for (name,data) in &encoder.arrays{archive.start_file(name,options).map_err(format_error)?;archive.write_all(data)?;}
         archive.finish().map_err(format_error)?;Ok(())
     })
@@ -963,19 +978,30 @@ fn decode(value:&Value,arrays:&BTreeMap<String,Vec<u8>>,depth:usize)->Result<Val
         _=>Err(Error::Invalid(format!("未知模态会话类型：{kind}"))),
     }
 }
+const MAX_SESSION_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_SESSION_METADATA_BYTES: u64 = 256 * 1024 * 1024;
+
+fn check_archive_limits(entries: usize, total: u64, metadata: u64) -> Result<()> {
+    if entries > 10_000 || total > MAX_SESSION_BYTES || metadata > MAX_SESSION_METADATA_BYTES {
+        return Err(Error::Invalid("模态会话超过存档容量（总计 512 MiB、会话信息 256 MiB 或 10000 项），请分批保存".into()));
+    }
+    Ok(())
+}
+
 fn read_archive(path: &Path) -> Result<Value> {
     let mut archive=zip::ZipArchive::new(File::open(path)?).map_err(format_error)?;
-    if archive.len()>10000{return Err(invalid());}
+    let entries = archive.len();
+    check_archive_limits(entries, 0, 0)?;
     let mut total=0u64;let mut arrays=BTreeMap::new();let mut wire=None;let mut names=HashSet::new();
-    for i in 0..archive.len(){
+    for i in 0..entries{
         let mut entry=archive.by_index(i).map_err(format_error)?;
         total=total.checked_add(entry.size()).ok_or_else(invalid)?;
-        if total>512*1024*1024||entry.enclosed_name().is_none()||!names.insert(entry.name().to_string()){return Err(invalid());}
+        check_archive_limits(entries, total, if entry.name() == "session.json" { entry.size() } else { 0 })?;
+        if entry.enclosed_name().is_none()||!names.insert(entry.name().to_string()){return Err(invalid());}
         if entry.name()=="session.json"{
-            if entry.size()>256*1024*1024{return Err(invalid());}
-            wire=Some(serde_json::from_reader((&mut entry).take(256*1024*1024+1))?);
+            wire=Some(serde_json::from_reader((&mut entry).take(MAX_SESSION_METADATA_BYTES+1))?);
         }else if entry.name().starts_with("arrays/")&&entry.name().ends_with(".npy"){
-            let mut bytes=vec![];(&mut entry).take(512*1024*1024+1).read_to_end(&mut bytes)?;
+            let mut bytes=vec![];(&mut entry).take(MAX_SESSION_BYTES+1).read_to_end(&mut bytes)?;
             arrays.insert(entry.name().to_string(),bytes);
         }
     }

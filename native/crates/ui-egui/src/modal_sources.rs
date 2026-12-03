@@ -1,4 +1,7 @@
 use super::{defaults::default_channels, ModalRow, ModalViewState};
+#[path = "modal_session_picker.rs"]
+mod session_picker;
+pub(super) use session_picker::SessionPicker;
 use crate::{batch_targets::Selection, dialogs, theme};
 use std::{
     borrow::Cow,
@@ -7,7 +10,7 @@ use std::{
     sync::{Arc, Weak},
 };
 use num_complex::Complex64;
-use vna_core::{modal::Measurement, Dataset, Error, Result};
+use vna_core::{modal::{Measurement, MAX_MAPPED_RESPONSES}, Dataset, Error, Result};
 use vna_formats::{modal::{file_key as key, matches_source, selected_force, Autospectrum, EmbeddedAutospectra, EmbeddedSources}, point_map::{self, Row}};
 use vna_ui::{
     modal_inputs::{file_autospectrum, file_measurements, file_preview_transfer, is_modal_file, workspace_measurements, FilesToLoad},
@@ -205,6 +208,7 @@ impl ModalViewState {
     }
 
     pub(crate) fn begin_session_import(&mut self, path: PathBuf, snapshot: &Snapshot, runtime: &Runtime) -> bool {
+        self.session_directory = path.parent().map(Path::to_path_buf);
         self.sync_modal_sources(snapshot);
         if self.file_paths().is_empty() {
             runtime.request(Request::LoadModalSession { path, previous_dataset_ids: self.previous_session_dataset_ids() });
@@ -218,6 +222,12 @@ impl ModalViewState {
     pub(crate) fn render_session_import_confirmation(
         &mut self, ctx: &egui::Context, snapshot: &Snapshot, runtime: &Runtime,
     ) -> bool {
+        if let Some(picker) = &mut self.session_picker {
+            let (path, open) = picker.render(ctx, snapshot.busy);
+            if !open { self.session_picker = None; }
+            if let Some(path) = path { return self.begin_session_import(path, snapshot, runtime); }
+            return false;
+        }
         let Some((_, first_frame)) = &mut self.pending_session_import else { return false };
         let focus_cancel = std::mem::take(first_frame);
         let id = egui::Id::new("modal_session_import_confirmation");
@@ -300,7 +310,7 @@ impl ModalViewState {
         let bound = bind(&mapping, &measurements).unwrap_or_default();
         let count = bound.len();
         self.remember_point(&mapping);
-        if self.rows.len() + count > 256 {
+        if self.rows.len() + count > MAX_MAPPED_RESPONSES {
             self.geometry_points.push(mapping);
             return 0;
         }
@@ -477,8 +487,8 @@ impl ModalViewState {
                 bind_available(&row, &sources)
             }.map_err(|error| Error::Invalid(message(&error.to_string())))?;
             total_bins += bound.iter().map(|row| row.measurement.values.len()).sum::<usize>();
-            if measurements.len() + bound.len() > 256 || total_bins > vna_core::modal::MAX_MODAL_VALUES {
-                return Err(Error::Invalid("模态映射最多支持 256 条测点响应及 1600 万个频点".into()));
+            if measurements.len() + bound.len() > MAX_MAPPED_RESPONSES || total_bins > vna_core::modal::MAX_MODAL_VALUES {
+                return Err(Error::Invalid(format!("模态映射最多支持 {MAX_MAPPED_RESPONSES} 条测点响应及 1600 万个频点")));
             }
             let missing: Vec<_> = row.channels.iter().enumerate()
                 .filter(|&(axis, &number)| number != 0 && !bound.iter().any(|row| row.measurement.axis == axis))
@@ -526,8 +536,8 @@ impl ModalViewState {
             }
             replacements.extend(bound);
         }
-        if self.rows.len() - removed.len() + replacements.len() > 256 {
-            return Err(Error::Invalid("模态识别最多支持 256 条测点响应".into()));
+        if self.rows.len() - removed.len() + replacements.len() > MAX_MAPPED_RESPONSES {
+            return Err(Error::Invalid(format!("模态映射最多支持 {MAX_MAPPED_RESPONSES} 条测点响应")));
         }
         self.replace_measurements(&removed, replacements);
         for (index, row) in drafts {
@@ -585,15 +595,12 @@ impl ModalViewState {
         if snapshot.busy || !std::mem::take(&mut self.sources.search_pending) {
             return;
         }
-        if self.check_file_references(snapshot, false).is_ok() {
-            self.submit_candidate_search(runtime);
-        }
-    }
-
-    pub(super) fn submit_candidate_search(&self, runtime: &Runtime) {
+        if snapshot.load_report.as_ref().is_some_and(|report| report.finished
+            && (!report.skipped.is_empty() || report.outcomes.iter().any(|item| item.result.is_err())))
+            || self.check_file_references(snapshot, false).is_err() { return; }
         let request = self.candidate_request();
         if !request.curves.is_empty() {
-            runtime.request(Request::ModalCandidates { request });
+            runtime.request(Request::BackgroundModalCandidates { request });
         }
     }
 
@@ -648,7 +655,7 @@ impl ModalViewState {
                 });
             });
             self.render_mapping_actions(ui, snapshot, status);
-            self.render_session_actions(ui, snapshot, runtime);
+            self.render_session_actions(ui, runtime);
         });
         if let Some(files) = load {
             self.reopen_sources(&files);
@@ -785,13 +792,11 @@ impl ModalViewState {
         }
     }
 
-    fn render_session_actions(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, runtime: &Runtime) {
+    fn render_session_actions(&mut self, ui: &mut egui::Ui, runtime: &Runtime) {
         let source_paths = self.file_paths();
         ui.columns(2, |columns| {
             if button(&mut columns[0], "导入模态会话").clicked() {
-                if let Some(path) = dialogs::open_file("打开模态会话", dialogs::MODAL_FILTERS) {
-                    self.begin_session_import(path, snapshot, runtime);
-                }
+                self.session_picker = Some(SessionPicker::new(self.session_directory.as_deref()));
             }
             columns[1].add_enabled_ui(
                 !self.rows.is_empty() || !self.geometry_points.is_empty() || !source_paths.is_empty(),
@@ -804,6 +809,7 @@ impl ModalViewState {
                             dialogs::MODAL_FILTERS,
                         ) {
                             if let Some(draft) = self.for_project() {
+                                self.session_directory = path.parent().map(Path::to_path_buf);
                                 runtime.request(Request::SaveModalSession {
                                     path,
                                     draft,
@@ -917,8 +923,8 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    fn wait(runtime: &Runtime, after: u64) -> Snapshot {
-        let limit = Instant::now() + Duration::from_secs(20);
+    fn wait_for(runtime: &Runtime, after: u64, timeout: Duration) -> Snapshot {
+        let limit = Instant::now() + timeout;
         loop {
             let snapshot = runtime.snapshot();
             if !snapshot.busy && snapshot.revision > after {
@@ -928,6 +934,10 @@ mod tests {
             assert!(Instant::now() < limit, "{}", snapshot.status);
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn wait(runtime: &Runtime, after: u64) -> Snapshot {
+        wait_for(runtime, after, Duration::from_secs(20))
     }
 
     fn sample_snapshot() -> (Runtime, Snapshot, PathBuf) {
@@ -971,7 +981,9 @@ mod tests {
         state.sync_modal_sources(&snapshot);
         let previous = state.previous_session_dataset_ids();
         assert_eq!(previous.len(), 1);
-        let path = std::env::temp_dir().join(format!("vna-modal-replace-{}.vnamodal", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("vna-modal-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("test.vnamodal");
         runtime.request(Request::SaveModalSession {
             path: path.clone(), draft: state.for_project().unwrap(), lines: Vec::new(), source_paths: state.file_paths(),
         });
@@ -990,7 +1002,23 @@ mod tests {
             });
             (accepted, output.shapes)
         };
-        assert!(!state.begin_session_import(path.clone(), &snapshot, &runtime));
+        state.session_picker = Some(SessionPicker::new(Some(&directory)));
+        let click = |state: &mut ModalViewState, pos| {
+            let mouse = |pressed| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            assert!(!paint(state, vec![egui::Event::PointerMoved(pos), mouse(true)]).0);
+            paint(state, vec![mouse(false)]).0
+        };
+        paint(&mut state, vec![]);
+        let (_, shapes) = paint(&mut state, vec![]);
+        let file = crate::plot::tests::shape_label(&shapes, "test.vnamodal").expect("session file");
+        assert!(!click(&mut state, file));
+        let (_, shapes) = paint(&mut state, vec![]);
+        let open = crate::plot::tests::shape_label(&shapes, "打开").expect("open picker button");
+        assert!(!click(&mut state, open));
+        assert!(state.session_picker.is_none());
+        assert!(state.pending_session_import.is_some());
         paint(&mut state, vec![]);
         assert!(!paint(&mut state, vec![egui::Event::Key {
             key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
@@ -1003,16 +1031,95 @@ mod tests {
         paint(&mut state, vec![]);
         let (_, shapes) = paint(&mut state, vec![]);
         let import = crate::plot::tests::shape_label(&shapes, "导入").expect("import button");
-        let mouse = |pressed| egui::Event::PointerButton {
-            pos: import, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
-        };
-        assert!(!paint(&mut state, vec![egui::Event::PointerMoved(import), mouse(true)]).0);
-        assert!(paint(&mut state, vec![mouse(false)]).0);
+        assert!(click(&mut state, import));
         let replaced = wait(&runtime, snapshot.revision);
         assert!(replaced.modal_document.is_some());
         assert_eq!(replaced.datasets.len(), 1);
         assert!(!previous.contains(&replaced.datasets[0].id));
         std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn batch_modal_load_search_save_and_reopen_preserves_all_source_spectra() {
+        let (runtime, initial, source) = sample_snapshot();
+        let base = std::env::temp_dir().join(format!("vna-modal-batch-{}", std::process::id()));
+        let files: Vec<_> = (1..65).map(|index| {
+            let path = base.with_extension(format!("{index}.vna"));
+            std::fs::copy(&source, &path).unwrap();
+            path
+        }).collect();
+        runtime.request(Request::LoadModalFiles { files: FilesToLoad::Paths(files.clone()) });
+        let wait_for_batch = |runtime: &Runtime, revision| wait_for(runtime, revision, Duration::from_secs(120));
+        let loaded = wait_for_batch(&runtime, initial.revision);
+        assert_eq!(loaded.datasets.len(), 65, "{}", loaded.status);
+        assert!(loaded.load_report.as_ref().unwrap().outcomes.iter().all(|row| row.result.is_ok()));
+        let mut state = ModalViewState::default();
+        state.sync_modal_sources(&loaded);
+        assert_eq!(state.file_paths().len(), 65);
+        state.search_new_sources(&runtime, &loaded);
+        let searched = wait(&runtime, loaded.revision);
+        state.sync_from_snapshot(&searched);
+        assert_eq!(state.visible_candidates(&searched).unwrap().labels.len(), 195);
+
+        let archive = base.with_extension("vnamodal");
+        runtime.request(Request::SaveModalSession {
+            path: archive.clone(), draft: state.for_project().unwrap(),
+            lines: state.active_lines(), source_paths: state.file_paths(),
+        });
+        wait_for_batch(&runtime, searched.revision);
+        for file in files {
+            std::fs::remove_file(file).unwrap();
+        }
+        let unrelated = base.with_extension("unrelated.vna");
+        std::fs::copy(source, &unrelated).unwrap();
+        let importer = Runtime::start_three_plot_analysis();
+        importer.request(Request::LoadModalFiles { files: FilesToLoad::Paths(vec![unrelated.clone()]) });
+        let existing = wait(&importer, 0);
+        importer.request(Request::LoadModalSession { path: archive.clone(), previous_dataset_ids: vec![] });
+        let restored = wait_for_batch(&importer, existing.revision);
+        assert_eq!(restored.datasets.len(), 66);
+        let session = restored.modal_document.as_ref().unwrap();
+        assert_eq!(session.measurements.len(), 195);
+        assert_eq!(session.embedded_sources.len(), 65 * 14);
+        assert!(session.embedded_autospectra.len() > 256);
+        assert_eq!(session.measurements[0].values, state.rows[0].measurement.values);
+        let retained = existing.datasets[0].id;
+        let previous_dataset_ids = restored.datasets.iter().filter(|entry| entry.id != retained)
+            .map(|entry| entry.id).collect();
+        importer.request(Request::LoadModalSession { path: archive.clone(), previous_dataset_ids });
+        let replaced = wait_for_batch(&importer, restored.revision);
+        assert_eq!(replaced.datasets.len(), restored.datasets.len());
+        assert_eq!(replaced.workspace.curves.len(), restored.workspace.curves.len());
+        assert!(replaced.datasets.iter().any(|entry| entry.id == retained));
+        std::fs::remove_file(unrelated).unwrap();
+        std::fs::remove_file(archive).unwrap();
+    }
+
+    #[test]
+    fn automatic_search_failure_keeps_the_successful_modal_import() {
+        let (runtime, loaded, _) = sample_snapshot();
+        let mut state = ModalViewState::default();
+        state.sync_modal_sources(&loaded);
+        state.settings.minimum_hz = 0.;
+        state.settings.maximum_hz = f64::MIN_POSITIVE;
+        state.search_new_sources(&runtime, &loaded);
+        let searched = wait(&runtime, loaded.revision);
+        assert!(searched.status.starts_with("数据已加载 · 自动找峰未完成"), "{}", searched.status);
+        assert_eq!(searched.datasets.len(), loaded.datasets.len());
+        assert!(searched.load_report.as_ref().unwrap().outcomes.iter().all(|row| row.result.is_ok()));
+
+        runtime.request(Request::ModalCandidates { request: state.candidate_request() });
+        let limit = Instant::now() + Duration::from_secs(20);
+        loop {
+            let snapshot = runtime.snapshot();
+            if !snapshot.busy && snapshot.revision > searched.revision {
+                assert!(snapshot.error.unwrap_or_default().contains("没有可搜索的复数 FRF"));
+                break;
+            }
+            assert!(Instant::now() < limit, "{}", snapshot.status);
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -1538,7 +1645,7 @@ mod tests {
             assert_eq!(state.candidate_request().curves.len(), 20);
             assert_eq!(state.active_modal_request().unwrap().measurements.len(), 20);
             state.check_file_references(&snapshot, false).unwrap();
-            state.submit_candidate_search(&runtime);
+            runtime.request(Request::ModalCandidates { request: state.candidate_request() });
             snapshot = wait(&runtime, snapshot.revision);
             state.sync_from_snapshot(&snapshot);
             assert!(!state.automatic_candidates().is_empty());

@@ -47,7 +47,7 @@ pub struct Data {
 impl Data {
     fn validate(&self)->Result<()> {
         self.settings.validate()?;
-        if self.frequency_hz.len()<8||self.labels.is_empty()||self.labels.len()>256
+        if self.frequency_hz.len()<8||self.labels.is_empty()||self.labels.len()>super::MAX_MAPPED_RESPONSES
             ||self.frequency_hz.len()!=self.values.len()
             ||self.frequency_hz.iter().any(|f|!f.is_finite()||*f<=0.)
             ||self.frequency_hz.windows(2).any(|p|p[1]<=p[0])
@@ -74,7 +74,7 @@ pub struct SearchResult {
 }
 pub fn prepare(curves:&[Curve],settings:&Settings)->Result<Data> {
     settings.validate()?;
-    if curves.is_empty()||curves.len()>256||curves.iter().try_fold(0usize,|n,c|n.checked_add(c.values.len()))
+    if curves.is_empty()||curves.len()>super::MAX_MAPPED_RESPONSES||curves.iter().try_fold(0usize,|n,c|n.checked_add(c.values.len()))
         .map_or(true,|n|n>super::MAX_MODAL_VALUES){return Err(Error::Invalid("候选搜索曲线为空或数据量过大".into()));}
     let mut clean=vec![];let mut warnings=vec![];
     for original in curves {
@@ -95,6 +95,9 @@ pub fn prepare(curves:&[Curve],settings:&Settings)->Result<Data> {
         if spacing>coarsest{base=i;coarsest=spacing;}
     }
     let grid=clean[base].1.clone();
+    if grid.len().saturating_mul(clean.len()) > super::MAX_MODAL_VALUES {
+        return Err(Error::Invalid("候选搜索对齐后超过 1600 万个频点，请缩小搜索频段".into()));
+    }
     let mut values=vec![vec![None;clean.len()];grid.len()];
     for (column,(_,f,h)) in clean.iter().enumerate() {
         let mut start=0;

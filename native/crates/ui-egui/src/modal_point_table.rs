@@ -281,8 +281,9 @@ impl ModalViewState {
             } else {
                 self.bind_edited_point(location, before, &after, snapshot)?
             };
-            if self.rows.len() - removed.len() + replacements.len() > 256 {
-                return Err(Error::Invalid("模态识别最多支持 256 条测点响应".into()));
+            let limit = vna_core::modal::MAX_MAPPED_RESPONSES;
+            if self.rows.len() - removed.len() + replacements.len() > limit {
+                return Err(Error::Invalid(format!("模态映射最多支持 {limit} 条测点响应")));
             }
             let mut after = after;
             if let Some(measurement) = replacements.first() {

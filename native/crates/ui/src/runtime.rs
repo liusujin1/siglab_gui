@@ -581,6 +581,7 @@ pub enum Request {
     Modal { request:vna_core::modal::Request },
     RemoveModalModes { request: vna_core::modal::Request, expected: Arc<vna_core::modal::Identification>, rows: Vec<usize> },
     ModalCandidates { request:vna_core::modal::candidates::Request },
+    BackgroundModalCandidates { request:vna_core::modal::candidates::Request },
     ModalLocal { request:vna_core::modal::Request, frequency:f64 },
     LoadModalSession { path: PathBuf, previous_dataset_ids: Vec<u64> },
     SaveModalSession {
@@ -1016,6 +1017,7 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
         if let Some(request) = request {
             let querying = matches!(&request, Request::Probe | Request::ProbeNetDaq { .. } | Request::ProbeUsb { .. });
             let background_foundation = matches!(&request, Request::BackgroundFoundation(_));
+            let background_modal_candidates = matches!(&request, Request::BackgroundModalCandidates { .. });
             let result: Result<()> = (|| {
                 match request {
                     Request::Start { mut session, backend, device, profile, mode, record_directory } => {
@@ -2131,13 +2133,25 @@ fn controller(product: Product, requests: mpsc::Receiver<Request>, state: Arc<Mu
                             Ok(())
                         }));
                     }
-                    Request::ModalCandidates{request}=>{
-                        if host.is_some()||offline.is_some(){return Err(Error::Invalid("请先停止当前任务".into()));}
+                    Request::ModalCandidates{request} | Request::BackgroundModalCandidates{request}=>{
+                        if host.is_some()||offline.is_some(){
+                            if background_modal_candidates { return Ok(()); }
+                            return Err(Error::Invalid("请先停止当前任务".into()));
+                        }
                         update(&state,|view|{view.busy=true;view.error=None;view.status="正在搜索模态候选…".into();});
                         let state=state.clone();
                         offline=Some(OfflineTask::spawn(move|cancel|{
-                            let result=vna_core::modal::candidates::execute(&request,&cancel,
-                                &mut|percent,text|update(&state,|view|view.status=format!("{text} {percent}%")))?;
+                            let result = match vna_core::modal::candidates::execute(&request,&cancel,
+                                &mut|percent,text|update(&state,|view|view.status=format!("{text} {percent}%"))) {
+                                Ok(result) => result,
+                                Err(error) if background_modal_candidates && !cancel.load(Ordering::Relaxed) => {
+                                    update(&state, |view| {
+                                        view.status = format!("数据已加载 · 自动找峰未完成：{error}");
+                                    });
+                                    return Ok(());
+                                }
+                                Err(error) => return Err(error),
+                            };
                             if cancel.load(Ordering::Relaxed){return Ok(());}
                             update(&state,|view|{view.modal_candidates=Some(Arc::new(result));view.status="模态候选搜索完成".into();});
                             Ok(())
