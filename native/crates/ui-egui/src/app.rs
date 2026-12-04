@@ -7784,9 +7784,15 @@ pub(crate) mod tests {
         }
         app.set_plotted_analysis_channels(Some(vec![first.key.clone()]));
         app.analysis_plot_open[1] = false;
+        let time = std::cell::Cell::new(0.);
+        let next_frame = || {
+            time.set(time.get() + 0.04);
+            Some(time.get())
+        };
         let paint = |app: &mut VnaEguiApp, events| {
             ctx.run(egui::RawInput {
                 events,
+                time: next_frame(),
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.))),
                 ..Default::default()
             }, |ctx| app.update_with_hwnd(ctx, None, "test"))
@@ -7812,13 +7818,15 @@ pub(crate) mod tests {
             pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
         };
         let open_window = plot::tests::shape_label(&before.shapes, "图窗").unwrap();
-        paint(&mut app, vec![egui::Event::PointerMoved(open_window), button(open_window, true)]);
+        paint(&mut app, vec![egui::Event::PointerMoved(open_window)]);
+        paint(&mut app, vec![button(open_window, true)]);
         paint(&mut app, vec![button(open_window, false)]);
         let check_detached = |output: &egui::FullOutput| {
             let (id, viewport) = output.viewport_output.iter().find(|(_, window)| window.viewport_ui_cb.is_some())
                 .expect("the independent plot should stay open");
             let mut input = egui::RawInput {
                 viewport_id: *id,
+                time: next_frame(),
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 560.))),
                 ..Default::default()
             };
@@ -7828,7 +7836,14 @@ pub(crate) mod tests {
         };
         let before = paint(&mut app, vec![]);
         check_detached(&before);
-        let origin = plot::tests::shape_label(&before.shapes, &dragged.label).unwrap();
+        let before = paint(&mut app, vec![]);
+        let origin = before.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == dragged.label => {
+                let center = text.pos + text.galley.size() / 2.;
+                (center.x < app.content_rect.left() && shape.clip_rect.contains(center)).then_some(center)
+            }
+            _ => None,
+        }).expect("visible channel row in the data list");
         let upper = app.upper.smoke_report(&[]);
         let third = app.third.smoke_report(&[]);
         let upper_bottom = upper["plot_rect"][3].as_f64().unwrap() as f32;
@@ -7839,9 +7854,11 @@ pub(crate) mod tests {
                 Some(text.pos + text.galley.size() / 2.),
             _ => None,
         }).expect("collapsed plot badge");
-        paint(&mut app, vec![egui::Event::PointerMoved(origin), button(origin, true)]);
+        paint(&mut app, vec![egui::Event::PointerMoved(origin)]);
+        paint(&mut app, vec![button(origin, true)]);
+        paint(&mut app, vec![egui::Event::PointerMoved(origin + egui::vec2(16., 0.))]);
+        assert!(app.dragging_analysis_channels.is_some(), "drag should start in the data list");
         paint(&mut app, vec![egui::Event::PointerMoved(destination)]);
-        assert!(app.dragging_analysis_channels.is_some());
         paint(&mut app, vec![button(destination, false)]);
         assert!(app.analysis_plot_open[1], "the target plot must expand");
         assert_eq!(app.lower.analysis_channels.as_deref(), Some(std::slice::from_ref(&dragged.key)));
