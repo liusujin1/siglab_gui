@@ -481,11 +481,11 @@ fn legacy_pick_folder(title: &str) -> Option<PathBuf> {
 }
 
 pub const DATA_FILTERS: &[(&str, &str)] = &[
-    ("全部支持数据", "*.vna;*.mat;*.h5;*.hdf5;*.npz;*.csv;*.txt;*.dat;*.sdm;*.xlsx;*.xls;*.xlsb;*.ods;*.json;*.par;*.sts;*.rpt;*.para;*.zip;*.gz"),
+    ("全部支持数据", "*.vna;*.mat;*.h5;*.hdf5;*.npz;*.csv;*.txt;*.bin;*.dat;*.sdm;*.xlsx;*.xls;*.xlsb;*.ods;*.json;*.par;*.sts;*.rpt;*.para;*.zip;*.gz"),
     ("VNA / MAT (*.vna;*.mat)", "*.vna;*.mat"),
     ("HDF5 (*.h5;*.hdf5)", "*.h5;*.hdf5"),
     ("表格 / 文本 / SDM / Excel", "*.csv;*.txt;*.dat;*.sdm;*.xlsx;*.xls;*.xlsb;*.ods;*.rpt;*.para"),
-    ("连续记录和 DASP", "*.dat;*.zip;*.gz;*.par;*.sts;manifest.json"),
+    ("连续记录和 DASP", "*.bin;*.dat;*.zip;*.gz;*.par;*.sts;manifest.json"),
     ("NPZ / JSON (*.npz;*.json)", "*.npz;*.json"),
     ("所有文件 (*.*)", "*.*"),
 ];

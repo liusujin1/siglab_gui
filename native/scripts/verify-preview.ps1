@@ -1,10 +1,11 @@
-﻿param(
+param(
     [Parameter(Mandatory=$true)][string]$PreviewDirectory,
     [string]$CheckerPath = '',
     [string]$ReportRoot = '',
     [string]$ExamplesDirectory = '',
     [string]$ExpectedUpdateManifestUrl = '',
-    [switch]$SkipWindowSmoke
+    [string]$ExpectedProductVersion = '',
+    [switch]$SkipWindowSmoke, [switch]$ChannelOnly
 )
 $ErrorActionPreference = 'Stop'
 
@@ -56,9 +57,78 @@ foreach ($required in @('VNATest.exe', 'VIanalysis.exe', 'VNAUpdater.exe', 'vna_
         throw "Missing preview dependency: $required"
     }
 }
+function Test-PreviewWindows([string]$numberedVna) {
+    foreach ($product in @('VNATest', 'VIanalysis')) {
+        $executable = Join-Path $PreviewDirectory "$product.exe"
+        if ($ExpectedProductVersion) {
+            $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($executable)
+            if ($versionInfo.ProductVersion -cne $ExpectedProductVersion -or
+                $versionInfo.FileVersion -cne $ExpectedProductVersion) {
+                throw "$product has an unexpected executable version: $($versionInfo.ProductVersion)"
+            }
+        }
+        if ($SkipWindowSmoke) { continue }
+        foreach ($size in @('960x600', '1366x768')) {
+            $report = Join-Path $reportDirectory "$product-$size.json"
+            $arguments = "--smoke-ms 1800 --size $size --report `"$report`" --no-dialog"
+            if ($product -eq 'VIanalysis') { $arguments += " --open `"$numberedVna`"" }
+            $process = Start-Process -FilePath $executable -ArgumentList $arguments -WindowStyle Hidden -PassThru
+            if (-not $process.WaitForExit(15000)) {
+                Stop-Process -Id $process.Id -ErrorAction SilentlyContinue
+                throw "$product failed to exit after closing its smoke window."
+            }
+            if ($process.ExitCode -ne 0) { throw "$product smoke exited with $($process.ExitCode)." }
+            $result = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($result.frontend -ne 'egui' -or $result.error -or $result.frames_painted -lt 1 -or $result.samples_received -lt 1) {
+                throw "$product did not load valid data: $($result | ConvertTo-Json -Compress)"
+            }
+            if ($ExpectedProductVersion -and $result.native_version -cne $ExpectedProductVersion) {
+                throw "$product loaded a runtime with an unexpected version: $($result.native_version)"
+            }
+            if ($ExpectedUpdateManifestUrl -and $result.built_in_update_manifest -cne $ExpectedUpdateManifestUrl) {
+                throw "$product loaded an unexpected built-in update manifest: $($result.built_in_update_manifest)"
+            }
+            if (-not $result.main_layout_fits) {
+                throw "$product controls or plots did not fit the actual window: $($result | ConvertTo-Json -Compress)"
+            }
+            if ($product -eq 'VNATest' -and $result.average_count -ne 3) {
+                throw 'Simulated averaging did not reach its configured target.'
+            }
+            if ($product -eq 'VNATest' -and ($result.acquisition_quality.backend -ne 'simulated' -or
+                $result.acquisition_quality.channels.ai0.samples -ne $result.samples_received -or
+                $result.acquisition_quality.bytes_read -ne (4 * 8 * $result.samples_received))) {
+                throw 'Simulated acquisition quality did not account for the received raw samples.'
+            }
+            if ($product -eq 'VIanalysis') {
+                $drawnPlots = @((@($result.plots) + @($result.third_plot)) | Where-Object {
+                    $_.series_points | Where-Object { $_ -gt 0 }
+                })
+                if ($result.workspace_curve_count -lt 1 -or $result.top_trace -ne 'time' -or
+                    $result.bottom_trace -ne 'psd' -or $result.third_trace -ne 'frf' -or
+                    @($result.plots).Count -ne 2 -or -not $result.third_plot -or $drawnPlots.Count -gt 0) {
+                    throw 'The historical VNA should load with Time, PSD and Trans ready for channel selection.'
+                }
+                Assert-AnalysisPlotGeometry $result
+            }
+            if ($product -eq 'VIanalysis' -and ($result.readme_number -cne '006' -or -not $result.readme_matched)) {
+                throw "Analysis did not bind the numbered readme to the imported dataset: $($result | ConvertTo-Json -Compress)"
+            }
+            Write-Host "$product $size smoke passed at $($result.dpi) DPI, client $($result.client_size_dip -join 'x') DIP, first paint $($result.first_paint_after_entry_ms) ms"
+        }
+    }
+}
+
 $previousBridge = $env:VNA_FORMATS_DLL
 try {
     Remove-Item Env:VNA_FORMATS_DLL -ErrorAction SilentlyContinue
+    if ($ChannelOnly) {
+        $numberedVna = Join-Path $reportDirectory 'Measurement006.vna'
+        Copy-Item -LiteralPath (Join-Path $repository 'dsa\vna\sample.vna') -Destination $numberedVna
+        [IO.File]::WriteAllText((Join-Path $reportDirectory 'readme.txt'), "006: sample condition`n", [Text.UTF8Encoding]::new($false))
+        Test-PreviewWindows $numberedVna
+        Write-Host "Channel verification passed: $reportDirectory"
+        return
+    }
     & $checker --self-check --output (Join-Path $reportDirectory 'self-check.json') --no-dialog
     if ($LASTEXITCODE -ne 0) { throw 'Native self-check failed.' }
     $defaultReport = Join-Path $reportDirectory 'legacy-acquisition-default.json'
@@ -214,53 +284,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $reportDirectory 'readme.txt'), "004: other`n006,007: sample condition`n", $utf8)
     # Clear override before launching shipped GUI apps so they resolve sibling vna_formats.dll naturally.
     Remove-Item Env:VNA_FORMATS_DLL -ErrorAction SilentlyContinue
-    foreach ($product in @('VNATest', 'VIanalysis')) {
-        if ($SkipWindowSmoke) { break }
-        foreach ($size in @('960x600', '1366x768')) {
-            $report = Join-Path $reportDirectory "$product-$size.json"
-            $arguments = "--smoke-ms 1800 --size $size --report `"$report`" --no-dialog"
-            if ($product -eq 'VIanalysis') { $arguments += " --open `"$numberedVna`"" }
-            $process = Start-Process -FilePath (Join-Path $PreviewDirectory "$product.exe") -ArgumentList $arguments -PassThru
-            if (-not $process.WaitForExit(15000)) {
-                Stop-Process -Id $process.Id -ErrorAction SilentlyContinue
-                throw "$product failed to exit after closing its smoke window."
-            }
-            if ($process.ExitCode -ne 0) { throw "$product smoke exited with $($process.ExitCode)." }
-            $result = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($result.frontend -ne 'egui' -or $result.error -or $result.frames_painted -lt 1 -or $result.samples_received -lt 1) {
-                throw "$product did not load valid data: $($result | ConvertTo-Json -Compress)"
-            }
-            if ($ExpectedUpdateManifestUrl -and $result.built_in_update_manifest -cne $ExpectedUpdateManifestUrl) {
-                throw "$product loaded an unexpected built-in update manifest: $($result.built_in_update_manifest)"
-            }
-            if (-not $result.main_layout_fits) {
-                throw "$product controls or plots did not fit the actual window: $($result | ConvertTo-Json -Compress)"
-            }
-            if ($product -eq 'VNATest' -and $result.average_count -ne 3) {
-                throw 'Simulated averaging did not reach its configured target.'
-            }
-            if ($product -eq 'VNATest' -and ($result.acquisition_quality.backend -ne 'simulated' -or
-                $result.acquisition_quality.channels.ai0.samples -ne $result.samples_received -or
-                $result.acquisition_quality.bytes_read -ne (4 * 8 * $result.samples_received))) {
-                throw 'Simulated acquisition quality did not account for the received raw samples.'
-            }
-            if ($product -eq 'VIanalysis') {
-                $drawnPlots = @((@($result.plots) + @($result.third_plot)) | Where-Object {
-                    $_.series_points | Where-Object { $_ -gt 0 }
-                })
-                if ($result.workspace_curve_count -lt 1 -or $result.top_trace -ne 'time' -or
-                    $result.bottom_trace -ne 'psd' -or $result.third_trace -ne 'frf' -or
-                    @($result.plots).Count -ne 2 -or -not $result.third_plot -or $drawnPlots.Count -gt 0) {
-                    throw 'The historical VNA should load with Time, PSD and Trans ready for channel selection.'
-                }
-                Assert-AnalysisPlotGeometry $result
-            }
-            if ($product -eq 'VIanalysis' -and ($result.readme_number -cne '006' -or -not $result.readme_matched)) {
-                throw "Analysis did not bind the numbered readme to the imported dataset: $($result | ConvertTo-Json -Compress)"
-            }
-            Write-Host "$product $size smoke passed at $($result.dpi) DPI, client $($result.client_size_dip -join 'x') DIP, first paint $($result.first_paint_after_entry_ms) ms"
-        }
-    }
+    Test-PreviewWindows $numberedVna
     if (-not $SkipWindowSmoke) {
         $report = Join-Path $reportDirectory 'VIanalysis-project.json'
         $arguments = "--open `"$projectPath`" --smoke-ms 1800 --size 960x600 --report `"$report`" --no-dialog"

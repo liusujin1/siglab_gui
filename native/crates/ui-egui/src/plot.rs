@@ -1295,6 +1295,10 @@ impl PlotPanelState {
         self.cursor
     }
 
+    pub(crate) fn selected_curve_key(&self) -> Option<&str> {
+        self.selected_curve.as_deref()
+    }
+
     fn style_for(&mut self, curve: &DisplaySeries) -> &mut CurveStyleOverride {
         let uses_frozen_palette = self.frozen_series.is_some() && curve.palette_slot.is_some();
         self.styles.entry(curve.key.clone()).or_insert_with(|| CurveStyleOverride {
@@ -3720,7 +3724,10 @@ impl PlotPanelState {
         -> Option<(std::path::PathBuf, Option<std::ops::Range<u64>>)>
     {
         self.with_detached_analysis(viewport, |window| {
-            window.recording.as_ref().map(|source| (source.path().to_path_buf(), source.range()))
+            window.recording.as_ref().map(|recording| {
+                let (path, range) = recording.export_source(window.panel.selected_curve.as_deref());
+                (path.to_path_buf(), range)
+            })
         }).flatten()
     }
 
@@ -3730,7 +3737,7 @@ impl PlotPanelState {
         self.detached.iter().find_map(|handle| {
             let mut window = handle.lock().unwrap_or_else(|error| error.into_inner());
             let recording = window.recording.as_mut()?;
-            recording.take_export().then(|| (recording.path().to_path_buf(), recording.range()))
+            recording.take_export()
         })
     }
 
@@ -6383,6 +6390,15 @@ fn render_plot_with_collapse(
                     [egui::pos2(pixel_x, frame.top()), egui::pos2(pixel_x, frame.bottom())],
                     egui::Stroke::new(1.2, cursor_line_color),
                 );
+                let record_time = (panel.trace == TraceKind::Time).then(|| {
+                    panel.recording_cursor.as_ref().filter(|sample| sample.time == canonical)
+                        .map(|sample| sample.recording_time)
+                        .or_else(|| {
+                            let (key, _) = panel.cursor_sample.as_ref()?;
+                            cached_recording_time(snapshot, key, canonical)
+                        })
+                        .map(|time| time.label(canonical))
+                }).flatten();
                 if let Some(stacked) = stacked_lanes {
                     let mut rows = Vec::with_capacity(stacked.indices.len());
                     for (pos, &idx) in stacked.indices.iter().enumerate() {
@@ -6399,7 +6415,8 @@ fn render_plot_with_collapse(
                                 let channel = source.channel(&curve.key, available_channels)?;
                                 (sample.time == canonical).then_some(())?;
                                 let value = sample.values.get(channel).copied()
-                                    .or_else(|| (channel == sample.channel).then_some(sample.value))?;
+                                    .or_else(|| (channel == sample.channel).then_some(sample.value))
+                                    .filter(|value| value.is_finite())?;
                                 Some([x, value])
                             })
                         } else {
@@ -6417,7 +6434,7 @@ fn render_plot_with_collapse(
                         }
                     }
                     if !rows.is_empty() {
-                        draw_stacked_cursor_hud(&painter, frame, pixel_x, x, &rows, &colors);
+                        draw_stacked_cursor_hud(&painter, frame, pixel_x, x, record_time.as_deref(), &rows, &colors);
                     }
                 } else {
                     let cursor_key = panel.cursor_sample.as_ref().map(|(key, _)| key.as_str())
@@ -6437,12 +6454,17 @@ fn render_plot_with_collapse(
                                 let key = panel.cursor_sample.as_ref().map(|(key, _)| key.as_str());
                                 host_log_readout(log, key, x, y)
                             } else {
-                                analysis_values(x, y)
+                                let mut text = analysis_values(x, y);
+                                if let Some(time) = &record_time {
+                                    text.push('\n');
+                                    text.push_str(time);
+                                }
+                                text
                             };
                             let galley = painter.layout_no_wrap(text, egui::FontId::monospace(10.5), rgb(colors.text));
                             let size = galley.size() + egui::vec2(14., 6.);
                             let mut origin = analysis_readout_origin(&response.transform, point, [coordinate, plotted_y], size);
-                            if host_log.is_some() || !analysis {
+                            if host_log.is_some() || record_time.is_some() || !analysis {
                                 origin = readout_inside_frame(origin, size, frame);
                             }
                             draw_analysis_readout(&painter, origin, size, galley, &colors, Some(accent_color), 0.9);
@@ -6502,7 +6524,7 @@ fn render_plot_with_collapse(
     if export_csv {
         panel.choose_for_analysis();
         if let Some(source) = recording.as_deref_mut().filter(|_| panel.trace == TraceKind::Time) {
-            source.request_export();
+            source.request_export(panel.selected_curve.as_deref());
         } else if main_plot || chrome == PlotChrome::DetachedAnalysis {
             panel.export_analysis_csv(snapshot, slot, visible_channels, p.dark, status_toast);
         } else {
@@ -7845,6 +7867,7 @@ fn draw_stacked_cursor_hud(
     frame: egui::Rect,
     pixel_x: f32,
     x_val: f64,
+    record_time: Option<&str>,
     rows: &[(Color32, String, f64, f64)],
     colors: &analysis_readout::Colors,
 ) {
@@ -7854,11 +7877,12 @@ fn draw_stacked_cursor_hud(
     let muted = rgb(colors.muted);
     let text_col = rgb(colors.text);
 
-    let header_galley = painter.layout_no_wrap(
-        format!("X  {}", format_significant(x_val, 6)),
-        font.clone(),
-        muted,
-    );
+    let mut header = format!("X  {}", format_significant(x_val, 6));
+    if let Some(time) = record_time {
+        header.push('\n');
+        header.push_str(time);
+    }
+    let header_galley = painter.layout_no_wrap(header, font.clone(), muted);
     let mut name_w = 0.0_f32;
     let mut val_w = 0.0_f32;
     let mut row_galleys = Vec::with_capacity(rows.len());

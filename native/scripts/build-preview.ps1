@@ -4,6 +4,8 @@ param(
     [uri]$UpdateManifestUrl,
     [string]$LanOutputDirectory = '',
     [uri]$LanManifestUrl = 'http://172.17.160.21:8095/vna-rust/manifest.json',
+    [string]$BuildReport = '',
+    [switch]$LanFilesOnly,
     [switch]$ZipOnly,
     [switch]$SkipTests,
     [switch]$SkipWindowSmoke
@@ -36,7 +38,7 @@ function Assert-ArchiveFiles([string]$Extracted, $Expected) {
     }
 }
 
-function New-PreviewPackage([string]$OutputDirectory, [string]$Evidence, [uri]$ManifestUrl) {
+function New-PreviewPackage([string]$OutputDirectory, [string]$Evidence, [uri]$ManifestUrl, [switch]$ChannelOnly) {
     $outputParent = Split-Path -Parent $OutputDirectory
     $staging = Join-Path $outputParent ('.vna-build-' + [Guid]::NewGuid().ToString('N'))
     $packageDirectory = Join-Path $staging 'package'
@@ -53,11 +55,14 @@ function New-PreviewPackage([string]$OutputDirectory, [string]$Evidence, [uri]$M
         }
         $checkerExe = Join-Path $cargoTarget 'x86_64-pc-windows-msvc\release\vna-native-check.exe'
         $examplesDir = Join-Path $evidence 'examples'
-        & $checkerExe --make-impact-demo $examplesDir --no-dialog
-        if ($LASTEXITCODE -ne 0) { throw 'Native acquisition example generation failed.' }
+        if (!$ChannelOnly) {
+            & $checkerExe --make-impact-demo $examplesDir --no-dialog
+            if ($LASTEXITCODE -ne 0) { throw 'Native acquisition example generation failed.' }
+        }
         & (Join-Path $PSScriptRoot 'verify-preview.ps1') -PreviewDirectory $packageDirectory `
             -CheckerPath $checkerExe -ReportRoot $evidence -ExamplesDirectory $examplesDir `
-            -SkipWindowSmoke:$SkipWindowSmoke -ExpectedUpdateManifestUrl $(if ($ManifestUrl) { $ManifestUrl.AbsoluteUri })
+            -SkipWindowSmoke:$SkipWindowSmoke -ChannelOnly:$ChannelOnly -ExpectedProductVersion $version `
+            -ExpectedUpdateManifestUrl $(if ($ManifestUrl) { $ManifestUrl.AbsoluteUri })
         $packageTestLog = Join-Path $Evidence 'cargo-test.log'
         if (-not $SkipTests -and $packageTestLog -ne $testLog) {
             Copy-Item -LiteralPath $testLog -Destination $packageTestLog
@@ -71,7 +76,7 @@ function New-PreviewPackage([string]$OutputDirectory, [string]$Evidence, [uri]$M
                     bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
             })
         $dirtySources = @(& git -C $repository status --porcelain -- native build_native_preview.bat).Count -gt 0
-        $sourceRoots = @('Cargo.toml','Cargo.lock','rust-toolchain.toml','.cargo','apps','crates','docs','format-bridge','scripts','third-party','README.md') |
+        $sourceRoots = @('VERSION','Cargo.toml','Cargo.lock','rust-toolchain.toml','.cargo','apps','crates','deploy','docs','format-bridge','scripts','third-party','README.md') |
             ForEach-Object { Join-Path $nativeRoot $_ }
         $sourceFiles = @(Get-ChildItem -LiteralPath $sourceRoots -Recurse -File | Sort-Object FullName |
             ForEach-Object {
@@ -87,6 +92,7 @@ function New-PreviewPackage([string]$OutputDirectory, [string]$Evidence, [uri]$M
             win7_current_build_tested=$false; real_acquisition_tested=$false
             full_feature_migration_complete=$false
             window_smoke_tested=(-not $SkipWindowSmoke)
+            full_package_verification=(-not $ChannelOnly)
             rust_workspace_tested=(-not $SkipTests)
             rust_workspace_test_log_sha256=$(if (-not $SkipTests) {
                 (Get-FileHash -LiteralPath $packageTestLog -Algorithm SHA256).Hash
@@ -99,18 +105,21 @@ function New-PreviewPackage([string]$OutputDirectory, [string]$Evidence, [uri]$M
             files=$files
         }
         [IO.File]::WriteAllText((Join-Path $evidence 'preview-build.json'), ($manifest | ConvertTo-Json -Depth 8), $utf8)
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
         $archive = "$OutputDirectory.zip"
-        $stagedZip = Join-Path $staging 'package.zip'
-        [IO.Compression.ZipFile]::CreateFromDirectory($packageDirectory, $stagedZip)
-        if ((Get-Item -LiteralPath $stagedZip).Length -gt 49000000) { throw 'LAN ZIP exceeds 49,000,000 bytes.' }
-        $zipExtract = Join-Path $evidence 'zip-extract'
-        [IO.Compression.ZipFile]::ExtractToDirectory($stagedZip, $zipExtract)
-        Assert-ArchiveFiles $zipExtract $files
+        $stagedZip = $null
+        if (!$ChannelOnly) {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $stagedZip = Join-Path $staging 'package.zip'
+            [IO.Compression.ZipFile]::CreateFromDirectory($packageDirectory, $stagedZip)
+            if ((Get-Item -LiteralPath $stagedZip).Length -gt 49000000) { throw 'ZIP exceeds 49,000,000 bytes.' }
+            $zipExtract = Join-Path $evidence 'zip-extract'
+            [IO.Compression.ZipFile]::ExtractToDirectory($stagedZip, $zipExtract)
+            Assert-ArchiveFiles $zipExtract $files
+        }
 
         $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
         $stagedSeven = $null
-        if (-not $ZipOnly -and (Test-Path -LiteralPath $sevenZip)) {
+        if (!$ChannelOnly -and -not $ZipOnly -and (Test-Path -LiteralPath $sevenZip)) {
             $stagedSeven = Join-Path $staging 'package.7z'
             & $sevenZip a -t7z -mx=9 -mmt=2 $stagedSeven "$packageDirectory\*" | Out-Null
             if ($LASTEXITCODE -ne 0) { throw '7z compression failed.' }
@@ -125,8 +134,10 @@ function New-PreviewPackage([string]$OutputDirectory, [string]$Evidence, [uri]$M
         $publishedZip = $false
         $publishedSeven = $false
         try {
-            [IO.File]::Move($stagedZip, $archive)
-            $publishedZip = $true
+            if ($stagedZip) {
+                [IO.File]::Move($stagedZip, $archive)
+                $publishedZip = $true
+            }
             if ($stagedSeven) {
                 [IO.File]::Move($stagedSeven, "$OutputDirectory.7z")
                 $publishedSeven = $true
@@ -140,7 +151,7 @@ function New-PreviewPackage([string]$OutputDirectory, [string]$Evidence, [uri]$M
         [IO.Directory]::Delete($staging)
         Get-ChildItem -LiteralPath $OutputDirectory -File | Select-Object Name,Length
         Write-Host "Native preview: $OutputDirectory"
-        Write-Host "ZIP: $archive"
+        if ($stagedZip) { Write-Host "ZIP: $archive" }
     } catch {
         if (Test-Path -LiteralPath $staging) { Write-Warning "Build staging retained at $staging" }
         throw
@@ -162,9 +173,8 @@ if ($ToolDirectory) {
 } else {
     $cargo = (Get-Command cargo -ErrorAction Stop).Source
 }
-$version = ([regex]::Match([IO.File]::ReadAllText((Join-Path $nativeRoot 'Cargo.toml')),
-    '(?m)^version = "([^"]+)"')).Groups[1].Value
-if (-not $version) { throw 'Cannot read native workspace version.' }
+$version = [IO.File]::ReadAllText((Join-Path $nativeRoot 'VERSION')).Trim()
+if ($version -cnotmatch '\A\d+\.\d+\.\d+\z') { throw 'Invalid native product version.' }
 if (-not $OutputDirectory) {
     $distRoot = if ($env:T3_BUILD_CACHE) { Join-Path $env:T3_BUILD_CACHE 'dist\vna' }
         else { Join-Path $repository 'dist' }
@@ -182,6 +192,11 @@ function Resolve-NewOutput([string]$Directory) {
 }
 
 $OutputDirectory = Resolve-NewOutput $OutputDirectory
+if ($LanFilesOnly -and !$LanOutputDirectory) { throw '-LanFilesOnly requires -LanOutputDirectory.' }
+if ($BuildReport) {
+    $BuildReport = [IO.Path]::GetFullPath($BuildReport)
+    if (Test-Path -LiteralPath $BuildReport) { throw "Build report already exists: $BuildReport" }
+}
 if ($LanOutputDirectory) {
     $LanOutputDirectory = Resolve-NewOutput $LanOutputDirectory
     if ($LanOutputDirectory -eq $OutputDirectory) { throw 'Use separate public and LAN output directories.' }
@@ -271,13 +286,21 @@ try {
     $releaseBuildTimer = [Diagnostics.Stopwatch]::StartNew()
     & $cargo +1.77.2 build --locked --release --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Rust release build failed.' }
+    $releaseBuildTimer.Stop()
     Write-Host ("Shared Rust release build: {0}" -f $releaseBuildTimer.Elapsed)
     New-PreviewPackage $OutputDirectory $evidence $UpdateManifestUrl
     if ($LanOutputDirectory) {
         $lanEvidence = Join-Path $buildTarget ('candidate-verification\' + [Guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $lanEvidence | Out-Null
         Write-Host "LAN candidate verification: $lanEvidence"
-        New-PreviewPackage $LanOutputDirectory $lanEvidence $LanManifestUrl
+        New-PreviewPackage $LanOutputDirectory $lanEvidence $LanManifestUrl -ChannelOnly:$LanFilesOnly
+    }
+    if ($BuildReport) {
+        [IO.File]::WriteAllText($BuildReport, ([ordered]@{
+            version = $version; public = $OutputDirectory; lan = $LanOutputDirectory
+            public_evidence = $evidence; lan_evidence = $lanEvidence
+            release_build_seconds = [Math]::Round($releaseBuildTimer.Elapsed.TotalSeconds, 2)
+        } | ConvertTo-Json), $utf8)
     }
 } finally {
     $env:VNA_THIRD_PARTY_NOTICES = $previousNotices

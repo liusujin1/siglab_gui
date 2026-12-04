@@ -15,11 +15,13 @@ use vna_core::Result;
 
 use crate::recording_raster::{self, Axes, Image, RecordingInfo, Sample, Trace, View};
 
-struct Source {
-    path: PathBuf,
-    dataset: u64,
-    channels: Vec<String>,
-    range: Option<Range<u64>>,
+#[derive(PartialEq)]
+pub(crate) struct Source {
+    pub path: PathBuf,
+    pub dataset: u64,
+    pub channels: Vec<String>,
+    pub range: Option<Range<u64>>,
+    pub samples: Option<u64>,
 }
 
 struct Job<T> {
@@ -174,7 +176,169 @@ struct PointRequest {
     scale: [f64; 2],
 }
 
+#[derive(Clone)]
 pub(crate) struct RecordingPlot {
+    layers: Vec<Layer>,
+    export: Option<usize>,
+}
+
+pub(crate) struct PlotInfo {
+    time: [[f64; 2]; 2],
+    pub extents: Vec<recording_raster::ChannelExtent>,
+}
+
+impl PlotInfo {
+    pub fn time_extent(&self, logarithmic: bool) -> [f64; 2] {
+        self.time[usize::from(logarithmic)]
+    }
+}
+
+impl RecordingPlot {
+    pub fn new(sources: Vec<Source>) -> Self {
+        Self { layers: sources.into_iter().map(Layer::new).collect(), export: None }
+    }
+
+    pub fn matches(&self, sources: &[Source]) -> bool {
+        self.layers.len() == sources.len() &&
+            self.layers.iter().zip(sources).all(|(layer, source)| layer.source.as_ref() == source)
+    }
+
+    fn layers(&self) -> impl Iterator<Item = (usize, &Layer)> {
+        self.layers.iter().scan(0, |offset, layer| {
+            let start = *offset;
+            *offset += layer.source.channels.len();
+            Some((start, layer))
+        })
+    }
+
+    fn layers_mut(&mut self) -> impl Iterator<Item = (usize, &mut Layer)> {
+        self.layers.iter_mut().scan(0, |offset, layer| {
+            let start = *offset;
+            *offset += layer.source.channels.len();
+            Some((start, layer))
+        })
+    }
+
+    pub fn channel(&self, key: &str, available: &[String]) -> Option<usize> {
+        self.layers().find_map(|(offset, layer)| layer.channel(key, available).map(|channel| offset + channel))
+    }
+
+    fn export_index(&self, key: Option<&str>) -> usize {
+        key.and_then(|key| self.layers.iter().position(|layer| layer.channel(key, &[]).is_some())).unwrap_or(0)
+    }
+
+    pub fn export_source(&self, key: Option<&str>) -> (&Path, Option<Range<u64>>) {
+        let source = &self.layers[self.export_index(key)].source;
+        (&source.path, source.range.clone())
+    }
+
+    pub fn request_export(&mut self, key: Option<&str>) {
+        self.export = Some(self.export_index(key));
+    }
+
+    pub fn export_requested(&self) -> bool {
+        self.export.is_some()
+    }
+
+    pub fn take_export(&mut self) -> Option<(PathBuf, Option<Range<u64>>)> {
+        let source = &self.layers[self.export.take()?].source;
+        Some((source.path.clone(), source.range.clone()))
+    }
+
+    pub fn info(&self) -> Option<PlotInfo> {
+        let mut time = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
+        let mut extents = Vec::new();
+        for layer in &self.layers {
+            let info = layer.info()?;
+            for (index, extent) in time.iter_mut().enumerate() {
+                let [min, max] = info.time_extent(index == 1);
+                *extent = [extent[0].min(min), extent[1].max(max)];
+            }
+            extents.extend_from_slice(&info.extents);
+        }
+        Some(PlotInfo { time, extents })
+    }
+
+    pub fn opening_error(&self) -> Option<String> {
+        self.layers.iter().find_map(Layer::opening_error)
+    }
+
+    pub fn prepare(&mut self, ctx: &Context) {
+        for layer in &mut self.layers {
+            layer.prepare(ctx);
+        }
+    }
+
+    pub fn status(&self) -> Option<String> {
+        self.layers.iter().find_map(Layer::status)
+    }
+
+    pub fn image(
+        &mut self, ctx: &Context, transform: &PlotTransform, clip: Rect,
+        axes: Axes, traces: &[Trace], colors: &[Option<Color32>],
+    ) -> Option<egui::Shape> {
+        let mut shapes: Vec<_> = self.layers_mut().filter_map(|(offset, layer)| {
+            let (indices, traces): (Vec<_>, Vec<_>) = layer_traces(traces, offset, layer.source.channels.len()).unzip();
+            let colors = indices.into_iter().map(|index| colors[index]).collect::<Vec<_>>();
+            layer.image(ctx, transform, clip, axes, &traces, &colors)
+        }).collect();
+        match shapes.len() {
+            0 => None,
+            1 => shapes.pop(),
+            _ => Some(egui::Shape::Vec(shapes)),
+        }
+    }
+
+    pub fn update_view(&mut self, ctx: &Context, transform: &PlotTransform, axes: Axes, traces: Vec<Trace>) {
+        for (offset, layer) in self.layers_mut() {
+            let traces = layer_traces(&traces, offset, layer.source.channels.len()).map(|(_, trace)| trace).collect();
+            layer.update_view(ctx, transform, axes, traces);
+        }
+    }
+
+    pub fn request_pick(
+        &mut self, ctx: &Context, target: PickTarget, axes: Axes, traces: Vec<Trace>,
+        transform: &PlotTransform, pointer: egui::Pos2,
+    ) {
+        let time = axes.time(transform.value_from_position(pointer).x);
+        let nearest = self.layers().enumerate().filter_map(|(index, (offset, layer))| {
+            layer_traces(&traces, offset, layer.source.channels.len()).next()?;
+            let [left, right] = layer.info()?.time_extent(axes.logs[0]);
+            Some((index, (left - time).max(time - right).max(0.)))
+        }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(index, _)| index);
+        for (index, (offset, layer)) in self.layers_mut().enumerate() {
+            if nearest == Some(index) {
+                let traces = layer_traces(&traces, offset, layer.source.channels.len()).map(|(_, trace)| trace).collect();
+                layer.request_pick(ctx, target, axes, traces, transform, pointer);
+            } else {
+                layer.pick = None;
+                layer.pending_pick = None;
+            }
+        }
+    }
+
+    pub fn poll_pick(&mut self, ctx: &Context) -> Option<(PickTarget, Sample)> {
+        self.layers_mut().find_map(|(offset, layer)| {
+            let (target, mut sample) = layer.poll_pick(ctx)?;
+            sample.channel += offset;
+            if offset != 0 && !sample.values.is_empty() {
+                let mut values = vec![f64::NAN; offset];
+                values.append(&mut sample.values);
+                sample.values = values;
+            }
+            Some((target, sample))
+        })
+    }
+}
+
+fn layer_traces(traces: &[Trace], offset: usize, count: usize) -> impl Iterator<Item = (usize, Trace)> + '_ {
+    traces.iter().enumerate().filter_map(move |(index, trace)| {
+        let channel = trace.channel.checked_sub(offset).filter(|channel| *channel < count)?;
+        Some((index, Trace { channel, ..trace.clone() }))
+    })
+}
+
+struct Layer {
     source: Arc<Source>,
     opening: Arc<Mutex<Opening>>,
     overview: Option<Rendered>,
@@ -185,10 +349,9 @@ pub(crate) struct RecordingPlot {
     pick: Option<(PickTarget, Job<Sample>)>,
     pending_pick: Option<PointRequest>,
     error: Option<String>,
-    export: bool,
 }
 
-impl Clone for RecordingPlot {
+impl Clone for Layer {
     fn clone(&self) -> Self {
         let mut copy = Self::from_source(self.source.clone(), self.opening.clone());
         copy.overview = self.overview.clone();
@@ -197,17 +360,9 @@ impl Clone for RecordingPlot {
     }
 }
 
-impl RecordingPlot {
-    pub fn new(path: PathBuf, dataset: u64, channels: Vec<String>, range: Option<Range<u64>>) -> Self {
-        Self::from_source(
-            Arc::new(Source {
-                path,
-                dataset,
-                channels,
-                range,
-            }),
-            Arc::default(),
-        )
+impl Layer {
+    fn new(source: Source) -> Self {
+        Self::from_source(Arc::new(source), Arc::default())
     }
 
     fn from_source(source: Arc<Source>, opening: Arc<Mutex<Opening>>) -> Self {
@@ -222,25 +377,7 @@ impl RecordingPlot {
             pick: None,
             pending_pick: None,
             error: None,
-            export: false,
         }
-    }
-
-    pub fn matches(
-        &self,
-        path: &Path,
-        dataset: u64,
-        channels: &[String],
-        samples: Option<u64>,
-        range: Option<&Range<u64>>,
-    ) -> bool {
-        self.source.path == path
-            && self.source.dataset == dataset
-            && self.source.channels == channels
-            && self.source.range.as_ref() == range
-            && self.info().map_or(true, |info| {
-                range.is_some() || samples.map_or(true, |samples| info.count >= samples)
-            })
     }
 
     pub fn channel(&self, key: &str, available: &[String]) -> Option<usize> {
@@ -259,26 +396,6 @@ impl RecordingPlot {
             .channels
             .iter()
             .position(|channel| channel == name)
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.source.path
-    }
-
-    pub fn range(&self) -> Option<Range<u64>> {
-        self.source.range.clone()
-    }
-
-    pub fn request_export(&mut self) {
-        self.export = true;
-    }
-
-    pub fn export_requested(&self) -> bool {
-        self.export
-    }
-
-    pub fn take_export(&mut self) -> bool {
-        std::mem::take(&mut self.export)
     }
 
     pub fn info(&self) -> Option<Arc<RecordingInfo>> {

@@ -396,10 +396,14 @@ pub struct RecordingReader {
 
 pub fn is_recording_source(path: &Path) -> Result<bool> {
     if path.is_dir() || path.file_name().is_some_and(|name| name == "manifest.json")
-        || crate::dasp::is_raw_file(path) {
+        || is_binary_segment(path) || crate::dasp::is_raw_file(path) {
         return Ok(true);
     }
     is_standalone(path)
+}
+
+fn is_binary_segment(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("bin"))
 }
 
 pub fn is_standalone(path: &Path) -> Result<bool> {
@@ -449,9 +453,23 @@ impl RecordingReader {
                 dasp: None, provenance: segment.provenance,
             });
         }
+        if !path.is_dir() && is_binary_segment(path) {
+            let source = path.canonicalize()?;
+            let manifest = path.with_file_name("manifest.json");
+            if !manifest.is_file() {
+                return Err(Error::Invalid(format!(
+                    "读取二进制记录分段需要同目录的 manifest.json：{}", path.display()
+                )));
+            }
+            return Self::open_manifest(&manifest)?.select_binary_segment(&source);
+        }
         let manifest = if path.is_dir() { path.join("manifest.json") } else { path.into() };
+        Self::open_manifest(&manifest)
+    }
+
+    fn open_manifest(manifest: &Path) -> Result<Self> {
         let base = manifest.parent().ok_or_else(|| Error::Invalid("Recording has no parent".into()))?;
-        let document: Value = serde_json::from_reader(File::open(&manifest)?)?;
+        let document: Value = serde_json::from_reader(File::open(manifest)?)?;
         if document["format"] != "python_vna_continuous_manifest" || document["format_version"] != 1 {
             return Err(Error::Invalid("Unsupported recording manifest".into()));
         }
@@ -499,7 +517,7 @@ impl RecordingReader {
                 return Err(Error::Invalid("Recording manifest contains a sample gap".into()));
             }
             total = total.checked_add(samples).ok_or_else(|| Error::Invalid("Recording total overflow".into()))?;
-            let binary = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("bin"))
+            let binary = is_binary_segment(&path)
                 || entry["storage_format"].as_str().filter(|format| !format.is_empty())
                     .map_or(binary, |format| format.eq_ignore_ascii_case("binary"));
             segments.push((path, samples,binary));
@@ -514,6 +532,29 @@ impl RecordingReader {
             completed:document["completed"].as_bool().unwrap_or(false),
             manifest:std::fs::canonicalize(manifest)?, sample_origin: 0, manifest_recording: true,
             dasp: None, provenance: recording_provenance(|key| document["daq_provenance"].get(key)) })
+    }
+
+    fn select_binary_segment(mut self, source: &Path) -> Result<Self> {
+        let mut start = 0;
+        let mut selected = None;
+        for (path, count, binary) in self.segments.drain(..) {
+            if binary && path.canonicalize().is_ok_and(|path| path == source) {
+                selected = Some((path, count, binary));
+                break;
+            }
+            start += count;
+        }
+        let segment = selected.ok_or_else(|| Error::Invalid(format!(
+            "记录清单中找不到二进制分段：{}", source.display()
+        )))?;
+        self.total_samples = segment.1;
+        self.segments.push(segment);
+        self.manifest = source.to_path_buf();
+        self.sample_origin = start;
+        if self.started_ns != 0 {
+            self.started_ns = self.started_ns.saturating_add((start as f64 * 1e9 / self.sample_rate).round() as u64);
+        }
+        Ok(self)
     }
     fn open_segment(&mut self,index:usize,offset:u64,cancel:&AtomicBool)->Result<()> {
         let (path,samples,binary)=&self.segments[index];
@@ -770,7 +811,10 @@ pub fn export_recording_csv_range(source: &Path, target: &Path, range: Option<st
     let target_absolute=if target.exists(){target.canonicalize()?}else{target.parent()
         .filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?.join(
         target.file_name().ok_or_else(||Error::Invalid("Missing export filename".into()))?)};
+    let parent_manifest = is_binary_segment(&reader.manifest)
+        .then(|| reader.manifest.with_file_name("manifest.json").canonicalize().ok()).flatten();
     if target_absolute==reader.manifest||reader.segments.iter().any(|(path,_,_)|path.canonicalize().ok().as_ref()==Some(&target_absolute))
+        || parent_manifest.as_ref() == Some(&target_absolute)
         || reader.dasp.as_ref().is_some_and(|dasp| dasp.is_source_file(&target_absolute)) {
         return Err(Error::Invalid("导出不能覆盖源记录或清单".into()));
     }

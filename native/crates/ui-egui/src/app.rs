@@ -641,6 +641,21 @@ impl VnaEguiApp {
                 }
             }
             self.prepare_replot(changed, previous_logs.each_ref().map(Option::is_some));
+            let new_recording_windows = self.snapshot.datasets.iter().filter(|entry| {
+                entry.dataset.metadata.contains_key("recording_source") && previous_datasets.iter().any(|old| {
+                    old.id == entry.id && old.options.time_window_seconds.unwrap_or([None; 2])
+                        != entry.options.time_window_seconds.unwrap_or([None; 2])
+                })
+            }).map(|entry| entry.id).collect::<Vec<_>>();
+            for panel in [&mut self.upper, &mut self.lower, &mut self.third] {
+                if panel.trace == TraceKind::Time && !panel.channel_plane() && new_recording_windows.iter().any(|id| {
+                    panel.analysis_channels.as_ref().map_or(self.snapshot.active_dataset == Some(*id),
+                        |keys| keys.iter().any(|key| key.dataset == *id))
+                }) {
+                    panel.restore_ranges([None, None]);
+                    panel.history = Default::default();
+                }
+            }
             let has_vna_datasets = self.snapshot.datasets.iter().any(|entry| !analysis_series::is_host_dataset(entry));
             let had_vna_datasets = previous_datasets.iter().any(|entry| !analysis_series::is_host_dataset(entry));
             if !imported_modal && ((!active_source_removed && new_source) || new_analysis || explicit_sources_changed)
@@ -1164,6 +1179,7 @@ impl VnaEguiApp {
                 .filter_map(|(index, name)| self.channel_visible(index, name).then_some(name)).collect::<Vec<_>>(),
             "plots": ([&self.upper, &self.lower].map(|panel| panel.smoke_report(plot::channels_for_plot(view, panel)))),
         });
+        document["native_version"] = vna_core::NATIVE_VERSION.into();
         document["built_in_update_manifest"] = vna_formats::updater::built_in_manifest_url().into();
         document["native_dpi"] = serde_json::json!(ctx.input(|input|
             input.viewport().native_pixels_per_point).map(|scale| scale * 96.0));
@@ -1334,7 +1350,7 @@ impl VnaEguiApp {
                         ui.label(egui::RichText::new("VI ANALYSIS").color(p.nav_muted).size(9.0).strong());
                         ui.label(egui::RichText::new("振动诊断软件").color(p.nav_text).size(13.5).strong());
                         ui.label(
-                            egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            egui::RichText::new(format!("v{}", vna_core::NATIVE_VERSION))
                                 .color(p.nav_muted)
                                 .size(10.0),
                         );
@@ -1728,7 +1744,7 @@ impl VnaEguiApp {
                                 ui.close_menu();
                             }
                             if ui.button("关于 VIanalysis").clicked() {
-                                self.status_toast = Some(format!("VIanalysis · Rust egui v{}", env!("CARGO_PKG_VERSION")));
+                                self.status_toast = Some(format!("VIanalysis · Rust egui v{}", vna_core::NATIVE_VERSION));
                                 ui.close_menu();
                             }
                             self.third_party_notices_menu(ui);
@@ -2627,7 +2643,13 @@ impl VnaEguiApp {
                 ui.spacing_mut().item_spacing.x = 5.;
                 let (label_width, time_field_width) = TimeWindowEdit::columns(ui);
                 let field_width = ui.available_width() - label_width - ui.spacing().item_spacing.x;
-                self.time_window_edit.render(ui, self.snapshot.dataset.as_deref(), &mut self.analysis_opts,
+                let time_source = self.analysis_selection.keys.as_deref().and_then(|keys| {
+                    self.snapshot.datasets.iter().find(|entry| Some(entry.id) == self.snapshot.active_dataset
+                        && keys.iter().any(|key| key.dataset == entry.id))
+                        .or_else(|| keys.first().and_then(|key| self.snapshot.datasets.iter()
+                            .find(|entry| entry.id == key.dataset)))
+                }).map(|entry| entry.dataset.as_ref()).or(self.snapshot.dataset.as_deref());
+                self.time_window_edit.render(ui, time_source, &mut self.analysis_opts,
                     self.snapshot.busy, &mut self.status_toast);
                 ui.add_enabled_ui(!self.snapshot.busy, |ui| {
                     egui::Grid::new("analysis_main_proc_grid")
@@ -2877,7 +2899,8 @@ impl VnaEguiApp {
                 || (self.analysis_plot_mode.target().is_none() && self.active_plot_slot() == slot)
             {
                 if let Some(plot) = &self.recording_plot {
-                    self.export_recording(plot.path(), plot.range());
+                    let (source, range) = plot.export_source(panel.selected_curve_key());
+                    self.export_recording(source, range);
                     return;
                 }
             }
@@ -2955,41 +2978,53 @@ impl VnaEguiApp {
     }
 
     fn configure_recording_plot(&mut self, schedule_spectra: bool) {
-        if schedule_spectra && self.analysis_redraw.is_none() && self.snapshot.datasets.iter().any(|entry| {
-            let selected = self.analysis_selection.keys.as_ref().map_or(
+        let entries = self.snapshot.datasets.iter().filter(|entry| {
+            self.analysis_selection.keys.as_ref().map_or(
                 Some(entry.id) == self.snapshot.active_dataset, |keys| keys.iter().any(|key| key.dataset == entry.id),
-            );
-            selected && entry.needs_recording_spectra(&self.analysis_opts)
-        }) {
+            )
+        }).collect::<Vec<_>>();
+        if schedule_spectra && self.analysis_redraw.is_none()
+            && entries.iter().any(|entry| entry.needs_recording_spectra(&self.analysis_opts))
+        {
             self.analysis_redraw = Some(AnalysisRedraw::AfterEdit(Instant::now()));
         }
-        let dataset_id = match self.analysis_selection.keys.as_deref() {
-            Some([first, rest @ ..]) if rest.iter().all(|key| key.dataset == first.dataset) => Some(first.dataset),
-            Some(_) => None,
-            None => self.snapshot.active_dataset,
+        let compatible = match entries.as_slice() {
+            [] | [_] => true,
+            [first, ..] => entries.iter().all(|entry| {
+                entry.source.parent() == first.source.parent()
+                    && entry.source.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("bin"))
+                    && entry.dataset.metadata.contains_key("recording_source")
+            }),
         };
-        let source = self.snapshot.datasets.iter().find(|entry| {
-            !self.analysis_hold_plots && Some(entry.id) == dataset_id
-                && entry.requires_recording_spectra(&self.analysis_opts)
-        });
-        let Some(entry) = source else { self.recording_plot = None; return; };
-        let channels: Vec<_> = entry.dataset.channel_names.iter().enumerate().filter(|(index, name)| {
-            self.analysis_selection.keys.as_ref().map_or_else(
-                || self.channel_visible(*index, name),
-                |keys| keys.iter().any(|key| key.channel == **name),
-            )
-        }).map(|(_, name)| name.clone()).collect();
-        if channels.is_empty() {
+        if self.analysis_hold_plots || !compatible ||
+            !entries.iter().any(|entry| entry.requires_recording_spectra(&self.analysis_opts))
+        {
             self.recording_plot = None;
             return;
         }
-        let samples = entry.dataset.metadata.get("total_samples").and_then(serde_json::Value::as_u64);
-        let range = self.analysis_opts.time_window_seconds.filter(|_| !self.analysis_opts.uses_full_recording())
-            .and_then(|seconds| vna_formats::recording::sample_range_from_seconds(&entry.dataset, seconds).ok());
-        if !self.recording_plot.as_ref().is_some_and(|plot| plot.matches(&entry.source, entry.id, &channels, samples, range.as_ref())) {
-            self.recording_plot = Some(crate::recording_plot::RecordingPlot::new(
-                entry.source.clone(), entry.id, channels, range,
-            ));
+        let sources = entries.into_iter().filter_map(|entry| {
+            let channels: Vec<_> = entry.dataset.channel_names.iter().enumerate().filter(|(index, name)| {
+                self.analysis_selection.keys.as_ref().map_or_else(
+                    || self.channel_visible(*index, name),
+                    |keys| keys.iter().any(|key| key.dataset == entry.id && key.channel == **name),
+                )
+            }).map(|(_, name)| name.clone()).collect();
+            if channels.is_empty() { return None; }
+            let range = match self.analysis_opts.time_window_seconds.filter(|_| !self.analysis_opts.uses_full_recording()) {
+                Some(seconds) => {
+                    let range = vna_formats::recording::sample_range_from_seconds(&entry.dataset, seconds).ok()?;
+                    if range.end - range.start < 2 { return None; }
+                    Some(range)
+                }
+                None => None,
+            };
+            Some(crate::recording_plot::Source { path: entry.source.clone(), dataset: entry.id, channels, range,
+                samples: entry.dataset.metadata.get("total_samples").and_then(serde_json::Value::as_u64) })
+        }).collect::<Vec<_>>();
+        if sources.is_empty() {
+            self.recording_plot = None;
+        } else if !self.recording_plot.as_ref().is_some_and(|plot| plot.matches(&sources)) {
+            self.recording_plot = Some(crate::recording_plot::RecordingPlot::new(sources));
         }
     }
 
@@ -3004,6 +3039,10 @@ impl VnaEguiApp {
     }
 
     fn plot_current_analysis(&mut self) {
+        if !self.time_window_edit.is_valid() {
+            self.status_toast = Some("请先修正起止时间，再绘图".into());
+            return;
+        }
         self.configure_recording_plot(false);
         match self.analysis_selection.keys.as_deref() {
             Some([]) => self.status_toast = Some("No channels selected".into()),
@@ -3426,8 +3465,8 @@ impl VnaEguiApp {
             self.status_toast = Some(format!("读取完整记录失败，显示已载入区间：{error}"));
             self.recording_plot = None;
             ui.ctx().request_repaint();
-        } else if self.recording_plot.as_mut().is_some_and(|plot| plot.take_export()) {
-            if let Some(source) = &self.recording_plot { self.export_recording(source.path(), source.range()); }
+        } else if let Some((source, range)) = self.recording_plot.as_mut().and_then(|plot| plot.take_export()) {
+            self.export_recording(&source, range);
         }
         if let Some(slot) = drop_slot {
             if let Some((keys, label)) = self.dragging_analysis_channels.take() {
@@ -5965,9 +6004,10 @@ pub(crate) mod tests {
         run(&mut app, vec![egui::Event::PointerMoved(position), pointer(true)]);
         run(&mut app, vec![pointer(false)]);
         assert_eq!(app.analysis_selection.keys.as_deref(), Some(std::slice::from_ref(&row.key)));
-        assert!(app.recording_plot.as_ref().is_some_and(|plot| plot.matches(
-            &fixture.dir, row.key.dataset, &fixture.channels[..1], Some(1_004_096), None,
-        )));
+        assert!(app.recording_plot.as_ref().is_some_and(|plot| plot.matches(&[crate::recording_plot::Source {
+            path: fixture.dir.clone(), dataset: row.key.dataset, channels: fixture.channels[..1].to_vec(),
+            samples: Some(1_004_096), range: None,
+        }])));
         assert_eq!(app.full_recording_slot(), Some(PlotSlot::Upper));
         let deadline = Instant::now() + Duration::from_secs(20);
         let (overview, center, window_button) = loop {
@@ -6024,8 +6064,13 @@ pub(crate) mod tests {
         }
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            run(&mut app, vec![]);
-            if app.upper.cursor.is_some() { break; }
+            let output = run(&mut app, vec![]);
+            if let Some(cursor) = app.upper.cursor {
+                let expected = RecordingTime::Estimated(START_NS + (cursor * 1e9).round() as u64);
+                assert!(output.shapes.iter().any(|shape|
+                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text.ends_with(&expected.label(cursor)))));
+                break;
+            }
             assert!(Instant::now() < deadline, "click did not read the raw sample");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -6095,9 +6140,96 @@ pub(crate) mod tests {
             assert!(output.shapes.iter().any(|shape|
                 matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text.contains("记录时间（估算）"))));
         }
-        app.analysis_opts.time_window_seconds = Some([Some(1.), Some(2.)]);
-        app.plot_current_analysis();
-        assert!(app.recording_plot.is_none());
+        for first in [1_000_000 - 128, 1_000_000 + 2048, 128] {
+            let seconds = [first, first + 256].map(|sample| Some(sample as f64 / 2560.));
+            app.upper.restore_ranges([Some([0.0001, 0.001]), Some([-0.1, 0.1])]);
+            app.analysis_opts.time_window_seconds = Some(seconds);
+            app.plot_current_analysis();
+            app.submit_analysis_redraw(Instant::now(), false);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                app.sync_snapshot();
+                if let Some(analysis) = app.snapshot.analysis.as_ref().filter(|result|
+                    !app.snapshot.busy && result.options.time_window_seconds == Some(seconds))
+                {
+                    assert!(app.snapshot.error.is_none(), "{:?}", app.snapshot.error);
+                    assert_eq!(analysis.time_axis.len(), 257);
+                    assert!((analysis.time_axis[0] - seconds[0].unwrap()).abs() < 1e-10);
+                    assert!((*analysis.time_axis.last().unwrap() - seconds[1].unwrap()).abs() < 1e-10);
+                    assert!(app.recording_plot.is_none());
+                    assert_eq!(app.upper.ranges(), [None, None], "旧缩放范围遮住了新选段");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{}: {:?}", app.snapshot.status, app.snapshot.error);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    fn analysis_plots_only_the_selected_binary_segments_with_original_times() {
+        use crate::recording_raster::tests::{RecordingFixture, START_NS};
+        use vna_formats::recording::{sample_recording_time, RecordingTime};
+        let count = 1_000_128;
+        let fixture = RecordingFixture::new(&std::env::temp_dir(), &[64, count, 256, count], 1);
+        fixture.write(1, 0, 0, 3.);
+        fixture.write(3, 0, 0, 7.);
+        fixture.write(1, count - 1, 0, 15.);
+        fixture.write(3, count - 1, 0, 25.);
+        let ctx = egui::Context::default();
+        let mut app = VnaEguiApp::new_with_context(&ctx, Options {
+            product: Product::Analysis, startup_path: None, workspace_path: None,
+            startup_measurement_stdin: false, startup_acquisition: None, smoke_ms: None,
+            report: None, window_size: None,
+        }, Instant::now());
+        let paths = [1, 3].map(|segment| fixture.dir.join(format!("segment_{segment}.bin")));
+        app.choose_analysis_import(paths.to_vec());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.sync_snapshot();
+            if !app.snapshot.busy && app.snapshot.load_report.as_ref().is_some_and(|report| report.finished) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{}: {:?}", app.snapshot.status, app.snapshot.error);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.snapshot.datasets.len(), paths.len(), "{}", app.snapshot.status);
+        let rows = analysis_series::rows(&app.snapshot.datasets);
+        app.analysis_selection.replace(rows.into_iter().map(|row| row.key).collect());
+        app.plot_selected_analysis_channels();
+        let curves = plot::collect_series(&app.snapshot, &app.upper, PlotSlot::Upper, &[], false).0;
+        assert_eq!(curves.len(), 2);
+        for (index, (start, value)) in [(64, 3.), (64 + count + 256, 7.)].into_iter().enumerate() {
+            let entry = &app.snapshot.datasets[index];
+            let curve = &curves[index];
+            assert_eq!(entry.source, paths[index]);
+            assert_eq!(curve.x.len(), 1_000_000);
+            assert_eq!(curve.x[0], start as f64 / 2560.);
+            assert_eq!(curve.y[0], value);
+            assert_eq!(sample_recording_time(&entry.dataset.metadata, 2560., 0),
+                Some(RecordingTime::Estimated(START_NS + (start as f64 * 1e9 / 2560.).round() as u64)));
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.render_main_plots(ui, Palette::of(false)));
+            });
+            let has_both_waveforms = output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Vec(shapes) if shapes.len() == 2 &&
+                    shapes.iter().all(|shape| matches!(shape, egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default())))
+            });
+            if has_both_waveforms {
+                let info = app.recording_plot.as_ref().unwrap().info().unwrap();
+                assert_eq!(info.time_extent(false), [64. / 2560., (64 + 2 * count + 256 - 1) as f64 / 2560.]);
+                assert_eq!(info.extents.iter().map(|extent| extent.high).collect::<Vec<_>>(), [15., 25.]);
+                break;
+            }
+            assert!(Instant::now() < deadline, "未绘出两段原始时程：{:?}", app.status_toast);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

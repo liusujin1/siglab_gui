@@ -2,9 +2,10 @@ use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../VERSION");
     let repository = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../..");
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let version = env::var("CARGO_PKG_VERSION").unwrap();
+    let version = include_str!("../VERSION").trim();
     let version_numbers = format!("{},0", version.replace('.', ","));
     let sdk = PathBuf::from(env::var_os("ProgramFiles(x86)").expect("Windows SDK is required"))
         .join("Windows Kits/10/bin");

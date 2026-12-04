@@ -45,4 +45,4 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub const BASELINE_VERSION: &str = "3.2.41";
-pub const NATIVE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const NATIVE_VERSION: &str = env!("VNA_NATIVE_VERSION");

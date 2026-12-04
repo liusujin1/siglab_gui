@@ -12,9 +12,35 @@ pub(crate) use vna_ui::workspace_input::options_for_selected_source;
 pub struct TimeWindowEdit {
     fields: [String; 2],
     displayed: [Option<f64>; 2],
+    invalid: bool,
+}
+
+fn parse_time(text: &str) -> Result<Option<f64>> {
+    let text = text.trim();
+    if text.is_empty() { return Ok(None); }
+    let invalid = || Error::Invalid("时间请输入秒数或 HH:MM:SS（可带小数秒）".into());
+    let seconds = if text.contains(':') {
+        let (sign, clock) = text.strip_prefix('-').map_or((1., text), |clock| (-1., clock));
+        let mut fields = clock.split(':');
+        let hours = fields.next().and_then(|value| value.parse::<u64>().ok()).ok_or_else(invalid)?;
+        let minutes = fields.next().and_then(|value| value.parse::<u32>().ok())
+            .filter(|value| *value < 60).ok_or_else(invalid)?;
+        let seconds = fields.next().and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| (0. ..60.).contains(value)).ok_or_else(invalid)?;
+        if fields.next().is_some() { return Err(invalid()); }
+        sign * (hours as f64 * 3600. + f64::from(minutes) * 60. + seconds)
+    } else {
+        text.parse::<f64>().map_err(|_| invalid())?
+    };
+    if !seconds.is_finite() { return Err(invalid()); }
+    Ok(Some(seconds))
 }
 
 impl TimeWindowEdit {
+    pub(crate) fn is_valid(&self) -> bool {
+        !self.invalid
+    }
+
     pub(crate) fn columns(ui: &egui::Ui) -> (f32, f32) {
         let width = ui.available_width();
         let label_width = if width >= 270. { 72. } else { 60. };
@@ -45,6 +71,7 @@ impl TimeWindowEdit {
         if self.displayed != current || axis.is_none() {
             self.fields = current.map(|value| value.map_or_else(String::new, |value| value.to_string()));
             self.displayed = current;
+            self.invalid = false;
         }
         let commit = ui.add_enabled_ui(axis.is_some() && !busy, |ui| {
             let (label_width, field_width) = Self::columns(ui);
@@ -59,7 +86,7 @@ impl TimeWindowEdit {
                 let start = ui.add_sized([field_width, row_height],
                     egui::TextEdit::singleline(start).id(egui::Id::new("analysis_time_start"))
                         .min_size(egui::vec2(field_width, row_height)).vertical_align(egui::Align::Center))
-                    .on_hover_text("起始时间（秒）");
+                    .on_hover_text("从记录开始计时。输入秒数或 HH:MM:SS，例如 01:20:15.5。留空从头开始。");
                 ui.allocate_ui_with_layout(label_size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.set_min_size(label_size);
                     ui.label("结束时间");
@@ -67,30 +94,44 @@ impl TimeWindowEdit {
                 let end = ui.add_sized([field_width, row_height],
                     egui::TextEdit::singleline(end).id(egui::Id::new("analysis_time_end")).hint_text("auto")
                         .min_size(egui::vec2(field_width, row_height)).vertical_align(egui::Align::Center))
-                    .on_hover_text("结束时间（秒）");
+                    .on_hover_text("从记录开始计时。输入秒数或 HH:MM:SS。留空读到末尾。");
                 let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
-                start.lost_focus() || end.lost_focus() || (enter && (start.has_focus() || end.has_focus()))
+                let has_focus = start.has_focus() || end.has_focus();
+                (enter && has_focus) || (!has_focus && (start.lost_focus() || end.lost_focus()))
             }).inner
         }).inner;
         if !commit || busy { return; }
         let Some((count, origin, rate)) = axis else { return; };
-        let seconds @ [start, end] = self.fields.each_ref().map(|text| {
-            text.trim().parse::<f64>().ok().filter(|value| value.is_finite())
-        });
+        let seconds @ [start, end] = match self.fields.each_ref().map(|text| parse_time(text)) {
+            [Ok(start), Ok(end)] => [start, end],
+            [Err(error), _] | [_, Err(error)] => {
+                self.invalid = true;
+                *message = Some(error.to_string());
+                return;
+            }
+        };
         if let Some(dataset) = dataset.filter(|data| data.metadata.contains_key("recording_source")) {
             match vna_formats::recording::sample_range_from_seconds(dataset, seconds) {
                 Ok(range) if range.end - range.start >= 2 => {
                     options.time_window_seconds = Some(seconds);
                     self.displayed = seconds;
+                    self.invalid = false;
                 }
-                Ok(_) => *message = Some("所选时间区间至少需要两个样本".into()),
-                Err(error) => *message = Some(error.to_string()),
+                Ok(_) => {
+                    self.invalid = true;
+                    *message = Some("所选时间区间至少需要两个样本".into());
+                }
+                Err(error) => {
+                    self.invalid = true;
+                    *message = Some(error.to_string());
+                }
             }
             return;
         }
         let start = start.map_or(0, |time| sample_at_time(count, origin, rate, time, false));
         let end = end.map(|time| sample_at_time(count, origin, rate, time, true));
         if end.unwrap_or(count).saturating_sub(start) < 2 {
+            self.invalid = true;
             *message = Some("所选时间区间至少需要两个样本".into());
             return;
         }
@@ -98,6 +139,7 @@ impl TimeWindowEdit {
         options.sample_end = end;
         options.time_window_seconds = Some(seconds);
         self.displayed = seconds;
+        self.invalid = false;
     }
 }
 
@@ -530,10 +572,18 @@ mod tests {
         ]);
         let mut options = AnalysisOptions::default();
         paint(&mut editor, &recording, &mut options, Some("analysis_time_start"), vec![]);
-        editor.fields = ["4.12".into(), "4.83".into()];
+        editor.fields = ["00:00:04.12".into(), "00:00:04.83".into()];
         paint(&mut editor, &recording, &mut options, None, enter());
         assert_eq!(options.time_window_seconds, Some([Some(4.12), Some(4.83)]));
         assert_eq!((options.sample_start, options.sample_end), (0, None));
+        assert!(editor.is_valid());
+
+        paint(&mut editor, &recording, &mut options, Some("analysis_time_end"), vec![]);
+        editor.fields[1] = "00:60:00".into();
+        paint(&mut editor, &recording, &mut options, None, enter());
+        assert!(!editor.is_valid());
+        assert_eq!(options.time_window_seconds, Some([Some(4.12), Some(4.83)]));
+        assert_eq!(parse_time("25:01:02.5").unwrap(), Some(90_062.5));
     }
 
     #[test]

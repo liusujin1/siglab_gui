@@ -453,6 +453,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native\scripts\build-preview
 候选清单和测试输出保存在 `candidate-verification` 下。设置 `VNA_NATIVE_BUILD_ROOT`
 时使用该根目录，未设置时使用 `native/target`。
 
+### 正式发布
+
+更新并提交 `native/VERSION` 中的产品版本后，从仓库根目录运行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File native\scripts\release-native.ps1 -Publish
+```
+
+正式发布共用一次工作区测试和一次 Release 编译。公网执行完整产品验证，内网版本验证
+两个应用的窗口及所用更新地址，再直接将内网程序和部署工具打成单层 7z。脚本先模拟两个
+渠道的客户端升级，再上传并核对公网 ZIP，切换公网稳定版清单并实测升级，最后把服务器
+部署 7z 交付到共享 `codex` 目录。内网部署由现场运行包内的 `deploy_to_server.bat`。
+
+省略 `-Publish` 可在本地演练。测试已发布版本时，可用 `-BaselineManifest` 和
+`-BaselineZip` 提供更早的公网稳定版基线，并用 `-RunDirectory` 指定独立目录。常规发布
+在 `C:\BuildCache\dist\vna\release-v<版本>` 保存构建证据和产物。构建完成后如果验证或
+上传中断，沿用同一目录重试即可复用构建，脚本会重新核对源码与产物哈希。
+
 ### 日常界面联调
 
 从 `native/` 运行 `cargo +1.77.2 ui-preview`，构建两个 GUI 入口和 `vna_app.dll`。开发配置启用
@@ -462,8 +480,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native\scripts\build-preview
 
 日常联调、定向测试和打包使用同一个本地 `CARGO_TARGET_DIR`。开发与 Release 产物
 分别保存在同一目录的不同配置下。Cargo 默认最多同时编译两个任务，可用
-`CARGO_BUILD_JOBS` 调整。Release 使用跨 crate 链接优化来控制体积，界面改动后
-仍可能需要重新优化和链接两个主程序。集中验收时再运行 `build-preview.ps1`。
+`CARGO_BUILD_JOBS` 调整。Release 使用增量编译与 Thin LTO，复用 `CARGO_TARGET_DIR` 下的缓存。
+发版时只更新 `native/VERSION`，Cargo 包版本随内部依赖变更单独管理。源码或产品版本变更后，
+受影响的 crate 仍需编译，相关二进制仍需链接。集中验收时再运行 `build-preview.ps1`。
 
 ## 验收状态
 
