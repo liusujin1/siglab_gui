@@ -4,6 +4,7 @@ use vna_core::{
     Dataset, Error, Result,
 };
 use vna_formats::external_import::{apply_ide_factors, is_ide_trace, IDE_SUFFIXES};
+use vna_formats::recording::{sample_range_from_seconds, RecordingClock};
 use vna_ui::runtime::{Request, Runtime, Snapshot};
 use vna_ui::workspace_input::sample_at_time;
 pub(crate) use vna_ui::workspace_input::options_for_selected_source;
@@ -12,6 +13,7 @@ pub(crate) use vna_ui::workspace_input::options_for_selected_source;
 pub struct TimeWindowEdit {
     fields: [String; 2],
     displayed: [Option<f64>; 2],
+    clock: Option<RecordingClock>,
     invalid: bool,
 }
 
@@ -50,7 +52,7 @@ impl TimeWindowEdit {
 
     pub fn render(
         &mut self, ui: &mut egui::Ui, dataset: Option<&Dataset>, options: &mut AnalysisOptions,
-        busy: bool, message: &mut Option<String>,
+        other_segments: &[&Dataset], busy: bool, message: &mut Option<String>,
     ) {
         let axis = dataset.and_then(|dataset| {
             let count = dataset.values.first()?.len();
@@ -68,11 +70,27 @@ impl TimeWindowEdit {
         let current = axis.map_or([None; 2], |(count, origin, rate)| {
             options.time_window_seconds.unwrap_or_else(|| bounds(count, origin, rate, options))
         });
-        if self.displayed != current || axis.is_none() {
-            self.fields = current.map(|value| value.map_or_else(String::new, |value| value.to_string()));
+        let clock = dataset.and_then(RecordingClock::for_dataset).map(|clock| {
+            other_segments.iter().filter_map(|segment| RecordingClock::for_dataset(segment))
+                .fold(clock, RecordingClock::covering)
+        });
+        let recording = dataset.filter(|data| data.metadata.contains_key("recording_source"));
+        if self.displayed != current || self.clock != clock || axis.is_none() {
+            self.fields = current.map(|value| value.map_or_else(String::new, |value| {
+                clock.and_then(|clock| clock.format(value)).unwrap_or_else(|| value.to_string())
+            }));
             self.displayed = current;
+            self.clock = clock;
             self.invalid = false;
         }
+        let instructions = if let Some(clock) = clock {
+            format!("输入采集时钟 HH:MM:SS（可带小数秒），跨日可加日期。留空使用记录边界。\n{}",
+                clock.extent_label().unwrap_or_default())
+        } else if recording.is_some() {
+            "此记录没有采集时间基准，可输入图上的秒数。留空使用记录边界。".into()
+        } else {
+            "输入图上的秒数或 HH:MM:SS。留空使用数据边界。".into()
+        };
         let commit = ui.add_enabled_ui(axis.is_some() && !busy, |ui| {
             let (label_width, field_width) = Self::columns(ui);
             ui.horizontal(|ui| {
@@ -85,16 +103,18 @@ impl TimeWindowEdit {
                 });
                 let start = ui.add_sized([field_width, row_height],
                     egui::TextEdit::singleline(start).id(egui::Id::new("analysis_time_start"))
+                        .hint_text(if clock.is_some() { "时:分:秒" } else { "" })
                         .min_size(egui::vec2(field_width, row_height)).vertical_align(egui::Align::Center))
-                    .on_hover_text("从记录开始计时。输入秒数或 HH:MM:SS，例如 01:20:15.5。留空从头开始。");
+                    .on_hover_text(&instructions);
                 ui.allocate_ui_with_layout(label_size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.set_min_size(label_size);
                     ui.label("结束时间");
                 });
                 let end = ui.add_sized([field_width, row_height],
-                    egui::TextEdit::singleline(end).id(egui::Id::new("analysis_time_end")).hint_text("auto")
+                    egui::TextEdit::singleline(end).id(egui::Id::new("analysis_time_end"))
+                        .hint_text(if clock.is_some() { "时:分:秒" } else { "auto" })
                         .min_size(egui::vec2(field_width, row_height)).vertical_align(egui::Align::Center))
-                    .on_hover_text("从记录开始计时。输入秒数或 HH:MM:SS。留空读到末尾。");
+                    .on_hover_text(&instructions);
                 let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
                 let has_focus = start.has_focus() || end.has_focus();
                 (enter && has_focus) || (!has_focus && (start.lost_focus() || end.lost_focus()))
@@ -102,24 +122,37 @@ impl TimeWindowEdit {
         }).inner;
         if !commit || busy { return; }
         let Some((count, origin, rate)) = axis else { return; };
-        let seconds @ [start, end] = match self.fields.each_ref().map(|text| parse_time(text)) {
-            [Ok(start), Ok(end)] => [start, end],
-            [Err(error), _] | [_, Err(error)] => {
+        let [start_text, end_text] = self.fields.each_ref().map(String::as_str);
+        let parsed = if let Some(clock) = clock {
+            clock.elapsed_window([start_text, end_text])
+        } else if recording.is_some() && [start_text, end_text].iter().any(|text| text.contains(':')) {
+            Err(Error::Invalid("此记录没有采集时间基准，请输入图上的秒数".into()))
+        } else {
+            parse_time(start_text).and_then(|start| Ok([start, parse_time(end_text)?]))
+        };
+        let seconds @ [start, end] = match parsed {
+            Ok(seconds) => seconds,
+            Err(error) => {
                 self.invalid = true;
                 *message = Some(error.to_string());
                 return;
             }
         };
-        if let Some(dataset) = dataset.filter(|data| data.metadata.contains_key("recording_source")) {
-            match vna_formats::recording::sample_range_from_seconds(dataset, seconds) {
-                Ok(range) if range.end - range.start >= 2 => {
+        if let Some(dataset) = recording {
+            match sample_range_from_seconds(dataset, seconds) {
+                Ok(range) if range.end - range.start >= 2 || other_segments.iter().any(|segment| {
+                    sample_range_from_seconds(segment, seconds).is_ok_and(|range| range.end - range.start >= 2)
+                }) => {
                     options.time_window_seconds = Some(seconds);
                     self.displayed = seconds;
                     self.invalid = false;
                 }
                 Ok(_) => {
                     self.invalid = true;
-                    *message = Some("所选时间区间至少需要两个样本".into());
+                    *message = Some(clock.and_then(RecordingClock::extent_label)
+                        .map_or_else(|| "所选时间区间至少需要两个样本".into(), |extent| {
+                            format!("所选区间内少于两个样本。{extent}")
+                        }));
                 }
                 Err(error) => {
                     self.invalid = true;
@@ -544,7 +577,7 @@ mod tests {
                     if let Some(source) = focus {
                         ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(source)));
                     }
-                    editor.render(ui, Some(dataset), options, false, &mut None);
+                    editor.render(ui, Some(dataset), options, &[], false, &mut None);
                 });
             });
         };
@@ -568,11 +601,13 @@ mod tests {
         recording.metadata.extend([
             ("recording_source".into(), "manifest.json".into()),
             ("recording_sample_start".into(), 25.into()),
+            ("recording_start_unix_ns".into(), 1_790_000_000_000_000_000_u64.into()),
             ("total_samples".into(), 100.into()),
         ]);
+        let clock = RecordingClock::for_dataset(&recording).unwrap();
         let mut options = AnalysisOptions::default();
         paint(&mut editor, &recording, &mut options, Some("analysis_time_start"), vec![]);
-        editor.fields = ["00:00:04.12".into(), "00:00:04.83".into()];
+        editor.fields = [4.12, 4.83].map(|seconds| clock.format(seconds).unwrap());
         paint(&mut editor, &recording, &mut options, None, enter());
         assert_eq!(options.time_window_seconds, Some([Some(4.12), Some(4.83)]));
         assert_eq!((options.sample_start, options.sample_end), (0, None));

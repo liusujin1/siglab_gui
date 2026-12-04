@@ -4,6 +4,10 @@ use std::{collections::BTreeMap, fs::{File, OpenOptions}, io::{self, BufReader, 
     path::{Component, Path, PathBuf}, sync::atomic::{AtomicBool,Ordering}, time::{Duration, Instant}};
 use vna_core::{Dataset, Error, Frame, RecordingFormat, Result, SessionConfig};
 
+#[path = "recording_clock.rs"]
+mod clock;
+pub use clock::RecordingClock;
+
 const MAX_SEGMENT_BYTES: u64 = 1_500_000_000;
 const MANIFEST_INTERVAL: Duration = Duration::from_millis(250);
 const MANIFEST_LOCK_GRACE: Duration = Duration::from_secs(5);
@@ -406,6 +410,14 @@ fn is_binary_segment(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("bin"))
 }
 
+fn absolute_recording_path(path: &Path) -> Result<PathBuf> {
+    // Retain the opened path. SMB can allow reading a file while denying path normalization.
+    if path.is_absolute() {
+        return Ok(path.to_owned());
+    }
+    Ok(std::env::current_dir()?.join(path))
+}
+
 pub fn is_standalone(path: &Path) -> Result<bool> {
     let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or("");
     if !path.is_file() || !["dat", "zip", "gz"].iter().any(|value| extension.eq_ignore_ascii_case(value)) {
@@ -454,14 +466,7 @@ impl RecordingReader {
             });
         }
         if !path.is_dir() && is_binary_segment(path) {
-            let source = path.canonicalize()?;
-            let manifest = path.with_file_name("manifest.json");
-            if !manifest.is_file() {
-                return Err(Error::Invalid(format!(
-                    "读取二进制记录分段需要同目录的 manifest.json：{}", path.display()
-                )));
-            }
-            return Self::open_manifest(&manifest)?.select_binary_segment(&source);
+            return Self::open_manifest(&path.with_file_name("manifest.json"))?.select_binary_segment(path);
         }
         let manifest = if path.is_dir() { path.join("manifest.json") } else { path.into() };
         Self::open_manifest(&manifest)
@@ -469,7 +474,9 @@ impl RecordingReader {
 
     fn open_manifest(manifest: &Path) -> Result<Self> {
         let base = manifest.parent().ok_or_else(|| Error::Invalid("Recording has no parent".into()))?;
-        let document: Value = serde_json::from_reader(File::open(manifest)?)?;
+        let file = File::open(manifest).map_err(|error| file_error("打开清单", manifest, error))?;
+        let document: Value = serde_json::from_reader(BufReader::new(file))
+            .map_err(|error| file_error("读取清单", manifest, error))?;
         if document["format"] != "python_vna_continuous_manifest" || document["format_version"] != 1 {
             return Err(Error::Invalid("Unsupported recording manifest".into()));
         }
@@ -530,26 +537,26 @@ impl RecordingReader {
             started_ns: document["first_sample_unix_ns"].as_u64().filter(|ns| *ns > 0)
                 .or_else(|| document["start_unix_ns"].as_u64()).unwrap_or(0),
             completed:document["completed"].as_bool().unwrap_or(false),
-            manifest:std::fs::canonicalize(manifest)?, sample_origin: 0, manifest_recording: true,
+            manifest:absolute_recording_path(manifest)?, sample_origin: 0, manifest_recording: true,
             dasp: None, provenance: recording_provenance(|key| document["daq_provenance"].get(key)) })
     }
 
     fn select_binary_segment(mut self, source: &Path) -> Result<Self> {
-        let mut start = 0;
-        let mut selected = None;
-        for (path, count, binary) in self.segments.drain(..) {
-            if binary && path.canonicalize().is_ok_and(|path| path == source) {
-                selected = Some((path, count, binary));
-                break;
-            }
-            start += count;
-        }
-        let segment = selected.ok_or_else(|| Error::Invalid(format!(
+        let direct = self.segments.iter().position(|(path, _, binary)| *binary && path == source);
+        let index = direct.or_else(|| {
+            let resolved = source.canonicalize().ok()?;
+            self.segments.iter().position(|(path, _, binary)| {
+                *binary && path.canonicalize().is_ok_and(|path| path == resolved)
+            })
+        }).ok_or_else(|| Error::Invalid(format!(
             "记录清单中找不到二进制分段：{}", source.display()
         )))?;
+        let start = self.segments[..index].iter().map(|segment| segment.1).sum::<u64>();
+        let segment = self.segments.swap_remove(index);
+        self.segments.clear();
         self.total_samples = segment.1;
         self.segments.push(segment);
-        self.manifest = source.to_path_buf();
+        self.manifest = absolute_recording_path(source)?;
         self.sample_origin = start;
         if self.started_ns != 0 {
             self.started_ns = self.started_ns.saturating_add((start as f64 * 1e9 / self.sample_rate).round() as u64);
@@ -562,9 +569,13 @@ impl RecordingReader {
         self.reader=Some(if *binary {
             let expected=samples.checked_mul(self.channels.len()as u64).and_then(|n|n.checked_mul(8))
                 .ok_or_else(||Error::Invalid("Recording byte count overflow".into()))?;
-            let mut file=File::open(path)?;
-            if file.metadata()?.len()<expected{return Err(Error::Invalid(format!("Truncated recording segment: {}",path.display())));}
-            file.seek(SeekFrom::Start(offset*self.channels.len()as u64*8))?;
+            let mut file=File::open(path).map_err(|error| file_error("打开分段", path, error))?;
+            let length = file.seek(SeekFrom::End(0)).map_err(|error| file_error("检查分段长度", path, error))?;
+            if length < expected {
+                return Err(file_error("检查分段", path, "文件长度小于清单记录的长度"));
+            }
+            file.seek(SeekFrom::Start(offset*self.channels.len()as u64*8))
+                .map_err(|error| file_error("定位分段", path, error))?;
             SegmentReader::Binary(BufReader::with_capacity(1024*1024,file))
         }else {
             let start = start + self.sample_origin;
@@ -654,7 +665,8 @@ impl RecordingReader {
                 SegmentReader::Binary(reader)=>{
                     n = n.min(binary_batch);
                     bytes.resize(n * stride, 0);
-                    reader.read_exact(&mut bytes)?;
+                    let path = &self.segments[self.segment_index - 1].0;
+                    reader.read_exact(&mut bytes).map_err(|error| file_error("读取分段", path, error))?;
                     for sample in bytes.chunks_exact(stride) {
                         for (value, row) in sample.chunks_exact(8).zip(&mut rows) {
                             row.push(f64::from_le_bytes(value.try_into().unwrap()));
@@ -808,12 +820,14 @@ pub fn export_recording_csv(source:&Path,target:&Path,cancel:&AtomicBool,
 pub fn export_recording_csv_range(source: &Path, target: &Path, range: Option<std::ops::Range<u64>>,
     cancel: &AtomicBool, progress: &mut impl FnMut(u64, u64)) -> Result<()> {
     let mut reader=RecordingReader::open_cancellable(source,cancel)?;
+    let source_absolute = reader.manifest.canonicalize()
+        .map_err(|error| file_error("核对导出源路径", &reader.manifest, error))?;
     let target_absolute=if target.exists(){target.canonicalize()?}else{target.parent()
         .filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?.join(
         target.file_name().ok_or_else(||Error::Invalid("Missing export filename".into()))?)};
-    let parent_manifest = is_binary_segment(&reader.manifest)
-        .then(|| reader.manifest.with_file_name("manifest.json").canonicalize().ok()).flatten();
-    if target_absolute==reader.manifest||reader.segments.iter().any(|(path,_,_)|path.canonicalize().ok().as_ref()==Some(&target_absolute))
+    let parent_manifest = is_binary_segment(&source_absolute)
+        .then(|| source_absolute.with_file_name("manifest.json").canonicalize().ok()).flatten();
+    if target_absolute==source_absolute||reader.segments.iter().any(|(path,_,_)|path.canonicalize().ok().as_ref()==Some(&target_absolute))
         || parent_manifest.as_ref() == Some(&target_absolute)
         || reader.dasp.as_ref().is_some_and(|dasp| dasp.is_source_file(&target_absolute)) {
         return Err(Error::Invalid("导出不能覆盖源记录或清单".into()));
@@ -913,6 +927,29 @@ mod tests {
         assert_eq!(manifest["first_sample_unix_ns"], first_sample_ns);
         let dataset = load_recording(&path, None).unwrap();
         assert_eq!(dataset.values, frame.volts);
+        let manifest_alias = path.join(".").join("manifest.json");
+        let opened = load_recording(&manifest_alias, None).unwrap();
+        assert_eq!(opened.metadata["recording_source"], json!(manifest_alias.to_string_lossy()));
+        assert_eq!(opened.values, frame.volts);
+        let bin = path.join("segment_0002.bin");
+        let mut permissions = std::fs::metadata(&bin).unwrap().permissions();
+        let original_permissions = permissions.clone();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&bin, permissions).unwrap();
+        let segment = load_recording(&bin, None);
+        std::fs::set_permissions(&bin, original_permissions).unwrap();
+        let segment = segment.unwrap();
+        assert_eq!(segment.values[0], frame.volts[0][5..10]);
+        assert_eq!(segment.metadata["recording_source"], json!(bin.to_string_lossy()));
+        assert_eq!(segment.metadata["recording_source_sample_start"], 5);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked = OpenOptions::new().read(true).share_mode(0).open(&bin).unwrap();
+            let error = load_recording(&bin, None).unwrap_err().to_string();
+            assert!(error.contains("打开分段") && error.contains("segment_0002.bin"), "{error}");
+            drop(locked);
+        }
         let middle=load_recording_range(&path,4,11,&AtomicBool::new(false),&mut|_,_|{}).unwrap();
         assert_eq!(middle.values[0],vec![4.,5.,6.,7.,8.,9.,10.]);
         assert_eq!(middle.metadata["recording_sample_start"],4);
